@@ -4014,7 +4014,7 @@ const openPageSurface = async (): Promise<void> => {
 // The wait is longer than the two seconds some Windows computers take to refuse a closed port, which would read as silence.
 // `data`: the folder a removal clears. Only a page that says it runs this board from that folder is asked: another program can
 // have the port after a restart, and a second installation can serve the same progress file from a folder of its own. A page
-// of 0.25.1 or older does not name its folder; it counts as this one. A page that takes the question and says nothing stays.
+// of 0.25.1 or older does not name its folder, so it stays open. A page that takes the question and says nothing stays too.
 const askPageToClose = async (progress: string, data?: string): Promise<{ state: 'none' | 'stays' } | { state: 'agreed'; pid: number; forget: () => void }> => {
   try {
     const file = join(runtimeAddressFolder(), addressFileName(board(progress)))
@@ -4027,7 +4027,7 @@ const askPageToClose = async (progress: string, data?: string): Promise<{ state:
       const page = await ping(running, 5000)
       if (page === 'silent') return { state: 'stays' }
       if (page === null || typeof page.path !== 'string' || board(page.path) !== board(progress)) return { state: 'none' }
-      if (typeof page.dataDirectory === 'string' && folder(page.dataDirectory) !== folder(data)) return { state: 'none' }
+      if (typeof page.dataDirectory !== 'string' || folder(page.dataDirectory) !== folder(data)) return { state: 'none' }
     }
     try {
       const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(5000) })

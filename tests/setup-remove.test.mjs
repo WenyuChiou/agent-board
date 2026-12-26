@@ -1027,7 +1027,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     writePrivateRuntimeFile(file, text)
   }
   const pageStandIn = async (home, options = {}) => {
-    const board = await standIn(home, options)
+    const board = await standIn(home, { data: join(home, '.agent-board'), ...options })
     const file = options.file ?? recordOf(home)
     await writeRecord(file, readFileSync(file, 'utf8'))
     return board
@@ -1209,7 +1209,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env })
       assert.equal(install.status, 0, install.stderr + install.stdout)
       const record = recordOf(home, progress)
-      board = await pageStandIn(home, { file: record, path: progress, status: 409 })
+      board = await pageStandIn(home, { file: record, path: progress, status: 409, data })
       const address = readFileSync(record, 'utf8')
       const reaches = async (refused, command) => {
         assert.equal(refused.status, 1, refused.stderr + refused.stdout)
@@ -1310,6 +1310,18 @@ describe('setup --remove', { concurrency: 4 }, () => {
     } finally { board.stop() }
   }))
 
+  // A page of 0.25.1 or older does not say which data folder it runs from, so it can belong to either installation.
+  test('remove --apply leaves a page that does not name its data folder running', () => removeHome('setup-remove-page-old-', async ({ home }) => {
+    const board = await pageStandIn(home, { data: '' })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), [], 'it is not asked to close')
+      assert.equal(board.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
   test('remove --apply closes the page that names the data folder in another spelling', () => removeHome('setup-remove-page-spelling-', async ({ home }) => {
     const folder = join(home, '.agent-board')
     const board = await pageStandIn(home, { data: process.platform === 'win32' ? folder.toUpperCase() : `${home}/./.agent-board/` })
@@ -1322,27 +1334,58 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   // The plugin's connector can leave only the sidecar's files to setup, and their removal closes no page.
-  test('a remove that the page refuses keeps the files of every agent it names', () => removeHome('setup-remove-page-order-', async ({ home }) => {
+  const putSidecar = home => {
     const folder = join(home, '.gemini', 'config', 'sidecars', 'agent-board')
     mkdirSync(folder, { recursive: true })
     const files = ['sidecar.json', 'sidecar.mjs'].map(name => join(folder, name))
     for (const file of files) writeFileSync(file, `// ${file}\n`)
     const record = join(home, '.agent-board', 'install-antigravity-sidecar.json')
     writeFileSync(record, `${JSON.stringify({ files: Object.fromEntries(files.map(file => [file, createHash('sha256').update(readFileSync(file)).digest('hex')])), progress: join(home, '.agent-board', 'progress.md') }, null, 2)}\n`)
+    return [...files, record]
+  }
+
+  test('a remove that the page refuses keeps the files of every agent it names', () => removeHome('setup-remove-page-order-', async ({ home }) => {
+    const sidecar = putSidecar(home)
     const board = await pageStandIn(home, { status: 409 })
     const ended = new Promise(done => board.child.once('exit', done))
     try {
       const refused = await applyRemove(home, ['--agent', 'antigravity,codex,cursor'])
       assert.equal(refused.status, 1, refused.stderr + refused.stdout)
       assert.match(refused.stderr + refused.stdout, PAGE_STAYS)
-      for (const file of [...files, record, ...setupFiles(home)]) assert.ok(existsSync(file), `${file} stays`)
+      for (const file of [...sidecar, ...setupFiles(home)]) assert.ok(existsSync(file), `${file} stays`)
     } finally { board.stop() }
     await ended
     const result = await applyRemove(home, ['--agent', 'antigravity,codex,cursor', '--json'])
     assert.equal(result.status, 0, result.stderr + result.stdout)
     assert.deepEqual(JSON.parse(result.stdout).plans.map(plan => [plan.agent, plan.applied]), [['antigravity', true], ['codex', true], ['cursor', true]], 'the result keeps the order that was asked for')
-    for (const file of [...files, record]) assert.ok(!existsSync(file), `${file} is removed`)
+    for (const file of sidecar) assert.ok(!existsSync(file), `${file} is removed`)
     isGone(home)
+  }))
+
+  // Cursor keeps the board script while Codex is previewed, and another remove takes Cursor before the first apply: the
+  // stand-in helper runs that remove at the first apply, then every call as the real one.
+  test('a remove of several agents still asks the page first when another remove took the last other agent meanwhile', () => removeHome('setup-remove-page-meanwhile-', async ({ home }) => {
+    const sidecar = putSidecar(home)
+    const real = fileURLToPath(new URL('../scripts/setup-codex.mjs', import.meta.url)), helper = join(home, 'helper.mjs'), done = join(home, 'cursor-removed')
+    writeFileSync(helper, [
+      "import { spawnSync } from 'node:child_process'",
+      "import { existsSync, writeFileSync } from 'node:fs'",
+      `const real = ${JSON.stringify(real)}, done = ${JSON.stringify(done)}, args = process.argv.slice(2)`,
+      "const run = (list, stdio) => spawnSync(process.execPath, [real, ...list], { stdio, encoding: 'utf8', windowsHide: true })",
+      "if (args.includes('--apply') && !existsSync(done)) {",
+      "  const other = run(['--codex-remove', '--home', args[args.indexOf('--home') + 1], '--lang', 'en', '--json', '--agent', 'cursor', '--apply'], 'pipe')",
+      "  writeFileSync(done, `${other.status}`)",
+      "}",
+      "process.exit(run(args, 'inherit').status ?? 1)",
+    ].join('\n'))
+    const board = await pageStandIn(home, { status: 409 })
+    try {
+      const refused = await applyRemove(home, ['--agent', 'antigravity,codex'], { AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_SETUP_HELPER: helper })
+      assert.equal(readFileSync(done, 'utf8'), '0', 'the other remove went through')
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+      assert.match(refused.stderr + refused.stdout, PAGE_STAYS)
+      for (const file of [...sidecar, join(home, '.agent-board', 'agent-board.mjs'), join(home, '.codex', 'hooks.json')]) assert.ok(existsSync(file), `${file} stays`)
+    } finally { board.stop() }
   }))
 
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {

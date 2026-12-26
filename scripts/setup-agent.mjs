@@ -773,8 +773,9 @@ const main = () => {
     results[i] = run(selected[i], true)
     if (isProgressing) say(words('applyAgentDone', { host: names[selected[i]] }))
   }
-  // The removal that closes the board's page goes first: a page that stays stops it, and then no other agent has lost a file.
-  const isFirst = i => plans[i].closesPage === true
+  // A removal that can close the board's page goes first: a page that stays stops it, and then no other agent has lost a file.
+  // One that keeps files other agents share can come to close it as well, when another remove has taken those agents since.
+  const isFirst = i => plans[i].closesPage === true || plans[i].keptShared?.length > 0
   const order = plans.map((_, i) => i)
   for (const i of [...order.filter(isFirst), ...order.filter(i => !isFirst(i))]) applyPlan(i)
   if (isJson && !isUpdate) {

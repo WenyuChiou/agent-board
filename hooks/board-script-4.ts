@@ -11631,7 +11631,7 @@ export const LINES = [
 "        return { state: \"stays\" };",
 "      if (page === null || typeof page.path !== \"string\" || board(page.path) !== board(progress))",
 "        return { state: \"none\" };",
-"      if (typeof page.dataDirectory === \"string\" && folder(page.dataDirectory) !== folder(data))",
+"      if (typeof page.dataDirectory !== \"string\" || folder(page.dataDirectory) !== folder(data))",
 "        return { state: \"none\" };",
 "    }",
 "    try {",
