@@ -86,9 +86,9 @@ export type Message = {
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
-  // When this message was queued, kept while the Codex desktop app's receiver tries it, so that one that waited behind another
-  // for the same open app can count from then (#2517). Its first `held` receipt drops it.
-  queuedAt?: number
+  // The time this message has waited for the open Codex desktop app behind another one, taken over from that one when it was
+  // handed out after it (#2517). Only its own first `held` receipt makes it `heldSince`.
+  waitSince?: number
   // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
   // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
   holdUntil?: number
@@ -285,19 +285,25 @@ export const OPEN_LIMIT_MS = 30 * 60 * 1000
 const HELD_CLOCK_SURFACES: readonly string[] = [SURFACE_IDS.codexApp]
 export const isHeldTooLong = (one: Pick<Message, 'heldSince'>, now: number): boolean => one.heldSince !== undefined && now - one.heldSince >= OPEN_LIMIT_MS
 // Several senders' messages can wait for one conversation of the app, and only the first is tried. When that one was given up
-// unsent (its limit, the person, or a conversation that moved on) and Codex then refuses the next one too, the app was open all
-// the time: the next one counts from the same first refusal, or from when it was queued if that was later (#2517). A message
-// that was handed over in between shows that the app had let go, and so may a pause of more than a few of the receiver's tries,
-// which come every half minute: then it counts from its own refusal. One given up before any refusal says nothing of the app.
+// unsent (its limit, the person, or a conversation that moved on), the next one handed out takes its first refusal over, or the
+// time it was itself queued if that was later, and counts from there once Codex refuses it too (#2517). The time moves with the
+// hand-out and stays on no earlier message: when Codex runs the next one, the wait is over for all, whatever becomes of its
+// record. The app may have been closed in a pause of more than a few of the receiver's tries, which come every half minute:
+// then, or when the clock was set back, a message counts from its own refusal.
 const HELD_PASS_MS = 5 * 60 * 1000
-const isGivenUpUnsent = (one: Message): boolean => one.status === 'rejected' ? ['APP_STILL_OPEN', 'DISMISSED', MOVED_ON].includes(one.error)
-  : one.status === 'uncertain' && one.error === 'DISMISSED' && one.awaitsStart === true
-const heldFrom = (state: MessageState, one: Message, now: number): number => {
-  const tried = state.messages.filter(other => other !== one && other.to === one.to && other.status !== 'queued' && (other.heldSince !== undefined || !isGivenUpUnsent(other)))
-  const last = tried.reduce<Message | undefined>((found, other) => found === undefined || other.updated >= found.updated ? other : found, undefined)
-  if (last?.heldSince === undefined || !isGivenUpUnsent(last) || one.queuedAt === undefined || one.queuedAt >= last.updated) return now
-  // A clock that was set back since tells nothing of the time between.
-  return now < last.updated || now - last.updated > HELD_PASS_MS ? now : Math.max(last.heldSince, one.queuedAt)
+const isSoonAfter = (before: number, now: number): boolean => now >= before && now - before <= HELD_PASS_MS
+const isLimitOver = (one: Message, now: number): boolean => one.status === 'queued' && isHeldTooLong(one, now)
+// When a message Codex had refused was given up unsent. One past its limit: at that limit, though the board may write it later.
+const givenUpAt = (one: Message, now: number): number | undefined => one.heldSince === undefined ? undefined
+  : isLimitOver(one, now) || one.error === 'APP_STILL_OPEN' ? one.heldSince + OPEN_LIMIT_MS
+  : one.status === 'rejected' && (one.error === 'DISMISSED' || one.error === MOVED_ON) || one.error === 'DISMISSED' && one.awaitsStart === true ? one.updated : undefined
+const takenWait = (state: MessageState, one: Message, now: number): number | undefined => {
+  if (one.waitSince !== undefined) return isSoonAfter(one.updated, now) ? one.waitSince : undefined
+  const before = state.messages.filter(other => {
+    const at = other.to === one.to ? givenUpAt(other, now) : undefined
+    return at !== undefined && one.updated < at && isSoonAfter(at, now)
+  })
+  return before.length === 0 ? undefined : Math.max(one.updated, ...before.map(other => other.heldSince ?? 0))
 }
 export const HOP_LIMIT = 2
 export const PEER_PAIR_BUDGET = 6
@@ -384,6 +390,7 @@ const settled = (one: Message): Message => {
   const { question: _question, ...rest } = one
   return { ...rest, text: '', reply: one.reply.slice(0, ACK_MAX) }
 }
+const appStillOpen = (one: Message, now: number): Message => settled({ ...one, status: 'rejected' as const, error: 'APP_STILL_OPEN', updated: now })
 // An answer settleDone refused, past its `wordsUntil`: from then on it is a finished message like any other.
 const wordsKept = (one: Message, now: number): Message => {
   if (one.wordsUntil === undefined || now < one.wordsUntil) return one
@@ -404,7 +411,7 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
     const wake = settleWake(one, now)
     if (wake !== undefined) return wake
     // A reply the Codex desktop app held for the whole open limit is refused as not sent, with no receiver to ask (#557).
-    if (one.status === 'queued' && isHeldTooLong(one, now)) return settled({ ...one, status: 'rejected' as const, error: 'APP_STILL_OPEN', updated: now })
+    if (isLimitOver(one, now)) return appStillOpen(one, now)
     return settled((one.status === 'uncertain' || one.status === 'accepted' && (one.error !== '' || isMailboxTarget(one.target))) && !isFinished(one) && now - one.updated > OPEN_LIMIT_MS
       ? (() => { const { holdUntil: _holdUntil, ...expired } = one; return { ...expired, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } })() : one)
   })
@@ -584,13 +591,20 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat. Only OpenCode's claims are taken
   // again (#724), with no repeat count; nothing else is (#1843, #1870).
   // A claim no longer waits for its session to come back (#1432): whoever it went to, the stamp goes with the wait.
-  const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...one }) => ({
+  const isAppClaim = HELD_CLOCK_SURFACES.includes(target.surface) && !isMailboxTarget(target.id)
+  const waitSince = isAppClaim && pick !== undefined && pick.heldSince === undefined ? takenWait(current, pick, now) : undefined
+  const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, holdUntil: _holdUntil, waitSince: _waitSince, ...one }) => ({
     ...one, target: target.id, turn: target.turn, status: 'uncertain' as const, claimed: now, nonce: one.nonce || nonce, updated: now,
     ...(ref === undefined ? {} : { ref }),
-    ...(HELD_CLOCK_SURFACES.includes(target.surface) && !isMailboxTarget(target.id) && one.status === 'queued' && one.heldSince === undefined ? { queuedAt: one.queuedAt ?? one.updated } : {}),
+    ...(waitSince === undefined ? {} : { waitSince }),
     ...(marksStart ? { awaitsStart: true as const } : !isMailboxTarget(target.id) && isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}),
   }))
-  return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
+  const passedOn = (one: Message): Message => {
+    if (one.to !== to || one.heldSince === undefined || one.status === 'queued' && !isLimitOver(one, now)) return one
+    const { heldSince: _heldSince, ...rest } = isLimitOver(one, now) ? appStillOpen(one, now) : one
+    return rest
+  }
+  return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? passedOn(one)) }, messages: claimed }
 }
 // The ACK code after this one. A message that goes back to the queue takes it for its next hand-out, so no two hand-outs of a
 // message share a code, as two random ones could, and a receipt that comes late for an earlier one is refused (#2751).
@@ -669,8 +683,9 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
       return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
     const back = { ...rest, status: 'queued' as const, claimed: 0, nonce: codeAfter(one.nonce), updated: now }
-    const { queuedAt: _queuedAt, ...held } = { ...back, heldSince: one.heldSince ?? heldFrom(state, one, now) }
-    return { ...state, messages: state.messages.map(message => message !== one ? message : input.status === 'held' ? held : back) }
+    const { waitSince, ...held } = back
+    const heldSince = one.heldSince ?? (waitSince !== undefined && isSoonAfter(one.claimed, now) ? waitSince : now)
+    return { ...state, messages: state.messages.map(message => message !== one ? message : input.status === 'held' ? { ...held, heldSince } : back) }
   }
   if (!['uncertain', 'accepted', 'acknowledged', 'rejected'].includes(String(input.status))) throw new Error('INVALID_RECEIPT')
   const status = input.status as Message['status']

@@ -8810,19 +8810,12 @@ test('a message taken back before Codex began it leaves the time of the wait to 
   }
 })
 
-test('a waiting message dismissed before Codex was asked for it changes nothing for the others that wait', () => {
+test('a waiting message dismissed before it was handed out changes nothing for the others that wait', () => {
   const now = Date.now()
   const app = appConnection('wait-untried', now)
   const held = waitsFor(twoWait(app, now), app, 'wait-three', THIRD, now), limit = limitOf(held)
-  // While it waits its turn, or while the receiver has it and has not begun it.
-  const queued = dismissMessage(pruneMessages(held, limit), 'wait-three', limit + 1)
-  const handed = take(dismissMessage(pruneMessages(held, limit), 'wait-two', limit + 1), app, limit + 2).state
-  for (const [state, left] of [[queued, 'wait-two'], [dismissMessage(waitsFor(handed, app, 'wait-four', OTHER, limit - 1), 'wait-three', limit + 3), 'wait-four']]) {
-    const tried = isRefused(state, app, left, limit + TRY)
-    assert.equal(statesOf(tried, 'wait-three')[0], 'DISMISSED')
-    assert.deepEqual(statesOf(pruneMessages(tried, limit - 1 + OPEN_LIMIT_MS), left), ['APP_STILL_OPEN'])
-  }
-  assert.deepEqual(statesOf(isRefused(queued, app, 'wait-two', limit + TRY), 'wait-two'), ['APP_STILL_OPEN'])
+  const given = dismissMessage(pruneMessages(held, limit), 'wait-two', limit + 1)
+  assert.deepEqual(statesOf(isRefused(given, app, 'wait-three', limit + TRY), 'wait-one', 'wait-two', 'wait-three'), ['APP_STILL_OPEN', 'DISMISSED', 'APP_STILL_OPEN'])
 })
 
 test('a message behind an answer the conversation moved past keeps the time of the wait for the Codex app', () => {
@@ -8848,7 +8841,7 @@ test('messages a restarted Codex app receiver takes over keep the time of their 
   const back = rebindMessages(stored(disconnectMessages(handed.state, next.id, limit + TRY, true), limit + TRY), third, id => id === third.id)
   assert.deepEqual(statesOf(back, 'wait-two'), ['queued'])
   assert.deepEqual(statesOf(isRefused(back, third, 'wait-two', limit + 2 * TRY), 'wait-one', 'wait-two'), ['APP_STILL_OPEN', 'APP_STILL_OPEN'])
-  assert.throws(() => stored({ messages: handed.state.messages.map(one => ({ ...one, queuedAt: 'soon' })) }, limit), /INVALID_MESSAGE_STORE/)
+  assert.throws(() => stored({ messages: handed.state.messages.map(one => ({ ...one, waitSince: 'soon' })) }, limit), /INVALID_MESSAGE_STORE/)
 })
 
 test('a message waits on while the one before it runs past the 30 minutes of the Codex app, and is handed out after it', () => {
@@ -8872,14 +8865,37 @@ test('a message waits on while the one before it runs past the 30 minutes of the
   }
 })
 
+test('once Codex ran a message, the wait before it counts for no other one, whatever the clock or the store says of that message', () => {
+  const now = Date.now()
+  const app = appConnection('wait-over', now)
+  const held = waitsFor(twoWait(app, now), app, 'wait-three', THIRD, now), limit = limitOf(held)
+  const ownTime = (state, at) => assert.equal(messageIn(isRefused(state, app, 'wait-three', at), 'wait-three').heldSince, at + 1)
+  for (const [state, at] of [[pruneMessages(held, limit), limit + TRY], [dismissMessage(take(held, app, limit - MINUTE).state, 'wait-one', limit - MINUTE), limit - MINUTE + 1]]) {
+    const { state: begun, nonce } = begin(state, app, 'wait-two', at)
+    // The clock is set back while Codex runs it, so that it ends before the time the first one was given up.
+    const ended = messageReceipt(begun, app, { id: 'wait-two', nonce, status: 'acknowledged', reply: `ACK ${nonce}` }, at - 2 * TRY)
+    ownTime(ended, at + 2 * TRY)
+    // Or a full store has dropped it since.
+    ownTime({ ...ended, messages: ended.messages.filter(one => one.id !== 'wait-two') }, at + 2 * TRY)
+  }
+})
+
 test('a wait for the Codex app is not passed on after a longer pause, by a message it began, or to another conversation', () => {
   const now = Date.now()
   const app = appConnection('wait-only', now), elsewhere = appConnection('wait-elsewhere', now)
   const held = twoWait(app, now), limit = limitOf(held)
   const ownTime = (state, target, at) => assert.equal(messageIn(isRefused(state, target, 'wait-two', at), 'wait-two').heldSince, at + 1)
   ownTime(pruneMessages(held, limit), app, limit + 6 * MINUTE)
+  // The board was off meanwhile, and writes the first one's end down only when it starts again.
+  ownTime(pruneMessages(held, limit + 20 * MINUTE), app, limit + 20 * MINUTE + 1)
   // The computer's clock was set back meanwhile.
   ownTime(pruneMessages(held, limit), app, limit - MINUTE)
+  // The next one was handed out in time, but Codex refuses it only after a longer pause.
+  const slow = take(pruneMessages(held, limit), app, limit + 1)
+  const refusedAt = limit + 6 * MINUTE
+  assert.equal(messageIn(messageReceipt(slow.state, app, { id: 'wait-two', nonce: slow.messages[0].nonce, status: 'held' }, refusedAt), 'wait-two').heldSince, refusedAt)
+  // Or it was given back without a refusal, and is handed out again after a longer pause.
+  ownTime(messageReceipt(slow.state, app, { id: 'wait-two', nonce: slow.messages[0].nonce, status: 'unsent' }, limit + 2), app, refusedAt)
   ownTime(dismissMessage(begin(held, app, 'wait-one', now + 10 * MINUTE).state, 'wait-one', now + 11 * MINUTE), app, now + 12 * MINUTE)
   const other = waitsFor(givenBack(queuedFor(app, 'wait-one', now), app, 'wait-one', now + 1, 'held'), elsewhere, 'wait-two', OTHER, now)
   ownTime(pruneMessages(other, limit), elsewhere, limit + 1)
