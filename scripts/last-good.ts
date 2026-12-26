@@ -4,8 +4,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { sharedLock } from '../hooks/history'
 import { progressTail } from '../hooks/parse'
-import { lostBoard, restoredBoard, trimmed } from '../hooks/lost-board'
-import { linesOf } from '../hooks/blocks'
 import { withLocalLock } from './local-lock'
 
 // One copy of progress.md is kept beside it, so a board that a hard stop of the computer left full of zeros comes back
@@ -98,50 +96,50 @@ export const keepCopyLater = (progress: string, bytes: Buffer): void => {
   })
 }
 
-// `damaged` is the file as it was read: two damaged files can mend to the same text. `isLeft`: the file stays as it is, and all
-// of the copy is `remains`.
-export type MendedBoard = { bytes: Buffer; damaged: Buffer; copyAt: string | null; remains: Buffer | null; isLeft: boolean }
+// `unused` is all of the copy, for a file that has text left and stays as it is.
+export type MendedBoard = { bytes: Buffer; copyAt: string | null; unused: Buffer | null }
 
-// What a lost board becomes, or null for a board that is not lost, or that has text left and no copy; nothing is written.
-// Bytes pass through as latin1, so no text is changed on the way. A copy that is there and cannot be read now (another program
-// holds it) fails the call: writing without it would lose it for good.
+// A disk loses whole sectors. Fewer zeros than one, with text around them, are some program's own mistake: that text is
+// whole, and it stays as it is for doctor to name (NUL_BYTES).
+const SECTOR = Buffer.alloc(512)
+
+// What a board that a hard stop left full of zeros becomes, or null for any other board; nothing is written. A file of
+// nothing but zeros becomes the copy, or an empty board without one. When text is left, nothing says what stood where the
+// zeros are, and a guess could show an answered question as open: the file stays as it is for a person to see to, and the
+// caller keeps the copy in a file of its own. A copy that is there and cannot be read now (another program holds it) fails
+// the call: writing without it would lose it for good.
 export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null => {
-  const lost = bytes.includes(0) ? lostBoard(bytes.toString('latin1')) : null
-  if (lost === null) return null
-  let copy = '', copyAt: string | null = null
+  if (!bytes.includes(0)) return null
+  const isLost = bytes.toString('utf8').replaceAll('\0', '').trim() === ''
+  if (!isLost && !bytes.includes(SECTOR)) return null
+  let copy: Buffer | null = null, copyAt: string | null = null
   try {
     const found = readFileSync(copyPath(progress))
     if (isWhole(found.toString('utf8'))) {
-      copy = found.toString('latin1')
+      copy = found
       copyAt = statSync(copyPath(progress)).mtime.toISOString()
     }
   } catch (error) {
     if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
-  const restored = restoredBoard(copy, lost)
-  if (restored === null) return copy === '' ? null : { bytes, damaged: bytes, copyAt, remains: Buffer.from(copy, 'latin1'), isLeft: true }
-  const { board, unused } = restored
-  // What is on the board needs no second file: the copy's other form of a task there, and a part with a line that is not on it.
-  const kept = new Set(linesOf(board).map(trimmed))
-  const isKept = (part: string): boolean => linesOf(part).every(line => kept.has(trimmed(line)) || board.includes(trimmed(line)))
-  const remains = [lost.before, lost.after].filter(part => !isKept(part)).concat(unused.length === 0 ? [] : unused.join('\n'))
-  return { bytes: Buffer.from(board, 'latin1'), damaged: bytes, copyAt, remains: remains.length === 0 ? null : Buffer.from(remains.join('\n'), 'latin1'), isLeft: false }
+  if (isLost) return { bytes: copy ?? Buffer.alloc(0), copyAt, unused: null }
+  return copy === null ? null : { bytes, copyAt, unused: copy }
 }
 
-// Called before the mended board takes the damaged one's place: what is left of the lost text is kept in a file of its own, as
-// a cut-off last task is, since some of its lines may be nowhere else. When that fails the damaged board must stay. The name
-// comes from the text, so a second try, or a second program, keeps one file.
-export const saveRemains = (progress: string, mended: MendedBoard): void => {
-  if (mended.remains === null) return
-  const file = `${progress}.torn-${createHash('sha256').update(mended.remains).digest('hex').slice(0, 16)}`
-  if (!existsSync(file)) place(progress, file, mended.remains)
+// Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
+// some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
+// second try, or a second program, keeps one file.
+export const saveUnused = (progress: string, mended: MendedBoard): void => {
+  if (mended.unused === null) return
+  const file = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
+  if (!existsSync(file)) place(progress, file, mended.unused)
 }
 
-// Called right after it: when, and how old the copy was. A board that was not put together with its copy goes on without it,
-// since a later write could put another copy in its place, or bring back from it what this write took out.
+// Called right after it: when the board was put back, and how old the copy was. A board that was not put back goes on
+// without the copy, since a later write could put another one in its place.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
   try {
-    if (mended.isLeft) return unlinkSync(copyPath(progress))
+    if (mended.unused !== null) return unlinkSync(copyPath(progress))
     place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`))
   } catch {}
 }

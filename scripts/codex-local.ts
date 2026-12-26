@@ -21,7 +21,7 @@ import { STRINGS } from '../hooks/strings'
 import { parseProgress, STALE_MS } from '../hooks/parse'
 import { codexProcessClaim, readingHostHash } from './session-liveness'
 import { reporterTail } from './reporter-tail'
-import { isLastGoodDue, keepCopy, mendedBoard, noteRestored, saveRemains } from './last-good'
+import { isLastGoodDue, keepCopy, mendedBoard, noteRestored, saveUnused } from './last-good'
 import { othersNote } from '../hooks/others'
 import { cleanSignal, codexSignal, isStrongRun, pickParent, withSignal } from '../hooks/runs'
 import type { RunSignal } from '../hooks/runs'
@@ -1495,9 +1495,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // A rebuilt record knows the blocks of the boards it was rebuilt for. The first event for another board looks at the
       // block there once, and takes it when it is newer than what the record was made from.
       const isUnseen = kept?.rebuiltFor !== undefined && !kept.rebuiltFor.includes(board)
-      // One crash can take the board and the record: the block is then read from the board as this write puts it back (#2771).
-      const onBoard = isLost || isUnseen ? readBytes(progress) : null
-      const found = onBoard === null ? null : reportFromBlock((mendedBoard(progress, onBoard)?.bytes ?? onBoard).toString('utf8'), owner, agent, session)
+      const onBoard = isLost || isUnseen ? readBytes(progress) ?? Buffer.alloc(0) : null
+      // One crash can take the board and the record: a lost record is made from the board as this write puts it back (#2771).
+      const found = onBoard === null ? null : reportFromBlock((isLost ? mendedBoard(progress, onBoard)?.bytes ?? onBoard : onBoard).toString('utf8'), owner, agent, session)
       // An event leaves such a block as it stands, since a fresh row would take its place; the next report settles it.
       if (found === 'unclear' && mode !== '--codex-report') throw new SyntaxError('unreadable session record')
       const block = found === 'unclear' ? null : found
@@ -1705,7 +1705,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             ? { claim: codexClaimOf({ event: mode === '--codex-event' ? String(payload.hook_event_name ?? '') : undefined, seen: seenClaimOf(entry.seenClaim), named }), hostOnly: null }
             : { claim: entry === current && liveClaim !== null ? liveClaim : named, hostOnly: null }
         const namedHostOnly = named === null ? namedHost : null
-        if ((mended === null || mended.isLeft) && repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
+        if ((mended === null || mended.unused !== null) && repaired.fragment === null && mode !== '--codex-report' && claimText(named) === claimText(claim) && namedHostOnly === hostOnly && previous === original && original !== null && previous !== null && previous.state === report.state && previous.isDaemonEnd === report.isDaemonEnd && previous.turn === report.turn && previous.title === report.title && previous.context === report.context && previous.startedAt === report.startedAt && previous.titleSource === report.titleSource && JSON.stringify(previous.steps) === JSON.stringify(report.steps) && JSON.stringify(previous.askedOptions ?? null) === JSON.stringify(report.askedOptions ?? null) && JSON.stringify(previous.events) === JSON.stringify(report.events) && JSON.stringify(previous.retiredTurns) === JSON.stringify(report.retiredTurns) && previous.origin === report.origin && previous.parent === report.parent && previous.isWeak === report.isWeak && previous.folder === report.folder && previous.folderDigest === report.folderDigest && previous.folderCanonicalDigest === report.folderCanonicalDigest && (event === undefined || priorActivity.at(-1)?.event === event)) {
           if (report.appliedAt > (original.appliedAt ?? Date.parse(original.updated))) atomic(recordFile, `${JSON.stringify({ ...original, ...mark, appliedAt: report.appliedAt }, null, 2)}\n`, checkDeadline, true)
           return report
         }
@@ -1720,7 +1720,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const aside = repaired.fragment !== null && (savedTail === null || !savedTail.equals(repaired.fragment))
           ? saveReporterTail(progress, repaired.fragment)
           : null
-        if (mended !== null) saveRemains(progress, mended)
+        if (mended !== null) saveUnused(progress, mended)
         try {
           atomic(progress, next, () => {
             checkDeadline()

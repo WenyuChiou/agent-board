@@ -101,7 +101,7 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
-import { keepCopy, keepCopyLater, mendedBoard, noteRestored, saveRemains } from './last-good'
+import { keepCopy, keepCopyLater, mendedBoard, noteRestored, saveUnused } from './last-good'
 import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
@@ -1371,10 +1371,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   let isFreshRead = !isKept()
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
     const before = isFreshRead ? readFresh(file) : read(file)
-    const lost = file === path && isFreshRead ? lostRead : null
-    // The text alone does not show a change to a damaged board, since the copy stands in for what was lost.
-    const hasMoved = (): boolean => readFresh(file) !== before ||
-      (file === path && (lost === null ? lostRead !== null : lostRead === null || !lostRead.damaged.equals(lost.damaged)))
+    const lost = file === path ? lostRead : null
     const isLedger = file === questionsPath(path)
     if (isLedger && tornQuestions(before)) {
       if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
@@ -1416,7 +1413,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       // server (`--serve-child`, the only process that runs startServer): it answers every message on this event loop, and a
       // flush there would hold them all while the disk answers, so what it writes stays unflushed, as on main.
       if ((isLedger || isSharedFile || isArchive) && !args.includes('--serve-child')) flushFile(temp)
-      if (lost !== null) saveRemains(path, lost)
+      if (lost !== null) saveUnused(path, lost)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
@@ -1432,7 +1429,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
         // `change` can take long (a sweep reads and writes question files for each block that
         // asks), and a rename over a file another agent wrote meanwhile would undo that write:
         // look at the file once more and make the change again from what it holds now.
-        if (hasMoved()) {
+        if (readFresh(file) !== before) {
           unlinkSync(temp)
           isOwned = false
           continue
@@ -1448,7 +1445,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
           patiently(() => {
             if (lastError !== undefined) {
               if (isLedger && !existsSync(file)) return
-              if (hasMoved()) {
+              if (readFresh(file) !== before) {
                 isChanged = true
                 return
               }

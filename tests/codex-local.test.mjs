@@ -22294,3 +22294,39 @@ test('a crash that took the board and the record of a conversation leaves its ta
   assert.match(text, /### Release\n- \[x\] Build\n- \[~\] Test\n- \[ \] Ship\n/)
   assert.equal(text.match(/<!-- auto session=/g).length, 1, text)
 }))
+
+test('a hook after a crash that cut a block and took its record keeps all the text that is left of the block (#2771)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart(), report = () => f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps: ['- [~] Test', '- [ ] Ship'] })
+  assert.equal(report().status, 0)
+  const whole = readFileSync(f.progress, 'utf8')
+  for (const kept of [whole.slice(0, whole.indexOf('- [~] Test')), whole.slice(0, whole.indexOf('- [ ] Ship')).replace('- [~] Test', '> Check staging first\n- [~] Test')]) {
+    writeFileSync(`${f.progress}.last-good`, whole)
+    writeFileSync(f.progress, `${kept}${'\0'.repeat(4096)}`)
+    breakRecord(record, bytes => Buffer.alloc(bytes.length))
+    const ran = eventLater(f, next)('UserPromptSubmit', 'turn-2')
+    assert.equal(ran.status, 0, ran.stderr)
+    const lines = readFileSync(f.progress, 'utf8').split('\n')
+    for (const line of kept.split('\n').filter(one => one !== '' && !one.startsWith('<!--'))) assert.ok(lines.includes(line), line)
+    assert.equal(report().status, 0)
+  }
+}))
+
+test('a board put back from its copy does not undo what the conversation said since on another board (#2771)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart(), second = join(f.home, 'boards', 'second', 'progress.md'), steps = ['- [~] Test']
+  const event = (name, extra, ...more) => assert.equal(f.command(['--codex-event', ...next(), ...more], { session_id: session, hook_event_name: name, turn_id: 'turn-1', ...extra }).status, 0, name)
+  f.save(second, '## Synthetic second board\n')
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps }).status, 0)
+  assert.equal(f.command(['--codex-report', ...next(), '--progress-file', second], { title: 'Release', state: 'working', steps }).status, 0)
+  assert.ok(readFileSync(`${second}.last-good`, 'utf8').includes('- [~] Test'))
+  writeFileSync(second, Buffer.alloc(readFileSync(second).length))
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  event('Stop', { last_assistant_message: 'Ship today?' })
+  assert.match(readFileSync(f.progress, 'utf8'), /Ship today\?/)
+  event('SessionEnd', {}, '--progress-file', second)
+  event('SessionStart', {})
+  assert.match(readFileSync(f.progress, 'utf8'), /Ship today\?/)
+}))
