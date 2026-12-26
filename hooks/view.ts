@@ -289,8 +289,9 @@ export type View = {
   // A board script read that kept no copy of the questions it found (a companion file could not be read, or the board
   // had not settled): the server's keep timer reads again instead of counting the board as kept (#2529).
   isUnsaved?: true
-  // The warning only says what happened to the file: reading the board again changes nothing about it (#2771).
-  isWarningTold?: true
+  // What happened to a damaged file (#2771). It only explains, so a terminal, whose rows are few, shows it when there is no
+  // `warning`: that one names something to act on.
+  told?: string
   // The finished hand-kept tasks Clean up can archive (#464).
   details?: string
   // Due finished tasks make Clean up available on the page and pane.

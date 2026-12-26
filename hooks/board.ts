@@ -402,7 +402,8 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const headerLines = (): string[] => {
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
     if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
-    if (view.warning) head.push(...wrapNote(view.warning, o.width, isWideLang(s)).map(part => c('alert', part)), '')
+    if (view.warning) head.push(c('alert', view.warning), '')
+    else if (view.told) head.push(...wrapNote(view.told, o.width, isWideLang(s)).map(part => c('alert', part)), '')
     if (view.details) head.push(c('quiet', view.details), '')
     return head
   }
@@ -658,6 +659,7 @@ export const chatText = (
   const items: string[] = [chatLine(countLine(view, pending, s, paint({ isColor: false }), messaging), 0, home, isWindows)]
   if (view.isSharedLockBlocked) items[0] += `\n${s.sharedLockTerminal}`
   if (view.warning) items[0] += `\n${view.warning}`
+  if (view.told) items[0] += `\n${view.told}`
   if (view.details) items[0] += `\n${view.details}`
   // Questions marked answered are left out and counted, as on the terminal board.
   const hidden = view.hidden.length === 0 ? null : s.hiddenCount(view.hidden.length)
@@ -1166,7 +1168,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       ? [
           counts,
           ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
-          ...(view.warning ? notice('alert', view.warning) : []),
+          ...(view.warning || view.told ? notice('alert', view.warning || view.told || '') : []),
           ...(view.details ? notice('quiet', view.details) : []),
           ...(() => {
             const stoppedAsking = view.stoppedAsking ?? 0
@@ -1196,7 +1198,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       : [
           counts,
           ...(view.isSharedLockBlocked ? notice('alert', s.sharedLockTerminal) : []),
-          ...(view.warning ? notice('alert', view.warning) : []),
+          ...(view.warning || view.told ? notice('alert', view.warning || view.told || '') : []),
           ...(view.details ? notice('quiet', view.details) : []),
           ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', cut(`${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`, o.width))] : []),
           ...(view.hidden.length === 0 ? [] : [c('quiet', cut(`${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`, o.width))]),

@@ -1041,7 +1041,7 @@ test('serve: with no page open, the board on disk at the start is read after the
   let refusal = null
   const board = await startBoard({ keepMs: 50, keepSettleMs: 400, shape: view => {
     if (refusal === 'throw') throw new Error('synthetic read failure')
-    if (refusal === 'told') return { ...view, warning: 'synthetic damage', isWarningTold: true }
+    if (refusal === 'told') return { ...view, told: 'synthetic damage' }
     return refusal === 'warning' ? { ...view, warning: 'synthetic journal failure' } : view
   } })
   try {

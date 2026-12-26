@@ -671,17 +671,22 @@ test('the line about a damaged board stands above the tasks, where a full termin
   assert.match(JSON.parse(act(['--json'])).notices[0], /^The board file was damaged/)
 }))
 
-test('a failure that a person can act on stands before the line about a damaged board (#2771)', () => lostFixture(({ paths, act, report, board, zero }) => {
+test('a failure that a person can act on keeps its place on the terminal board, before the line about a damaged board (#2771)', () => lostFixture(({ paths, act, report, board, zero }) => {
   report('synthetic-one', 'First task')
   zero()
   report('synthetic-one', 'Second task')
+  const said = 'The board file was damaged', cut = 'progress.md', printed = () => act(['--print']).replace(/\s+/g, ' ')
   assert.equal(noticesOf(act).length, 1)
-  writeFileSync(paths.board, `${board()}\n<!-- auto session=`)
-  const [said] = noticesOf(act), printed = act(['--print']).replace(/\s+/g, ' ')
-  for (const text of [said, printed]) {
-    const cut = text.indexOf('progress.md'), damaged = text.indexOf('The board file was damaged')
-    assert.ok(cut >= 0 && damaged > cut, text)
-  }
+  assert.ok(printed().includes(said))
+  const whole = board()
+  writeFileSync(paths.board, `${whole}\n<!-- auto session=`)
+  const both = noticesOf(act)
+  assert.equal(both.length, 2)
+  assert.ok(both[0].includes(cut) && both[1].startsWith(said), JSON.stringify(both))
+  // A terminal has few rows, so there the failure is shown as it always was, and the explanation once it is gone.
+  assert.ok(printed().includes(both[0]) && !printed().includes(said), printed())
+  writeFileSync(paths.board, whole)
+  assert.ok(printed().includes(said))
 }))
 
 test('a zero-filled board without a copy says that its tasks are gone (#2771)', () => lostFixture(({ act, report, zero }) => {

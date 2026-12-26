@@ -2177,7 +2177,7 @@ export const startServer = (o: ServeOptions): void => {
         try {
           // A fresh read, not the idle poll's kept copies: a file written after their last look could be missing (#254).
           const shown = o.view()
-          isKept = (shown.warning === undefined || shown.isWarningTold === true) && shown.isSharedLockBlocked !== true && shown.isUnsaved !== true
+          isKept = shown.warning === undefined && shown.isSharedLockBlocked !== true && shown.isUnsaved !== true
         } catch {
           // Tried again below, as a read that could not save is.
         }

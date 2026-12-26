@@ -980,3 +980,25 @@ test('the capped watch screen keeps a selected recent task visible before a key 
   }
   throw new Error('Finished 1 was not reached in recent items')
 })
+
+test('a terminal board keeps the rows of a failure and explains a damaged file only when there is none (#2771)', () => {
+  const s = STRINGS.en
+  const failure = s.progressIncomplete(2)
+  const told = s.boardDamaged('progress.md', '2026-12-26 10:35', 'progress.md.last-good')
+  const view = buildView(parseProgress('# Progress\n\n## demo\n### Launch the site\n- [~] Write the page\n'), [], null, NOW, 0, {}, s)
+  const state = pinned(emptyBoardState, boardItems(view, [], false))
+  const words = (text: string): string => text.replace(/\s+/g, ' ')
+  for (const [width, height] of [[80, 8], [40, 8], [80, 24]] as const) {
+    const o = { width, isColor: false }
+    const drawn = (one: typeof view): string[] => {
+      const layout = boardLayout(one, [], state, s, o)
+      return [boardText(one, [], s, o), layout.screen, frame(null, layout.screen, height, layout.focus) ?? '']
+    }
+    expect(drawn({ ...view, warning: failure, told })).toEqual(drawn({ ...view, warning: failure }))
+    const [printed, screen] = drawn({ ...view, told })
+    for (const text of [printed, screen]) expect(words(text!)).toContain(told)
+  }
+  const chat = chatText({ ...view, warning: failure, told }, [], [], s, '/synthetic/home')
+  expect(chat).toContain(failure)
+  expect(chat).toContain(told)
+})
