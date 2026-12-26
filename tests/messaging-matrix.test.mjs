@@ -104,6 +104,45 @@ test('the messaging matrix is generated from each receiver record and CI fails w
   } finally { rmSync(outside, { recursive: true, force: true }) }
 })
 
+// #852: the first table names what a person opens. A way of delivering that nobody opens is no row there, and no row is there twice.
+const peopleRows = table => {
+  const lines = table.split('\n'), at = lines.findIndex(line => line.startsWith('| You open |'))
+  assert.notEqual(at, -1, 'the table for a person comes first')
+  assert.ok(at < lines.findIndex(line => line.startsWith('| Host |')))
+  return lines.slice(at + 2, lines.indexOf('', at)).map(line => line.slice(2, -2).split(' | '))
+}
+
+test('the support table for a person has one row for each thing they open, in plain words (#852)', async () => {
+  const table = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root)
+  const rows = peopleRows(table), names = rows.map(row => row[0])
+  assert.deepEqual(names, [...new Set(names)])
+  assert.deepEqual(names.filter(name => name.startsWith('Antigravity')), ['Antigravity desktop app', 'Antigravity in a terminal (`agy`)'])
+  for (const row of rows) {
+    assert.equal(row.length, 5, row[0])
+    assert.doesNotMatch(row.join(' '), /\bTUI\b|xclusive|owner|proxy|Daemon|stdin|P\d|nextTurn|stepEnd|afterWait/, row[0])
+  }
+  const row = name => rows.find(one => one[0] === name)
+  assert.deepEqual(row('Antigravity desktop app').slice(1, 4), ['At once, or at its next turn', 'At its next turn', 'Copy it yourself'])
+  assert.deepEqual(row('Codex in a terminal').slice(1, 4), ['After a short wait, or at its next turn', 'When its current step ends', 'The board runs its next turn in the background'])
+  assert.deepEqual(row('Codex desktop app').slice(1, 4), ['After you quit it', 'Copy it yourself', 'The board runs its next turn in the background'])
+  // No live note, no promise: the board offers only Copy there.
+  assert.deepEqual(row('Hermes Agent in a terminal or a chat app').slice(1), ['Copy it yourself', 'Copy it yourself', 'Copy it yourself', 'Not yet'])
+  assert.match(row('Claude Code in a terminal')[4], /^\[2026-11-16\]\(\.\.\/docs\/validation\/2026-11-16-[a-z-]+\.md\)$/)
+})
+
+test('a receiver that no row of the support table names gets a row of its own there (#852)', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'agent-board-matrix-people-'))
+  try {
+    mkdirSync(join(directory, 'scripts'))
+    putRecord(directory, 'new.mjs', {
+      host: 'New Host', surfaces: [{ name: 'CLI', id: 'CLI', evidence: null }], tier: 3, primitive: '[P4]', isImplemented: true, agent: 'new', kind: 'mailbox',
+      routes: { idle: { line: 'stepEnd', record: 'docs/validation/2026-01-02-synthetic.md', surfaces: ['CLI'] }, working: { line: 'chatOpen', record: 'docs/validation/2026-01-02-synthetic.md', surfaces: ['CLI'] }, ended: { line: 'nextTurn', record: null, surfaces: [] } },
+    })
+    const rows = peopleRows(renderMatrix(await readReceiverRecords(directory), 'docs/MESSAGING.md', directory))
+    assert.deepEqual(rows.filter(one => one[0].startsWith('New Host')), [['New Host: CLI', 'As the turn that asked ends', 'When you open that chat again', 'Copy it yourself', 'Not yet']])
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
 const watchImports = `
 const fs = require('node:fs')
 const { syncBuiltinESMExports } = require('node:module')

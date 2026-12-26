@@ -738,6 +738,40 @@ restored on restart. They never send, retry, approve or create a progress block.
 
 <!-- messaging-matrix:start -->
 
+When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means that the card offers only **Copy answer**. The Supported agents tables in the [README](../README.md#supported-agents) say what did not pass its live run in the current release: follow the README where the two differ.
+
+| You open | It waits for your answer | It is working | You closed it | Tried live |
+| --- | --- | --- | --- | --- |
+| Claude Code in a terminal | At once | When its current step ends | Copy it yourself | [2026-11-16](../docs/validation/2026-11-16-send-to-claude-live.md) |
+| Claude desktop app, Code tab | At once | When its current step ends | Copy it yourself | [2026-12-02](../docs/validation/2026-12-02-claude-code-desktop-tab-live.md) |
+| Claude desktop app, a chat | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| Codex in a terminal | After a short wait, or at its next turn | When its current step ends | The board runs its next turn in the background | [2026-11-12](../docs/validation/2026-11-12-codex-cli-mailbox-live.md), [2026-11-13](../docs/validation/2026-11-13-codex-cli-wake-live.md), [2026-12-02](../docs/validation/2026-12-02-codex-cli-ended-resume-live.md) |
+| Codex desktop app | After you quit it | Copy it yourself | The board runs its next turn in the background | [2026-11-22](../docs/validation/2026-11-22-codex-app-reopen-live.md) |
+| Antigravity desktop app | At once, or at its next turn | At its next turn | Copy it yourself | [2026-11-13](../docs/validation/2026-11-13-antigravity-app-mailbox-live.md) |
+| Antigravity in a terminal (`agy`) | At once, or at its next turn | At its next turn | Copy it yourself | [2026-11-12](../docs/validation/2026-11-12-antigravity-tui-mailbox-live.md), [2026-11-26](../docs/validation/2026-11-26-antigravity-agy-stop-route-live.md) |
+| OpenCode in a terminal | At once | When its current step ends | Copy it yourself | [2026-11-16](../docs/validation/2026-11-16-opencode-send-live.md) |
+| OpenCode desktop app or web page | At once | When its current step ends | Copy it yourself | Not yet |
+| Cursor | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| Cursor in a terminal (`cursor-agent`) | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| Grok Build in a terminal | As the turn that asked ends | When its current step ends | Copy it yourself | [2026-11-29](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) |
+| Muse Code in a terminal | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| Hermes Agent in a terminal or a chat app | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| OpenClaw in a terminal | The board runs its next turn in the background | Copy it yourself | Copy it yourself | Not yet |
+| OpenClaw's web pages and desktop app | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| DeepSeek Harness web page | At once | Copy it yourself | Copy it yourself | [2026-11-08](../docs/validation/2026-11-08-deepseek-harness-live.md) |
+| DeepSeek Harness in a terminal or its desktop app | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| Gemini in a browser | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+| dot, Claude.ai, ChatGPT, DeepSeek or Grok in a browser | Copy it yourself | Copy it yourself | Copy it yourself | Not yet |
+
+- **Codex in a terminal**: after a short wait when Codex's background service runs the session (seconds with a Codex window open, up to 10 minutes without), and at its next turn when it does not.
+- **Codex desktop app**: closing its window is not enough: quit the app.
+- **Antigravity desktop app**: its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app. An answer goes in at once only while the board's sidecar is switched on in the app's Automations page.
+- **Antigravity in a terminal (`agy`)**: at once while `agy` keeps the turn that asked open, and at its next turn after that.
+- **OpenCode desktop app or web page**: its plugin reports it as the terminal, so the board treats it the same.
+- A program can also start Codex or `agy` itself and pass messages to it. Nobody opens such a session, so it has no row here; the next table lists it.
+
+### Every receiver, for contributors
+
 Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. Progress reporting is separate. Verified requires a `<date>-<host>-live.md` file for that surface; synthetic tests only establish Implemented. Unconnected targets use Tier 4 / [P5] Copy fallback, not a native receiver. Unknown means the roadmap names no primitive for this surface. Idle, Working and Ended give the route for a session in that state: `now`, `afterWait` (after a wait of about 10 minutes), `stepEnd` (when its step ends), `nextTurn`, `chatOpen` (when the chat opens again), `reopen` or `none`, with the live note that showed it; the board offers Send only on a route with a note.
 
 | Host | Surface | Tier | Primitive | Status | Live run | Receiver | Idle | Working | Ended |
