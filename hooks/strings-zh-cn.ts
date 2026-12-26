@@ -882,6 +882,7 @@ export const ZH_CN: Strings = {
   boardRestored: (at: string): string => `看板文件坏了，可能是电脑在保存时死机。看板已回到 ${at} 的样子；AI 之后的改动会在它下次报告时补上，你自己记的任务请检查一下。`,
   boardGone: '看板文件坏了，可能是电脑在保存时死机，而且没有备份，原来的任务不见了。AI 的任务会在它下次报告时回来；你自己记的任务请再写一次。',
   boardDamaged: (file: string, at: string, copy: string): string => `${file} 有一段坏了，可能是电脑在保存时死机，有些任务可能不见了。${at} 的备份在 ${copy}，需要的内容可以从那里抄回来。`,
+  boardDamagedHere: '看板文件坏了，可能是电脑在保存时死机，这里可能少了一些任务。用 /agent-board 打开看板，有备份的话它会告诉你。',
   progressIncomplete: (n: number): string => `progress.md 有一行标记未写完，可能有 ${n} 项工作未显示`,
   blockCutOff: (agent: string, day: string | null): string => `${day === null ? '' : `${day}的`}一个${agent === '' ? '' : ` ${agent} `}工作在 session 崩溃时被截断了，按原样显示；最后几行可能会出现两次。`,
   cleanUp: '清理',

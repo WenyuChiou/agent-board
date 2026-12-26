@@ -94,7 +94,7 @@ import {
   withAgentIdentity,
 } from './mirror'
 import type { ListedTask } from './mirror'
-import { baseName, doneKey, isTaskComplete, parseProgress, progressTail, STALE_MS } from './parse'
+import { baseName, doneKey, isCrashDamaged, isTaskComplete, parseProgress, progressTail, STALE_MS } from './parse'
 import { othersNote, sessionPushNote } from './others'
 import type { AgentClaim } from './session-liveness'
 import { claimOfSessionRecords, goneBlocks, hostHashOf, turnClaim, withoutProcessIdentity } from './session-liveness'
@@ -1434,6 +1434,7 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
         size: stat.size,
         projects,
         tornTail: progressTail(source),
+        isDamaged: isCrashDamaged(source),
         cutBlocks: cutOffBlocks(source),
         cutSpans: cutOffSpans(source),
       }))
@@ -1647,8 +1648,8 @@ const viewTime = async ($: EngineInterface): Promise<number> => (await read($, n
 // What the pane and the page say above the board when the file is cut off, the line
 // saying what the board cleared lately (its own, since it is not a warning), and the health
 // section at the bottom when a block has no end marker.
-const warningOf = (snap: { projects: readonly ProgressProject[]; tornTail?: { tasks: number } | null; cutBlocks?: readonly CutBlock[] }, s: Strings, seen: Readonly<Record<string, number>>, at: number): { warning?: string; isCleanable?: true; details?: string; pruned?: string; health?: string[] } => {
-  const lines = [...(snap.tornTail ? [s.progressIncomplete(snap.tornTail.tasks)] : []), ...(pageStateFailure === null ? [] : [s.pageStateFailed(pageStateFailure)])]
+const warningOf = (snap: { projects: readonly ProgressProject[]; tornTail?: { tasks: number } | null; isDamaged?: boolean; cutBlocks?: readonly CutBlock[] }, s: Strings, seen: Readonly<Record<string, number>>, at: number): { warning?: string; isCleanable?: true; details?: string; pruned?: string; health?: string[] } => {
+  const lines = [...(snap.isDamaged ? [s.boardDamagedHere] : []), ...(snap.tornTail ? [s.progressIncomplete(snap.tornTail.tasks)] : []), ...(pageStateFailure === null ? [] : [s.pageStateFailed(pageStateFailure)])]
   const finished = countManualDone(snap.projects, at, (_key, project, task) => handKeptSeenAt(seen, project, task, at))
   const details = storageDetails(finished, s)
   const pruned = prunedNote(measuredPruned, s)

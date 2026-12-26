@@ -930,6 +930,7 @@ export const ZH_TW = {
   boardRestored: (at: string): string => `看板檔案壞了，可能是電腦在存檔時當機。看板已回到 ${at} 的樣子；AI 之後的變動會在它下次回報時補上，你自己記的任務請檢查一下。`,
   boardGone: '看板檔案壞了，可能是電腦在存檔時當機，而且沒有備份，原本的任務不見了。AI 的任務會在它下次回報時回來；你自己記的任務請再寫一次。',
   boardDamaged: (file: string, at: string, copy: string): string => `${file} 有一段壞了，可能是電腦在存檔時當機，有些任務可能不見了。${at} 的備份在 ${copy}，需要的內容可以從那裡抄回來。`,
+  boardDamagedHere: '看板檔案壞了，可能是電腦在存檔時當機，這裡可能少了一些任務。用 /agent-board 打開看板，有備份的話它會告訴你。',
   progressIncomplete: (n: number): string => `progress.md 有一行標記未寫完，可能有 ${n} 項工作未顯示`,
   blockCutOff: (agent: string, day: string | null): string => `${day === null ? '' : `${day}的`}一個${agent === '' ? '' : ` ${agent} `}工作在 session 當掉時被截斷了，照原樣顯示；最後幾行可能會出現兩次。`,
   cleanUp: '清理',
