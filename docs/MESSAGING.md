@@ -453,10 +453,11 @@ store errors suggest moving a possibly damaged `messages.json` out before retryi
 A computer that stops in the middle of a save can leave `messages.json` full of zeros, empty
 or cut short. The next start of the page moves such a file to
 `messages.json.torn-<time>-<PID>`, goes on with a new one, and says on the page for a day
-that an answer may be lost: look in the AI's session before you answer again. The first start
-after seven days removes the copy. Until then a send that names an id the new file does not
-know is refused (`--send … --id` says why, `board_send` answers `MESSAGE_HISTORY_LOST`), since
-that message may have arrived; without the id it is a new message and goes. Other programs are
+that an answer may be lost: look in the AI's session before you answer again. For seven days
+after that start a send that names an id the new file does not know is refused (`--send … --id`
+says why, `board_send` answers `MESSAGE_HISTORY_LOST`), since that message may have arrived;
+without the id it is a new message and goes. The first start after those seven days removes the
+copy. Other programs are
 not stopped this way: when an older version of these commands (`npx` runs the one that the
 Claude Code plugin wrote, where it is there) or a program made with the adapter API below
 repeats a send by its id, it goes in again, as it does with a whole file a day after the
