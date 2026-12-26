@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -132,45 +132,39 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
   return copy === null ? null : { bytes, copyAt, unused: copy }
 }
 
-// Called before the board is written: a copy that is not used gets a second name, as a cut-off last task gets a file of its
-// own, since some of its lines may be nowhere else. When that fails the damaged board must stay. It is the same file under
-// both names (a hard link), so taking the first name away afterwards loses nothing, whatever happens to other files. The
-// second name comes from the text. A second try finds this very file there. Anything else with that name stays as it is, and
-// the copy gets the next free name. When another program has put another file in the copy's place since it was read, that one
-// keeps its second name too, and the text that was read goes to a new file, as on a disk with no hard links.
+// Called before the board is written: a copy that is not used moves to a name of its own, as a cut-off last task gets a file
+// of its own, since some of its lines may be nowhere else. When that fails the damaged board must stay. The file itself
+// moves, onto an empty one made for it, so nothing with text in it is replaced or deleted here. When it does not hold what
+// was read (another program put its own file in the copy's place, or took this one away), that text goes to a new file too.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
-  const copy = copyPath(progress), name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
-  for (let n = 1; ; n += 1) {
-    const file = n === 1 ? name : `${name}-${n}`
-    try { linkSync(copy, file) } catch (error) {
-      if ((error as { code?: string }).code !== 'EEXIST') return createUnused(name, mended.unused)
-      if (!isSameFile(file, copy)) continue
-    }
-    if (!readFileSync(file).equals(mended.unused)) createUnused(name, mended.unused)
-    return
+  const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
+  const file = createNext(name, Buffer.alloc(0))
+  try { renameSync(copyPath(progress), file) } catch (error) {
+    try { unlinkSync(file) } catch {}
+    if ((error as { code?: string }).code !== 'ENOENT') throw error
   }
+  if (!isHolding(file, mended.unused)) createNext(name, mended.unused)
 }
-const isSameFile = (one: string, other: string): boolean => {
-  try {
-    const [a, b] = [one, other].map(file => lstatSync(file, { bigint: true }))
-    return a!.dev === b!.dev && a!.ino === b!.ino
-  } catch { return false }
+const isHolding = (file: string, bytes: Buffer): boolean => {
+  try { return readFileSync(file).equals(bytes) } catch { return false }
 }
-const createUnused = (name: string, bytes: Buffer): void => {
+const createNext = (name: string, bytes: Buffer): string => {
   for (let n = 1; ; n += 1) {
     const file = n === 1 ? name : `${name}-${n}`
-    try { return create(file, bytes) } catch (error) {
+    try {
+      create(file, bytes)
+      return file
+    } catch (error) {
       if ((error as { code?: string }).code !== 'EEXIST') throw error
     }
   }
 }
 
-// Called right after it: when the board was put back, and how old the copy was. A board that was not put back goes on
-// without the copy, since a later write could put another one in its place.
+// Called right after it: when the board was put back, and how old the copy was.
 export const noteRestored = (progress: string, mended: MendedBoard, now: number): void => {
+  if (mended.unused !== null) return
   try {
-    if (mended.unused !== null) return unlinkSync(copyPath(progress))
     place(progress, restoredPath(progress), Buffer.from(`${JSON.stringify({ version: 1, at: new Date(now).toISOString(), copyAt: mended.copyAt })}\n`))
   } catch {}
 }
