@@ -2653,15 +2653,20 @@ test('a completion turn releases a background launch whose save is still held (#
   await $.prompt.submit({ text: notice, origin: { kind: 'task-notification' }, wait: false })
   let hasStarted = false
   const starting = $.turn.start({ text: notice, turnId: 't2' }).then(() => { hasStarted = true })
+  const jobs = (): unknown => { const { backgroundJobs = 0, backgroundJobIds = [] } = shared[`mirror:${SESSION}`] as ProgressMirror; return { backgroundJobs, backgroundJobIds } }
   try {
     await clock.advance(1)
     expect(hasStarted).toBe(true)
+    // The job is off before the held save has come back.
+    await $.turn.complete({ answer: 'Finished.', durationMs: 1, isAborted: true, turnId: 't2', reason: 'answer' })
+    expect(jobs()).toEqual(NO_JOBS)
+    expect(world.files.get(FILE) ?? '').toContain('state=waiting')
   } finally {
     release()
   }
   await starting
-  await $.turn.complete({ answer: 'Finished.', durationMs: 1, isAborted: true, turnId: 't2', reason: 'answer' })
-  expect((shared[`mirror:${SESSION}`] as ProgressMirror).backgroundJobs ?? 0).toBe(0)
+  await clock.advance(10)
+  expect(jobs()).toEqual(NO_JOBS)
   expect(world.files.get(FILE) ?? '').toContain('state=waiting')
 })
 
@@ -2881,7 +2886,93 @@ test('a summary that is stored only after its session has ended does not bring i
   store()
   await letGo()
   expect(mirror()).toMatchObject({ state: 'ended' })
-  expect(blockOf(world)).not.toContain('state=waiting')
+  expect(blockOf(world)).toContain('state=ended')
+})
+
+test('a summary that a stuck save holds back does not take away the question of the next turn (#2838)', async ($, on) => {
+  const { world, clock, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.tasks.some(task => task.subject === 'Write the tests'), { hasList: false })
+  await launchBackground($, 'job-1')
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started them\nNEXT: Write the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Started.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  // The end notice starts the next turn, which asks something. The summary before it is still on its way.
+  Object.assign(world, { messages: BACKGROUND_MESSAGES, reply: (prompt: string) => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Read the results\nASK: Which browser is next?' : undefined })
+  await hearEnd($, 'job-1')
+  expect(await soon($.turn.start({ text: ended('job-1'), turnId: 't2' }))).toBe(true)
+  expect(await soon(endTurn($, 't2', 'Which browser is next?'))).toBe(true)
+  await clock.advance(10)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(blockOf(world)).toContain('Which browser is next?')
+  await letGo()
+  expect(mirror().tasks.map(task => `${task.status} ${task.subject}`).sort()).toEqual(['completed Read the results', 'completed Started them', 'in_progress Which browser is next?'])
+  expect(blockOf(world)).toContain('state=waiting')
+  expect(blockOf(world)).toContain('Which browser is next?')
+})
+
+test('a summary that a stuck save holds back until the session is done leaves it ended (#2838)', async ($, on) => {
+  const { world, clock, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.tasks.some(task => task.subject === 'Write the tests'), { hasList: false })
+  Object.assign(world, { messages: BACKGROUND_MESSAGES, reply: (prompt: string) => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran them' : undefined })
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  await clock.advance(10)
+  expect(await soon($.turn.start({ text: 'Go on', turnId: 't2' }))).toBe(true)
+  await launchBackground($, 'job-1')
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started more\nNEXT: Write the tests' : undefined
+  expect(await soon(endTurn($, 't2', 'Started.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a job whose end could not be saved is not left in a session without a list that ends (#2838)', async ($, on) => {
+  const { mirror, soon, clock } = await heldSaves($, on, one => one.backgroundJobs === 0, { how: 'fail', hasList: false })
+  await launchBackground($, 'job-1')
+  await clock.advance(10)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1 })
+  await hearEnd($, 'job-1', 't1')
+  await clock.advance(10)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't1', reason: 'aborted' })
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+})
+
+// A session that ended with a step left and was taken up again: the reload finds its mirror as it was.
+const endedMirror = (): ProgressMirror => ({
+  ...emptyMirror(SESSION, 'persona_framework', Date.parse('2026-10-16T11:00:00Z')),
+  state: 'ended', firstPrompt: 'Run the tests', title: 'Run the tests', isTitleFinal: true,
+  tasks: [{ id: '1', subject: 'Check the tests', status: 'pending', activeForm: '', waiting: null, why: null, ask: null, options: [], command: null, link: null, blocked: null, blockedBy: [] }],
+})
+const takenUp = async ($: Engine, on: On, held: ProgressMirror): Promise<World> => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true, shared: {} }
+  engineBeneath(on, world)
+  outside(on, world)
+  on('state.get', { plugin: 'agent-board', key: 'mine' }, async ($, e, next) => {
+    const got = await next(e) as unknown as { value: { value?: unknown; version: number } }
+    return ((got.value.value ?? null) === null ? { value: { ...got.value, value: held } } : got) as never
+  })
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  return world
+}
+
+test('a background job counts in a session that was taken up again after its end and then reloaded (#2838)', async ($, on) => {
+  const world = await takenUp($, on, endedMirror())
+  await $.turn.start({ text: 'Go on', turnId: 't1' })
+  await launchBackground($, 'job-1')
+  await endTurn($, 't1')
+  expect(world.shared?.[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['job-1'] })
+  expect(blockOf(world)).toContain('state=working')
+})
+
+test('sync brings a session that ended up to date with its list (#2838)', async ($, on) => {
+  const held = endedMirror()
+  const world = await takenUp($, on, { ...held, tasks: held.tasks.map(task => ({ ...task, status: 'completed' as const })) })
+  await $.command.run({ ...TIDY, args: 'sync' })
+  expect(world.shared?.[`mirror:${SESSION}`]).toMatchObject({ state: 'done' })
+  expect(blockOf(world)).toContain('state=done')
 })
 
 test('a question asked in a later turn while a background job runs still waits on you', async ($, on) => {
