@@ -335,7 +335,7 @@ const steps = [
       // The answer alone between the markers, and the question it answers quoted before them.
       const delivered = actor.received.filter(message => message.text === answer)
       assert.equal(delivered.length, 1, 'Answer deliveries')
-      assert.ok(delivered[0].prompt.split('<<<AB-')[0].includes(`「${question}」`), 'The question is quoted with the answer')
+      assert.ok(delivered[0].prompt.split('<<<AB-')[0].includes(`"${question}"`), 'The question is quoted with the answer')
       // The stand-in agent's next report resolves the question it just took.
       block(world, { agent: 'codex', resume: agentSession, dir: world.root, title, steps: ['- [~] Ship the synthetic gateway'] })
       await seenWithin(async () => { await server.page(); return server.dom.section('needs').includes(question) }, value => !value, 5000)

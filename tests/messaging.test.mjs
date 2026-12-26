@@ -2551,12 +2551,12 @@ test('an answer pressed on one of three questions tells the AI which of them it 
   const ask = (await board.call('/api/board')).body.model.asks.find(one => one.text === 'Ship on Friday?')
   assert.equal((await board.call('/api/act', { key: ask.key, type: 'message', id: 'AB-THREE-1', text: 'Yes', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })).status, 200)
   const [claimed] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
-  assert.match(claimed.prompt, /「Ship on Friday\?」[^\n]*\n[^\n]*\n<<<AB-[0-9a-f]+\nYes\nAB-/)
+  assert.match(claimed.prompt, /"Ship on Friday\?"[^\n]*\n[^\n]*\n<<<AB-[0-9a-f]+\nYes\nAB-/)
   assert.doesNotMatch(claimed.prompt, /Delete the old page|Tell the team/)
   // Handed back unsent, it goes out again with its question.
   assert.equal((await board.call('/api/messages/receipt', { connection: connected.id, secret: connected.secret, id: 'AB-THREE-1', nonce: claimed.nonce, status: 'unsent' })).status, 200)
   const [again] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
-  assert.match(again.prompt, /「Ship on Friday\?」[^\n]*\n[^\n]*\n<<<AB-[0-9a-f]+\nYes\nAB-/)
+  assert.match(again.prompt, /"Ship on Friday\?"[^\n]*\n[^\n]*\n<<<AB-[0-9a-f]+\nYes\nAB-/)
   // The board keeps the answer as the person gave it, so the page shows only that.
   assert.equal(JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-THREE-1').text, 'Yes')
 }))
@@ -2569,7 +2569,7 @@ test('an answer names its question with the part after a dash too', async () => 
   assert.equal(ask.text, 'Write the release notes')
   assert.equal((await board.call('/api/act', { key: ask.key, type: 'message', id: 'AB-DASH-1', text: 'Redis', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })).status, 200)
   const [claimed] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
-  assert.match(claimed.prompt, /「Write the release notes — Which database do we name\?」[^\n]*\n[^\n]*\n<<<AB-[0-9a-f]+\nRedis\nAB-/)
+  assert.match(claimed.prompt, /"Write the release notes — Which database do we name\?"[^\n]*\n[^\n]*\n<<<AB-[0-9a-f]+\nRedis\nAB-/)
 }))
 
 test('a private folder check accepts only a protected folder with one full-control entry for the current user', () => {
