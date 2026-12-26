@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url'
 import { findProgram, permitStarts, selectCodex, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
 import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
-import { installCommand, installContext } from './setup-command.mjs'
+import { installCommand, installContext, stopCommand } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
 // A Codex named with --codex-bin is resolved once, here, before the question: the question shows this real file, and the
@@ -192,6 +192,7 @@ const summaries = [
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
     "removeAsides": "Lock files that doctor moved aside stay too: {files}",
     "removeDoneAsides": "Removed from: {agents}. {progress}, its history and the lock files doctor moved aside ({files}) stay.",
+    "removeCloses": "If the board page is open, this removal closes it first.",
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
@@ -309,6 +310,7 @@ const summaries = [
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
     "removeAsides": "doctor 移開的鎖檔也會保留：{files}",
     "removeDoneAsides": "已從這些 AI 移除：{agents}。{progress}、歷史紀錄與 doctor 移開的鎖檔（{files}）都保留。",
+    "removeCloses": "看板網頁若開著，這次移除會先關閉它。",
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -426,6 +428,7 @@ const summaries = [
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
     "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeDoneAsides": "已从这些 AI 移除：{agents}。{progress}、历史记录与 doctor 移开的锁文件（{files}）都保留。",
+    "removeCloses": "看板网页若开着，这次移除会先关闭它。",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -761,14 +764,20 @@ const main = () => {
     available = selected.filter((agent, i) => !plans[i].conflicts.length)
   }
   if (selected.length && !available.length) process.exitCode = 1
-  const results = plans.map((plan, i) => {
-    if (!isShowingApplied || plan.conflicts.length) return plan
+  const results = [...plans]
+  const applyPlan = i => {
+    const plan = plans[i]
+    if (!isShowingApplied || plan.conflicts.length) return
     // An unchanged install still rewrites its manifest; keep a second run read-only.
-    if (!plan.changes.length) return { ...plan, applied: true }
-    const applied = run(selected[i], true)
+    if (!plan.changes.length) { results[i] = { ...plan, applied: true }; return }
+    results[i] = run(selected[i], true)
     if (isProgressing) say(words('applyAgentDone', { host: names[selected[i]] }))
-    return applied
-  })
+  }
+  // A removal that can close the board's page goes first: a page that stays stops it, and then no other agent has lost a file.
+  // One that keeps files other agents share can come to close it as well, when another remove has taken those agents since.
+  const isFirst = i => plans[i].closesPage === true || plans[i].keptShared?.length > 0
+  const order = plans.map((_, i) => i)
+  for (const i of [...order.filter(isFirst), ...order.filter(i => !isFirst(i))]) applyPlan(i)
   if (isJson && !isUpdate) {
     // Structured output carries the terms line too, whenever a plan writes the sidecar's files.
     process.stdout.write(`${JSON.stringify({ targets: selected, plans: results, applied: apply && available.length > 0, ...(!isRemove && hasSidecar(results) ? { sidecarNotice: words('sidecarTerms') } : {}) }, null, 2)}\n`)
@@ -924,6 +933,7 @@ const main = () => {
   // person does not run the trust command for nothing.
   for (const untrusted of trustAfterApply.values()) if (untrusted.length === 0) lines.push(words('codexTrustHeld'))
   lines.push(...versionAfterApply)
+  if (isRemove && !apply && results.some(plan => plan.closesPage && !plan.conflicts.length)) lines.push(words('removeCloses'))
   if (isRemove && results.length) {
     const progress = results[0]?.progress || join(data, 'progress.md')
     const progressDir = dirname(progress)
@@ -1207,7 +1217,7 @@ const main = () => {
       // A board left running keeps its script, so the stop command named here can still run it.
       if (closing.error || (board !== 'none' && board !== 'stopped')) {
         process.exitCode = 1
-        process.stdout.write(`${words('removeStopFailed', { command: `${launcher} stop` })}\n`)
+        process.stdout.write(`${words('removeStopFailed', { command: stopCommand(launcher, first.data, boardProgress, quote) })}\n`)
         return
       }
     }

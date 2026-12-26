@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { endWaiter } from './helpers/end-waiter.mjs'
+import { privateRuntimeFolderAsync, writePrivateRuntimeFile } from '../scripts/runtime-folder.ts'
 
 const installer = fileURLToPath(new URL('../scripts/setup-agent.mjs', import.meta.url))
 const launcher = fileURLToPath(new URL('../bin/agent-board.mjs', import.meta.url))
@@ -695,21 +696,31 @@ describe('setup --remove', { concurrency: 4 }, () => {
     mkdirSync(folder, { recursive: true, mode: 0o700 })
     return join(folder, `agent-board-${createHash('sha256').update(resolve(progress), 'utf8').digest('hex').slice(0, 16)}.json`)
   }
+  let startedStandIns = 0
   // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
-  // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
+  // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`, but not the question
+  // which board it is (a GET of /api/ping with its token): it answers that with `path` and, unless empty, the data folder
+  // `data`. `isOther`: another program, which answers 200 to everything and knows no board.
   // `name`: the process name the board runs under (Linux), set in /proc/self/comm before it is ready (Node 24 names its main
   // thread MainThread whatever the program's name). `exits`: whether a 200 ends it.
-  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true } = {}) => {
-    const script = join(home, 'stand-in-board.cjs'), log = join(home, 'stand-in-requests.log')
+  // `watch`: the board ends 700 ms after its 200 and logs how many of these files are there then. A `status` of 0 never answers.
+  // `slowMs`: how long a request without this board's token waits for its 403.
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true, watch = [], slowMs = 0, data = '', isOther = false } = {}) => {
+    const script = join(home, `stand-in-board-${startedStandIns += 1}.cjs`), log = script.replace(/\.cjs$/, '.log')
     writeFileSync(script, [
       "const http = require('node:http'), fs = require('node:fs')",
-      "const [file, path, status, log, exits, name] = process.argv.slice(2)",
+      "const [file, path, status, log, exits, name, watched, slowMs, data, isOther] = process.argv.slice(2), watch = JSON.parse(watched)",
+      "const end = () => { if (watch.length) fs.appendFileSync(log, 'ended with ' + watch.filter(one => fs.existsSync(one)).length + ' files\\n'); process.exit(0) }",
       "if (name) fs.writeFileSync('/proc/self/comm', name)",
       "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
+      "  const isKnown = req.headers['x-board-token'] === 'stand-in' && isOther !== 'yes'",
+      "  if (isKnown && req.method === 'GET' && req.url === '/api/ping') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ path, ...(data ? { dataDirectory: data } : {}) })); return }",
       "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
-      "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { res.writeHead(403); res.end('{}'); return }",
+      "  if (isOther === 'yes') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); return }",
+      "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { setTimeout(() => { res.writeHead(403); res.end('{}') }, Number(slowMs)); return }",
       "  try { JSON.parse(body) } catch { res.writeHead(400); res.end('{}'); return }",
-      "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200' && exits === 'yes') process.exit(0) })",
+      "  if (status === '0') return",
+      "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200' && exits === 'yes') setTimeout(end, watch.length ? 700 : 0) })",
       "}) })",
       "server.listen(0, '127.0.0.1', () => { const port = server.address().port; fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port, url: 'http://127.0.0.1:' + port + '/?t=stand-in', path, built: '' })); process.stdout.write('ready\\n') })",
     ].join('\n'))
@@ -717,7 +728,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // first process reaps nothing does.
     const quote = word => `'${word.replaceAll("'", "'\\''")}'`
     const node = process.execPath
-    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name]
+    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name, JSON.stringify(watch), String(slowMs), data, isOther ? 'yes' : 'no']
     const child = isUnreaped
       ? spawn('/bin/sh', ['-c', `${[node, ...args].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
       : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
@@ -1004,6 +1015,377 @@ describe('setup --remove', { concurrency: 4 }, () => {
       if (held === null) renameSync(`${folder}-moved`, folder)
       assert.equal(held, null, 'the data folder is free when the board counts as ended')
     } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  // `remove --apply` and the installed helper's `--remove --agent <name> --apply` ask no question, and a page the removal
+  // leaves open keeps running with no script left to stop it: both close the page of the board they take away first.
+  // The record as the page writes it: on Windows the board script reads only one that no other account can open.
+  const writeRecord = async (file, text) => {
+    if (process.platform !== 'win32') { writeFileSync(file, text, { mode: 0o600 }); return }
+    rmSync(file, { force: true })
+    await privateRuntimeFolderAsync(dirname(file))
+    writePrivateRuntimeFile(file, text)
+  }
+  const pageStandIn = async (home, options = {}) => {
+    const board = await standIn(home, { data: join(home, '.agent-board'), ...options })
+    const file = options.file ?? recordOf(home)
+    await writeRecord(file, readFileSync(file, 'utf8'))
+    return board
+  }
+  const applyRemove = (home, args = [], env = {}) => runNode(installer, ['--home', home, '--lang', 'en', '--remove', '--apply', ...args], { cwd: home, env: { ...makeEnv(home), ...env } })
+  const helperRemove = (home, agent, args = [], env = {}) => runNode(join(home, '.agent-board', 'agent-board.mjs'), ['--home', home, '--lang', 'en', '--remove', '--agent', agent, ...args], { cwd: home, env: { ...makeEnv(home), ...env } })
+  const PAGE_STAYS = /^agent-board: the board page is still open, so nothing was removed for (?:Codex|Cursor)\. It may be sending your answer to an AI: wait a moment, stop it with `npx @wenyuchiou\/agent-board stop`, then run remove again\.$/m
+  const isGone = home => { for (const file of setupFiles(home)) assert.ok(!existsSync(file), `${file} is removed`) }
+
+  test('remove --apply closes the idle board page before it removes the board script', () => removeHome('setup-remove-page-apply-', async ({ home }) => {
+    const board = await pageStandIn(home, { watch: setupFiles(home) })
+    try {
+      const result = await applyRemove(home, ['--json'])
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close', `ended with ${setupFiles(home).length} files`], 'one close request, and every setup file is there until the page has ended')
+      assert.equal(JSON.parse(result.stdout).applied, true)
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  test('the installed helper remove of the last agent closes the board page first', () => removeHome('setup-remove-page-helper-', async ({ home }) => {
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const first = await helperRemove(home, 'codex', ['--apply'])
+      assert.equal(first.status, 0, first.stderr + first.stdout)
+      assert.equal(await answers(address), true, 'the page stays while Cursor uses the board')
+      const last = await helperRemove(home, 'cursor', ['--apply'])
+      assert.equal(last.status, 0, last.stderr + last.stdout)
+      assert.equal(await answers(address), false, `no page is left on the address\n${last.stdout}`)
+      assert.equal(existsSync(recordOf(home)), false, 'the page took its address record with it')
+      isGone(home)
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  test('remove --apply removes nothing while the board page sends a reply and names stop and remove again', () => removeHome('setup-remove-page-busy-', async ({ home }) => {
+    const board = await pageStandIn(home, { status: 409 })
+    try {
+      const read = keptTree(home)
+      const before = read()
+      const result = await applyRemove(home)
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.match(result.stderr + result.stdout, PAGE_STAYS)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.deepEqual(read(), before, 'every file stays')
+      assert.equal((await helperRemove(home, 'codex', ['--removing', 'codex,cursor', '--apply'])).status, 1, 'the installed helper refuses too')
+      assert.deepEqual(read(), before, 'every file still stays')
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply removes nothing while the board page takes the request and says nothing', () => removeHome('setup-remove-page-silent-', async ({ home }) => {
+    const board = await pageStandIn(home, { status: 0 })
+    try {
+      const read = keptTree(home)
+      const before = read()
+      const result = await applyRemove(home)
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.match(result.stderr + result.stdout, PAGE_STAYS)
+      assert.deepEqual(read(), before)
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply counts a record whose process has ended as no page', () => removeHome('setup-remove-page-dead-', async ({ home }) => {
+    const pid = 9999999
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+    await writeRecord(recordOf(home), JSON.stringify({ pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
+    const result = await applyRemove(home)
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    isGone(home)
+  }))
+
+  test('remove --apply never signals a program that took a dead page number and removes the files', () => removeHome('setup-remove-page-reused-', async ({ home }) => {
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { windowsHide: true, stdio: 'ignore' })
+    try {
+      // A port that was free a moment ago: nothing of the board answers there.
+      const probe = await standIn(home, { file: join(home, 'probe.json') })
+      const { port } = JSON.parse(readFileSync(join(home, 'probe.json'), 'utf8'))
+      const ended = new Promise(done => probe.child.once('exit', done))
+      probe.stop()
+      await ended
+      await writeRecord(recordOf(home), JSON.stringify({ pid: other.pid, port, url: `http://127.0.0.1:${port}/?t=gone`, path: join(home, '.agent-board', 'progress.md'), built: '' }))
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.ok(other.exitCode === null && other.signalCode === null, 'the other program still runs')
+      isGone(home)
+    } finally { other.kill() }
+  }))
+
+  // As a Windows computer that takes two seconds to refuse a closed port: a slow no is still a no, not a page that stays.
+  test('remove --apply removes the files when another program at the recorded port takes over two seconds to say no', () => removeHome('setup-remove-page-slow-', async ({ home }) => {
+    const other = await standIn(home, { slowMs: 2300 })
+    try {
+      await writeRecord(recordOf(home), readFileSync(recordOf(home), 'utf8').replace('?t=stand-in', '?t=old-board'))
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(other.requests(), ['GET /api/ping'], 'it was asked once which board it is, and not to close')
+      assert.equal(other.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { other.stop() }
+  }))
+
+  test('remove --apply sends no request for a record that is zeros or a link', () => removeHome('setup-remove-page-zeros-', async ({ home, run }) => {
+    await writeRecord(recordOf(home), '\0'.repeat(180))
+    const result = await applyRemove(home)
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    isGone(home)
+    // Making a link needs rights a Windows account may not have.
+    if (process.platform === 'win32') return
+    assert.equal((await run('--agent', 'codex,cursor', '--apply')).status, 0)
+    rmSync(recordOf(home))
+    const real = join(home, 'elsewhere.json')
+    const board = await standIn(home, { file: real })
+    try {
+      symlinkSync(real, recordOf(home))
+      const linked = await applyRemove(home)
+      assert.equal(linked.status, 0, linked.stderr + linked.stdout)
+      assert.deepEqual(board.requests(), [])
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply closes the page of the recorded progress file and leaves the other page alone', () => removeHome('setup-remove-page-other-', async ({ home }) => {
+    const other = join(home, 'other', 'progress.md')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, '## Other\n')
+    const own = await pageStandIn(home)
+    const elsewhere = await pageStandIn(home, { file: recordOf(home, other), path: other })
+    try {
+      const result = await applyRemove(home, [], { CLAUDE_PROGRESS_FILE: other })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(own.requests(), ['POST /api/close'])
+      assert.deepEqual(elsewhere.requests(), [], 'the board CLAUDE_PROGRESS_FILE names gets no request')
+      isGone(home)
+    } finally { own.stop(); elsewhere.stop() }
+  }))
+
+  test('a refused remove names the recorded progress file in its stop command when CLAUDE_PROGRESS_FILE names another', () => removeHome('setup-remove-page-named-', async ({ home }) => {
+    const board = await pageStandIn(home, { status: 409 })
+    try {
+      const result = await applyRemove(home, [], { CLAUDE_PROGRESS_FILE: join(home, 'other', 'progress.md') })
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      const said = (result.stderr + result.stdout).match(/`npx @wenyuchiou\/agent-board stop --progress-file (.+)`/)
+      assert.ok(said, result.stderr + result.stdout)
+      assert.equal(resolve(said[1].replace(/^["']|["']$/g, '')), join(home, '.agent-board', 'progress.md'))
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply removes nothing when the board page agrees to close and does not end', () => removeHome('setup-remove-page-lingers-', async ({ home }) => {
+    const board = await pageStandIn(home, { exits: false })
+    try {
+      const read = keptTree(home)
+      const before = read()
+      const result = await applyRemove(home)
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.match(result.stderr + result.stdout, PAGE_STAYS)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.deepEqual(read(), before, 'every file stays')
+      assert.ok(existsSync(recordOf(home)), 'the address record stays, so stop still finds the page')
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply counts a page that ended but is not yet reaped as closed', { skip: process.platform !== 'linux' && 'reads Linux process states' }, () => removeHome('setup-remove-page-zombie-', async ({ home }) => {
+    const board = await pageStandIn(home, { isUnreaped: true })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  test('the stop command of a refused remove finds the page of a board in a data folder of its own', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-page-folder-'))
+    const data = join(home, 'my boards', 'data')
+    const progress = join(data, 'progress.md')
+    const env = makeEnv(home)
+    let board = null
+    try {
+      const place = ['--home', home, '--lang', 'en', '--data-dir', data]
+      const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env })
+      assert.equal(install.status, 0, install.stderr + install.stdout)
+      const record = recordOf(home, progress)
+      board = await pageStandIn(home, { file: record, path: progress, status: 409, data })
+      const address = readFileSync(record, 'utf8')
+      const reaches = async (refused, command) => {
+        assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+        const said = (refused.stderr + refused.stdout).match(command)
+        assert.ok(said, refused.stderr + refused.stdout)
+        // The words as a shell reads them, run through the package's own launcher.
+        const words = [...said[1].matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(one => one[1] ?? one[2] ?? one[3])
+        const asked = board.requests().length
+        await runNode(launcher, words, { cwd: home, env })
+        assert.ok(board.requests().length > asked, `the named command reaches this page: ${said[1]}`)
+        // A stop that takes the record for an old one removes it.
+        await writeRecord(record, address)
+      }
+      await reaches(await runNode(installer, [...place, '--remove', '--apply'], { cwd: home, env }), /`npx @wenyuchiou\/agent-board (stop --data-dir .+?)`/)
+      await reaches(await answered(installer, [...place, '--remove'], { cwd: home, env: { ...env, ...TTY }, input: 'y\n' }), /Stop it with npx @wenyuchiou\/agent-board (stop --data-dir .+?), then run remove again\./)
+    } finally {
+      board?.stop()
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
+  test('remove --apply of one agent leaves the page running while another agent keeps the script', () => removeHome('setup-remove-page-one-', async ({ home }) => {
+    const board = await pageStandIn(home)
+    try {
+      const result = await applyRemove(home, ['--agent', 'codex'])
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), [])
+      assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')))
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply that an edited file blocks asks no page to close', () => removeHome('setup-remove-page-edited-', async ({ home }) => {
+    const board = await pageStandIn(home)
+    try {
+      for (const file of hookFiles(home)) writeFileSync(file, readFileSync(file, 'utf8').replace('"timeout": 3', '"timeout": 4'))
+      const read = keptTree(home)
+      const before = read()
+      const result = await applyRemove(home)
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), [])
+      assert.deepEqual(read(), before)
+    } finally { board.stop() }
+  }))
+
+  test('a remove preview says the apply also closes the board page and closes nothing', () => removeHome('setup-remove-page-preview-', async ({ home, run }) => {
+    const board = await pageStandIn(home)
+    const CLOSES = /^If the board page is open, this removal closes it first\.$/gm
+    try {
+      const whole = await run('--remove')
+      assert.equal(whole.status, 0, whole.stderr)
+      assert.equal(whole.stdout.match(CLOSES)?.length, 1, whole.stdout)
+      const one = await run('--remove', '--agent', 'codex')
+      assert.equal(one.stdout.match(CLOSES), null, 'Cursor keeps the board, so this removal closes nothing')
+      assert.equal((await helperRemove(home, 'codex')).stdout.match(CLOSES), null)
+      assert.equal((await helperRemove(home, 'codex', ['--removing', 'codex,cursor'])).stdout.match(CLOSES)?.length, 1)
+      assert.deepEqual(board.requests(), [])
+    } finally { board.stop() }
+  }))
+
+  test('a refused remove of several agents finishes on the next remove after stop', () => removeHome('setup-remove-page-again-', async ({ home }) => {
+    const board = await pageStandIn(home, { status: 409 })
+    const ended = new Promise(done => board.child.once('exit', done))
+    const refused = await applyRemove(home)
+    board.stop()
+    await ended
+    assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+    assert.match(refused.stderr + refused.stdout, PAGE_STAYS)
+    const second = await applyRemove(home)
+    assert.equal(second.status, 0, second.stderr + second.stdout)
+    assert.deepEqual(board.requests(), ['POST /api/close'], 'the second run finds no page to ask')
+    isGone(home)
+  }))
+
+  // After a restart the recorded number and port can both belong to another program, and one that says yes to everything
+  // must not hold the removal back until that program ends.
+  test('remove --apply removes the files when another program at the recorded port says yes to every request', () => removeHome('setup-remove-page-yes-', async ({ home }) => {
+    const other = await pageStandIn(home, { isOther: true })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(other.requests(), ['GET /api/ping'], 'it is not asked to close')
+      assert.equal(other.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { other.stop() }
+  }))
+
+  // Two installations, each in a data folder of its own, can keep one progress file, and the page belongs to the one that serves it.
+  test('remove --apply leaves the page of another installation of the same progress file running', () => removeHome('setup-remove-page-two-', async ({ home }) => {
+    const theirs = join(home, 'second board')
+    mkdirSync(theirs)
+    const board = await pageStandIn(home, { data: theirs })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), [], 'their page is not asked to close')
+      assert.equal(board.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  // A page of 0.25.1 or older does not say which data folder it runs from, so it can belong to either installation.
+  test('remove --apply leaves a page that does not name its data folder running', () => removeHome('setup-remove-page-old-', async ({ home }) => {
+    const board = await pageStandIn(home, { data: '' })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), [], 'it is not asked to close')
+      assert.equal(board.child.exitCode, null, 'and still runs')
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  test('remove --apply closes the page that names the data folder in another spelling', () => removeHome('setup-remove-page-spelling-', async ({ home }) => {
+    const folder = join(home, '.agent-board')
+    const board = await pageStandIn(home, { data: process.platform === 'win32' ? folder.toUpperCase() : `${home}/./.agent-board/` })
+    try {
+      const result = await applyRemove(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      isGone(home)
+    } finally { board.stop() }
+  }))
+
+  // The plugin's connector can leave only the sidecar's files to setup, and their removal closes no page.
+  const putSidecar = home => {
+    const folder = join(home, '.gemini', 'config', 'sidecars', 'agent-board')
+    mkdirSync(folder, { recursive: true })
+    const files = ['sidecar.json', 'sidecar.mjs'].map(name => join(folder, name))
+    for (const file of files) writeFileSync(file, `// ${file}\n`)
+    const record = join(home, '.agent-board', 'install-antigravity-sidecar.json')
+    writeFileSync(record, `${JSON.stringify({ files: Object.fromEntries(files.map(file => [file, createHash('sha256').update(readFileSync(file)).digest('hex')])), progress: join(home, '.agent-board', 'progress.md') }, null, 2)}\n`)
+    return [...files, record]
+  }
+
+  test('a remove that the page refuses keeps the files of every agent it names', () => removeHome('setup-remove-page-order-', async ({ home }) => {
+    const sidecar = putSidecar(home)
+    const board = await pageStandIn(home, { status: 409 })
+    const ended = new Promise(done => board.child.once('exit', done))
+    try {
+      const refused = await applyRemove(home, ['--agent', 'antigravity,codex,cursor'])
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+      assert.match(refused.stderr + refused.stdout, PAGE_STAYS)
+      for (const file of [...sidecar, ...setupFiles(home)]) assert.ok(existsSync(file), `${file} stays`)
+    } finally { board.stop() }
+    await ended
+    const result = await applyRemove(home, ['--agent', 'antigravity,codex,cursor', '--json'])
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.deepEqual(JSON.parse(result.stdout).plans.map(plan => [plan.agent, plan.applied]), [['antigravity', true], ['codex', true], ['cursor', true]], 'the result keeps the order that was asked for')
+    for (const file of sidecar) assert.ok(!existsSync(file), `${file} is removed`)
+    isGone(home)
+  }))
+
+  // Cursor keeps the board script while Codex is previewed, and another remove takes Cursor before the first apply: the
+  // stand-in helper runs that remove at the first apply, then every call as the real one.
+  test('a remove of several agents still asks the page first when another remove took the last other agent meanwhile', () => removeHome('setup-remove-page-meanwhile-', async ({ home }) => {
+    const sidecar = putSidecar(home)
+    const real = fileURLToPath(new URL('../scripts/setup-codex.mjs', import.meta.url)), helper = join(home, 'helper.mjs'), done = join(home, 'cursor-removed')
+    writeFileSync(helper, [
+      "import { spawnSync } from 'node:child_process'",
+      "import { existsSync, writeFileSync } from 'node:fs'",
+      `const real = ${JSON.stringify(real)}, done = ${JSON.stringify(done)}, args = process.argv.slice(2)`,
+      "const run = (list, stdio) => spawnSync(process.execPath, [real, ...list], { stdio, encoding: 'utf8', windowsHide: true })",
+      "if (args.includes('--apply') && !existsSync(done)) {",
+      "  const other = run(['--codex-remove', '--home', args[args.indexOf('--home') + 1], '--lang', 'en', '--json', '--agent', 'cursor', '--apply'], 'pipe')",
+      "  writeFileSync(done, `${other.status}`)",
+      "}",
+      "process.exit(run(args, 'inherit').status ?? 1)",
+    ].join('\n'))
+    const board = await pageStandIn(home, { status: 409 })
+    try {
+      const refused = await applyRemove(home, ['--agent', 'antigravity,codex'], { AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_SETUP_HELPER: helper })
+      assert.equal(readFileSync(done, 'utf8'), '0', 'the other remove went through')
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout)
+      assert.match(refused.stderr + refused.stdout, PAGE_STAYS)
+      for (const file of [...sidecar, join(home, '.agent-board', 'agent-board.mjs'), join(home, '.codex', 'hooks.json')]) assert.ok(existsSync(file), `${file} stays`)
+    } finally { board.stop() }
   }))
 
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
