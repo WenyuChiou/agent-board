@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { fixture } from './helpers/setup-fixture.mjs'
+import { bootstrap, fixture, locales } from './helpers/setup-fixture.mjs'
 import { setupPrograms } from './helpers/setup-programs.mjs'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
@@ -206,6 +206,33 @@ test('with only a project\'s codex on PATH, setup starts none and names --codex-
   assert.ok(said[0].length < 160, said[0])
   assert.doesNotMatch(said[0], /where\.exe|command -v/, said[0])
   assert.notEqual(readFileSync(s.script, 'utf8'), before, accepted.stderr)
+}))
+
+// The same project on a computer that has no setup yet (#2373): the question, a no, a yes and the preview each say why this
+// Codex is left alone, once and in the person's language, and promise no approval of hooks that nothing can approve.
+test('a first setup that finds only a project\'s codex says so once, in every language, and starts none', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  for (const [index, lang] of locales.entries()) for (const kind of ['no', 'yes', 'preview']) {
+    const name = `${lang}, ${kind}`, home = join(f.root, `fresh ${lang} ${kind}`), data = join(home, '.agent-board')
+    const env = { ...f.env, ...codexHomes(join(home, '.codex')), HOME: home, USERPROFILE: home, CLAUDE_PROGRESS_FILE: join(home, 'progress.md'), PATH: s.path,
+      ...(kind === 'preview' ? {} : { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid), CI: '1' }) }
+    save(join(env.CODEX_HOME, 'config.toml'), 'model = "synthetic"\n')
+    const said = spawnSync(process.execPath, [join(s.pkg, 'scripts/setup-agent.mjs'), '--home', home, '--data-dir', data, '--agent', 'codex', '--lang', lang],
+      { cwd: s.project, env, input: { no: 'n\n', yes: 'y\n', preview: '' }[kind], encoding: 'utf8', windowsHide: true, timeout: 90_000 })
+    assert.equal(said.status, 0, `${name}\n${said.stdout}\n${said.stderr}`)
+    const own = bootstrap[index].codexProjectOnly
+    const lines = said.stdout.split(/\r?\n/).filter(line => line.includes(own))
+    assert.equal(lines.length, 1, `${name}: said once\n${said.stdout}`)
+    assert.ok(lines[0].length < 160, `${name}: ${lines[0].length} characters`)
+    if (kind === 'preview') assert.match(lines[0], /^\s*\d+\. /, `${name}: a numbered step\n${said.stdout}`)
+    assert.ok(!said.stdout.includes(bootstrap[index].codexMissing), `${name}: not the words for no Codex at all\n${said.stdout}`)
+    // The question about an approval names the Codex it would ask; what stands around that name is enough to know it by.
+    const asked = bootstrap[index].trustPartAt.replace('{host}', 'Codex').split('{codex}')[1]
+    for (const promise of [bootstrap[index].trustPart.replace('{host}', 'Codex'), asked, '--codex-trust'])
+      assert.ok(!said.stdout.includes(promise), `${name}: no approval is promised (${promise})\n${said.stdout}`)
+    assert.equal(existsSync(join(data, 'agent-board.mjs')), kind === 'yes', `${name}: only a yes writes the board script`)
+    assert.equal(s.ran(), '', name)
+  }
 }))
 
 test('a system codex never gets the project\'s node, and its PATH is never empty', { skip: isWindows && 'npm\'s Windows shim is started by the Node that runs setup' }, () => fixture((_, f) => {
