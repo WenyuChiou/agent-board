@@ -2460,10 +2460,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   for (const [file, desired] of Object.entries(files)) {
     const existing = initial(file)
     const shared = file === script || file === worker || file === skill
-    if (remove && shared) {
+    if (remove) {
       // The same record that keeps a shared file out of this removal names the
-      // agents still using it, so the preview says why the file stays (#816).
-      const usedBy = otherAgents.filter((one, index) => !removingAgents.includes(one) && otherManifests[index]?.files !== undefined)
+      // agents still using it, so the preview says why the file stays (#816). One file can have a second name in another
+      // agent's record, as through a Hermes skills folder linked to the shared one: it stays for that agent too (#2849).
+      const real = realOf(file)
+      const usedBy = otherAgents.filter((one, index) => !removingAgents.includes(one) && otherManifests[index]?.files !== undefined
+        && (shared || real !== null && Object.keys(object(otherManifests[index]!.files)).some(name => realOf(name) === real)))
       if (usedBy.length) { keptShared.push({ file, usedBy }); continue }
     }
     if (remove && existing === null && Object.hasOwn(manifest.files, file)) alreadyGone.push(file)
