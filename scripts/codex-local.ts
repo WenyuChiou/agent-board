@@ -1303,10 +1303,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const isBoardPrompt = isBoardCommand || isDelivery
       // No longer changes any step (#243); kept so events queued by an older version still validate.
       const isPrompt = !isBoardPrompt && mode === '--agent-status' && status === 'working' && (payload.prompt_submitted === true || /^(?:UserPromptSubmit|user_prompt_submit|BeforeAgent)$/.test(String(payload.hook_event_name ?? payload.hookEventName)))
-      // A session that opens waits too, and ends no turn. Grok also sends Stop for a cancelled turn and as it closes: its `reason`
-      // tells, and a queued event no longer has it.
-      const isTurnEnd = mode === '--agent-status' && status === 'waiting' && !/^(?:SessionStart|on_session_start)$/.test(String(payload.hook_event_name ?? payload.hookEventName))
-        && (agent !== 'grok' || payload.reason === 'end_turn')
       // Only Codex says it, and only as a session opens or takes a prompt; the other local agents
       // give no signal, so their sessions stay rows as they were.
       const opens = agent === 'codex' && mode === '--codex-event' && /^(?:SessionStart|UserPromptSubmit)$/.test(String(payload.hook_event_name))
@@ -1317,6 +1313,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // Hermes carries the turn's reply under extra, on post_llm_call only (#1115).
       const hermesReply = agent === 'hermes' && raw.hook_event_name === 'post_llm_call' && typeof raw.extra === 'object' && raw.extra !== null && !Array.isArray(raw.extra) ? (raw.extra as Json).assistant_response : undefined
       const message = typeof raw.last_assistant_message === 'string' ? raw.last_assistant_message : typeof raw.lastAssistantMessage === 'string' ? raw.lastAssistantMessage : typeof hermesReply === 'string' ? hermesReply : ''
+      // The end of a turn proves an answer only with that turn's reply in hand: not the reply Gemini sends under another
+      // name, nor an idle event whose message could not be read (#2680). A session that opens waits too, and ends no turn.
+      // Grok also sends Stop for a cancelled turn and as it closes: its `reason` tells, and a queued event no longer has it.
+      const isTurnEnd = mode === '--agent-status' && status === 'waiting' && message.trim() !== ''
+        && !/^(?:SessionStart|on_session_start)$/.test(String(payload.hook_event_name ?? payload.hookEventName))
+        && (agent !== 'grok' || payload.reason === 'end_turn')
       const hasResponse = agent === 'codex' && raw.hook_event_name === 'Stop' && message.trim() !== ''
         || agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' && typeof raw.text === 'string' && raw.text.trim() !== ''
       const question = mode === '--codex-event' && (agent === 'codex' || agent === 'openclaw') && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
@@ -1549,13 +1551,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
                   : placeholder
                 : step
             )
-        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions)
+        const question = questionSteps(held, previous?.asked, state, payload.question, isBoardPrompt, previous?.askedRevision, false, payload.options, previous?.askedOptions, previous?.isAskedOwn)
+        // This event's own proof of who started the session counts already for what it may answer (#2680).
+        const known = previous === null ? null : { ...previous, origin: origin.origin }
         const isAfterRecord = original !== null && sourceAt > (original.appliedAt ?? Date.parse(original.updated))
         const settled = mode !== '--agent-status' || previous === null ? { answered: [], isWaiting: false }
-          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(previous) : previous.answered ?? [], previous.asked, question.asked, entry.isTurnEnd === true && !isBoardPrompt)
+          : settleAnswered(question.steps, entry.isPrompt && isAfterRecord ? typedAnswer(known!) : previous.answered ?? [], previous.asked, question.asked, entry.isTurnEnd === true && !isBoardPrompt)
         // Keep the recovery format. Causality uses the host event's milliseconds,
         // which the display clock can round or carry forward.
-        const base = mode === '--codex-event' ? codexEvent(previous, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
+        const base = mode === '--codex-event' ? codexEvent(known, isDelivery ? { ...payload, delivery_request: true } : isBoardPrompt ? { ...payload, board_request: true } : payload, clock, s, sourceAt, { lastAppliedAt: original?.appliedAt, observedAt })
           : mode === '--agent-status' ? validateCodexReport({
             // These are already validated stored steps, including up to two owned lines beyond
             // the explicit report's forty user steps. A status is not a fresh task report.
@@ -1563,6 +1567,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             state: state as CodexReport['state'], steps: question.steps, updated: clock, asked: question.asked,
             ...(question.askedRevision === undefined ? {} : { askedRevision: question.askedRevision }),
             askedOptions: question.askedOptions,
+            isAskedOwn: question.isAskedOwn,
             ...(settled.answered.length === 0 ? {} : { answered: settled.answered }),
             ...(settled.isWaiting ? { replied: clock } : {}),
           }, session) : codexReport(previous, session, given, clock, s, typeof payload.planTitle !== 'string' && isAfterRecord)
@@ -1605,7 +1610,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
-        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
+        const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }), ...(previous.isAskedOwn === undefined ? {} : { isAskedOwn: previous.isAskedOwn }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }
         const { report, entries, cut } = limitReport(full)
         if (entry === current) {
           reportCut = cut
