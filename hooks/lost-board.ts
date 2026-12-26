@@ -70,10 +70,11 @@ const isBlank = (line: string): boolean => line.trim() === ''
 export const trimmed = (line: string): string => line.replace(/[ \t\r]+$/, '')
 const upTo = (text: string, line: number): string => text.split('\n').slice(0, line).map(one => `${one}\n`).join('')
 
-// The text before the zeros. A last line that opens a comment would hide all that is written after it, so it goes.
+// The text before the zeros. A comment that its last line opens would hide all that is written after it, so it goes. The words
+// before it on that line show on the board, and they stay.
 const headOf = (before: string): string => {
-  const at = before.lastIndexOf('\n') + 1, last = before.slice(at)
-  return last.lastIndexOf('<!--') > last.lastIndexOf('-->') ? before.slice(0, at) : before
+  const at = before.lastIndexOf('<!--')
+  return at > Math.max(before.lastIndexOf('-->'), before.lastIndexOf('\n')) ? before.slice(0, at) : before
 }
 
 // The damaged text without its zeros. Three things that the zeros cut off at the end are made whole: a block gets its last
@@ -85,7 +86,7 @@ const readOf = (lost: LostBoard, head: string, olds: Piece[]): string => {
   if (!isBlank(lost.after)) return `${head}${head === '' || head.endsWith('\n') ? '' : eol}[...]${lost.after}`
   const lines = head.split(/\r?\n/), cut = piecesOf(lines).at(-1)
   if (cut === undefined || cut.span?.isClosed === true || !lines.slice(cut.end + 1).every(isBlank)) return head
-  if (cut.span === null) return cut.end === cut.start && cut.title !== '' && olds.some(old => old.span === null && old.lines[0]!.startsWith(cut.lines[0]!)) ? upTo(head, cut.start) : head
+  if (cut.span === null) return cut.end === cut.start && cut.title !== '' && olds.some(old => old.span === null && old.heading >= 0 && old.lines[0]!.startsWith(cut.lines[0]!)) ? upTo(head, cut.start) : head
   return cut.lines.some(line => TITLE.test(line)) ? `${upTo(head, cut.end)}${cut.lines.at(-1)!}${eol}<!-- /auto session=${cut.span.session} -->${eol}` : upTo(head, cut.start)
 }
 
@@ -97,7 +98,7 @@ const readOf = (lost: LostBoard, head: string, olds: Piece[]): string => {
 // damaged file stays for a person to see to, and the caller keeps all of the copy.
 export const restoredBoard = (copy: string, lost: LostBoard): { board: string; unused: string[] } | null => {
   const head = headOf(lost.before), unused: string[] = [], added: string[] = []
-  if (isBlank(head + lost.after)) return { board: copy, unused }
+  if (isBlank((copy === '' ? lost.before : head) + lost.after)) return { board: copy, unused }
   // The first line after a hole can be the rest of a marker.
   if (copy === '' || ![copy, head, lost.isAdded ? lost.after : lost.after.replace(/^[^\n]*?-->/, '')].every(isPlain)) return null
   const lines = linesOf(copy), olds = piecesOf(lines), own = readOf(lost, head, olds)

@@ -560,6 +560,18 @@ test('a damaged board without a copy takes the next report as before (#2771)', (
   assert.deepEqual([board().includes(ZEROS), torn(), existsSync(copy), existsSync(note)], [true, [], false, false])
 }))
 
+test('an open question before a comment that the zeros cut stays in sight, without a copy and with one (#2771)', () => lostFixture(({ paths, copy, act, report, board }) => {
+  for (const kept of [null, HAND]) {
+    rmSync(copy, { force: true })
+    if (kept !== null) writeFileSync(copy, kept)
+    writeFileSync(paths.board, `## Synthetic\n## Work\n- [?] Deploy? <!--${ZEROS}`)
+    assert.match(act(['--print']), /Deploy\?/)
+    report('synthetic-one', 'First task')
+    assert.ok(board().includes('### First task') && board().includes('Kept by hand') === (kept !== null), board())
+    assert.match(act(['--print']), /Deploy\?/)
+  }
+}))
+
 test('a hand-kept title that is still on the board does not come back beside it, and a new task before the zeros stays (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
   const twice = '## Synthetic\n\n### Call\n- [ ] First call\n\n### Other\n- [ ] Else\n\n### Call\n- [ ] Second call\n'
   writeFileSync(copy, twice)
@@ -1043,6 +1055,11 @@ test('a press on a damaged board that was not put together with its copy is save
   act(['--keys', 'x'])
   assert.match(board(), /^## Work\n### Pack\n- \[x\] Ship\0{4096} <!-- done [^\n]+-->\n$/)
   assert.deepEqual([torn(), existsSync(copy)], [[FENCED], false])
+  writeFileSync(copy, FENCED)
+  writeFileSync(paths.board, `## Work\n\n${autoBlock('aaaaaaaa', 'Ship', 1).replace('- [ ]', '- [x]').replace('state=working', 'state=waiting')}\n${ZEROS}`)
+  // Confirm Done reads the board again after its own write, when the copy is gone.
+  assert.match(act(['--keys', 'i d']), /Confirmed “Task aaaaaaaa” done\./)
+  assert.ok(/state=done/.test(board()) && board().includes(ZEROS) && !existsSync(copy), board())
 }))
 
 test('an open question on such a board stays in sight after an unrelated report (#2771)', () => lostFixture(({ paths, copy, act, report, board }) => {
@@ -1070,6 +1087,12 @@ test('a step after a hole can belong to a task that lost its title there, so tha
   const { board, unused } = await restored(`${own}### Release\n- [?] Ship?\n\n${ONE}`, `${own}${ZEROS}\n- [x] Ship?\n`)
   assert.equal(board, `${own}[...]\n- [x] Ship?\n\n## Work\n\n${ONE}\n`)
   for (const line of ['### Release', '- [?] Ship?']) assert.ok(unused.includes(line), line)
+})
+
+test('a title that the zeros left without its steps stays when its task in the copy is under no project (#2771)', async () => {
+  const { board, unused } = await restored('# Board\n\n### Call\n- [ ] First\n', `# Board\n\n### Call\n${ZEROS}`)
+  assert.equal(board, '# Board\n\n### Call\n')
+  assert.ok(unused.includes('- [ ] First'))
 })
 
 test('a copy of many thousand lines adds them all to a damaged board (#2771)', async () => {
