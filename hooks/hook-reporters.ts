@@ -443,7 +443,7 @@ try {
       $ready = $receiptTmp
     } else {
       # No classifier receipt (no Node, a failed start or exit, no output): the metadata fallback, never the prompt's words (#1452).
-      if ($hasFallbackFailure) { Write-HookError 'REPORTER_FAILED' }
+      if ($hasFallbackFailure) { throw 'REPORTER_FAILED' }
       if ($fallback -eq '') { throw 'INCOMPLETE_INPUT' }
       $fallbackTmp = Join-Path $dir ($name + '.fallback')
       Write-Exclusive $fallbackTmp $fallback
