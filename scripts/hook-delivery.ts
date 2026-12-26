@@ -18,6 +18,7 @@ import { hookMailbox, STORE_SAVE_MS } from './board-messaging.ts'
 import { antigravityConversationMark, antigravityInputIsIn, antigravityLogHasQueuedInput, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta, readSessionTail } from './codex-history.ts'
 import { CODEX_APP_WAIT_MS } from './codex-app-wait.ts'
+import { CLAIM_RETRY_MS } from './message-store-claim.ts'
 import { waitForCodexAnswer } from './board-messaging.ts'
 import { lastQuestion } from '../hooks/digest.ts'
 import { BACKGROUND_TURN_ENV, CODEX_APP_ORIGINATOR } from '../hooks/hook-safety.ts'
@@ -254,10 +255,12 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
   // in memory, so it settles `codex-acks` before the write deadline closes without claiming a new step-end message until
   // the progress write lands (`report !== undefined || isDeliverOnly === true`).
   // One whose write failed settles only the claims its reply names (#2465). It may be a late Stop of an earlier turn, so it leaves
-  // every other claim as it is; it stops 300 ms before the hook's end, so the failure is still reported; and it says nothing
-  // here, since the hook log keeps the first code of a failed run.
+  // every other claim as it is, and it says nothing here, since the hook log keeps the first code of a failed run. It stops
+  // 300 ms before the hook's end, so the failure is still reported. A store another program holds is tried again past the
+  // budget of the call, on the way in and out, so such a run starts a call only with time for that too, and else keeps the claim.
   const say = (line: string): void => { if (isWriteFailed !== true) process.stderr.write(`${line}\n`) }
   const ackDeadline = isWriteFailed === true ? hookDeadline - 300 : hookDeadline
+  const ackCallMs = isWriteFailed === true ? 300 + 3 * CLAIM_RETRY_MS : 300
   const checkAckDeadline = (): void => { if (Date.now() >= ackDeadline) throw new Error('HOOK_TIMEOUT') }
   const codexAckFiles = mode !== '--codex-report' && agent === 'codex' && event === 'Stop'
     ? ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
@@ -270,19 +273,20 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       const matched: AckClaim[] = claims
         .filter(claim => claim.matched === true || first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))
         .map(claim => ({ id: claim.id, nonce: claim.nonce, matched: true as const }))
-      const others = isWriteFailed === true ? claims.filter(claim => !matched.some(one => one.id === claim.id)) : []
-      const save = (left: AckClaim[]): boolean => saveAckClaims(codexAckFiles, [...others, ...left], atomic, checkAckDeadline)
+      // Read again before each save: another Stop of this conversation may have saved a new code while this one waited on the store.
+      const own = new Set((isWriteFailed === true ? matched : claims).map(one => one.nonce))
+      const save = (left: AckClaim[]): boolean => saveAckClaims(codexAckFiles, [...readAckClaims(codexAckFiles, readLocal).filter(one => !own.has(one.nonce)), ...left], atomic, checkAckDeadline)
       if (matched.length === 0) {
-        if (others.length === 0 && !save([])) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
+        if (isWriteFailed !== true && !save([])) say(s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED'))
       } else {
         // Save matched claims before calling the store, so synchronous store contention past hookDeadline cannot drop the ACK.
-        const isAlreadySaved = claims.length === matched.length + others.length && claims.filter(one => one.matched === true).length === matched.length
+        const isAlreadySaved = claims.every(one => one.matched === true || !own.has(one.nonce))
         const isPreSaved = isAlreadySaved || save(matched)
         const kept: AckClaim[] = []
         let isAckFailed = false, isDeferred = false, ackError: string | null = null
         for (const [index, claim] of matched.entries()) {
           const left = ackDeadline - Date.now()
-          if (left < 300) {
+          if (left < ackCallMs) {
             kept.push(...matched.slice(index))
             isDeferred = true
             break
