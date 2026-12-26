@@ -43,6 +43,8 @@ export const isLastGoodDue = (progress: string, now: number): boolean => {
 }
 
 const isEmpty = (bytes: Buffer): boolean => bytes.toString('utf8').trim() === ''
+// A file with zeros and no text: what a hard stop leaves of a board, so nothing here may write one.
+export const isZeros = (text: string): boolean => text.includes('\0') && text.replaceAll('\0', '').trim() === ''
 
 export const keepCopy = (progress: string, bytes: Buffer): void => {
   try {
@@ -110,7 +112,7 @@ const SECTOR = Buffer.alloc(512)
 // the call: writing without it would lose it for good.
 export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null => {
   if (!bytes.includes(0)) return null
-  const isLost = bytes.toString('utf8').replaceAll('\0', '').trim() === ''
+  const isLost = isZeros(bytes.toString('utf8'))
   if (!isLost && !bytes.includes(SECTOR)) return null
   let copy: Buffer | null = null, copyAt: string | null = null
   try {

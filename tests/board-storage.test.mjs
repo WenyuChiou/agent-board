@@ -549,17 +549,20 @@ test('two reports that find the zeros restore the board once (#2771)', async () 
     // fixture() removes the folder when its callback returns, so the two runs are waited for by the callback's own loop.
     lostFixture(({ dir, report, board, zero, times, torn }) => {
       report('synthetic-one', 'First task')
-      zero('', board().replace('Buy soil', 'Buy more soil'))
-      const runs = ['synthetic-two', 'synthetic-three'].map(session => boardRun(dir, ['--codex-report', '--session', session], reported(session)))
-      const { env, cwd } = runs[0][2]
-      // Both reports get their environment from this process: written into the command, it passed the length Windows allows on a CI runner.
-      const pair = `const { spawn } = require('node:child_process')
-for (const [args, input] of ${JSON.stringify(runs.map(([, args, options]) => [args, options.input]))}) { const child = spawn(process.execPath, args, { stdio: ['pipe', 'ignore', 'inherit'] }); child.on('exit', code => { if (code) process.exitCode = 1 }); child.stdin.end(input) }`
-      const ran = spawnSync(process.execPath, ['-e', pair], { encoding: 'utf8', timeout: 20_000, env, cwd })
-      assert.equal(ran.error, undefined)
-      assert.equal(ran.status, 0, ran.stderr)
-      for (const word of ['### Kept by hand', '### First task', '### synthetic-two', '### synthetic-three']) assert.equal(times(word), 1, `${word}: ${board()}`)
-      assert.equal(torn().length, 1)
+      const whole = board()
+      for (const [left, sessions] of [['', ['synthetic-two', 'synthetic-three']], [whole.replace('Buy soil', 'Buy more soil'), ['synthetic-four', 'synthetic-five']]]) {
+        zero('', left)
+        const runs = sessions.map(session => boardRun(dir, ['--codex-report', '--session', session], reported(session)))
+        const { env, cwd } = runs[0][2]
+        // Both reports get their environment from this process: written into the command, it passed the length Windows allows on a CI runner.
+        const pair = `const { spawn } = require('node:child_process')
+  for (const [args, input] of ${JSON.stringify(runs.map(([, args, options]) => [args, options.input]))}) { const child = spawn(process.execPath, args, { stdio: ['pipe', 'ignore', 'inherit'] }); child.on('exit', code => { if (code) process.exitCode = 1 }); child.stdin.end(input) }`
+        const ran = spawnSync(process.execPath, ['-e', pair], { encoding: 'utf8', timeout: 20_000, env, cwd })
+        assert.equal(ran.error, undefined)
+        assert.equal(ran.status, 0, ran.stderr)
+        for (const word of ['### Kept by hand', '### First task', ...sessions.map(session => `### ${session}`)]) assert.equal(times(word), 1, `${word}: ${board()}`)
+        assert.equal(torn().length, left === '' ? 0 : 1)
+      }
     })
     resolve()
   })
@@ -805,11 +808,15 @@ Promise.all(${JSON.stringify(['../scripts/last-good.ts', '../scripts/local-lock.
 })
 
 test('a press that archives the only task of a board removes the old copy (#2771)', () => lostFixture(({ paths, copy, act, board }) => {
-  writeFileSync(paths.board, '## Synthetic\n\n### Kept by hand\n- [ ] Water the plants\n')
-  writeFileSync(copy, board())
-  act(['--keys', 'a'])
-  assert.equal(board().trim(), '', board())
-  assert.equal(existsSync(copy), false)
+  for (const stray of ['', '\0']) {
+    writeFileSync(paths.board, '## Synthetic\n\n### Kept by hand\n- [ ] Water the plants\n')
+    writeFileSync(copy, board())
+    writeFileSync(paths.board, `${stray}\n${board()}`)
+    act(['--keys', 'a'])
+    assert.equal(board().replaceAll('\0', '').trim(), '', board())
+    assert.equal(existsSync(copy), false)
+    assert.equal(act(['--print']).includes('Kept by hand'), false)
+  }
 }))
 
 test('the page removes the copy for an emptied board, and an older copy of it does not come after (#2771)', async () => {

@@ -9171,6 +9171,8 @@ export const LINES = [
 "      continue;",
 "    if (after === null)",
 "      return null;",
+"    if (file === path && isZeros(after))",
+"      after = \"\";",
 "    if (after === before)",
 "      return after;",
 "    if (!isFreshRead) {",

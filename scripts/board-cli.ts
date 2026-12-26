@@ -101,7 +101,7 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
-import { keepCopy, keepCopyLater, mendedBoard, noteRestored, saveUnused } from './last-good'
+import { isZeros, keepCopy, keepCopyLater, mendedBoard, noteRestored, saveUnused } from './last-good'
 import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
@@ -1390,6 +1390,8 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     } finally { isKeptChange = wasKeptChange }
     if (after === AGAIN) continue
     if (after === null) return null
+    // The last task went from beside some zeros: left alone, they would bring its copy back.
+    if (file === path && isZeros(after)) after = ''
     if (after === before) return after
     if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
     const temp = `${file}.${process.pid}.${Date.now().toString(36)}.board-tmp`
