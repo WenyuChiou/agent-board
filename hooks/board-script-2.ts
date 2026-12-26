@@ -10817,7 +10817,6 @@ export const LINES = [
 "  };",
 "  return {",
 "    hasLostMessages: (now) => now - tornAt < TORN_SAID_MS,",
-"    isForgotten: (now) => now - tornAt <= TORN_KEPT_MS,",
 "    recordOwner: (port, url) => {",
 "      requireOpen();",
 "      const temp = `${owner}.${process.pid}.tmp`;",

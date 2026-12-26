@@ -17,7 +17,6 @@ export const EN: Strings = {
   messagesAcknowledged: "Replied",
   messagesRejected: 'Rejected / not sent',
   messagesFailed: 'Could not send. It may be offline; copy this and paste it there.',
-  messagesForgotten: "Not sent again: the board's message file was damaged, so it cannot tell whether your answer arrived the first time. Look in that session first. If it did not get your answer, send it once more.",
   messagesConflict: 'This message id already has different contents; resend refused.',
   messagesBusy: 'Not sent: another message to this session is still waiting.',
   messagesTextRefused: 'Not sent: the text contains Agent Board\'s own message markers.',

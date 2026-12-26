@@ -55,7 +55,6 @@ export const ZH_TW = {
   messagesAcknowledged: "已回覆",
   messagesRejected: '已拒絕／未送出',
   messagesFailed: '未能送出。對方可能已離線，請複製後貼到那邊。',
-  messagesForgotten: '沒有再送一次：看板的訊息檔壞過，查不到你的回答第一次送到了沒有。請先到那個對話看看，沒收到再送一次。',
   messagesConflict: '相同訊息編號已有不同內容，已拒絕重送。',
   messagesBusy: '未送出：給這個對話的另一則訊息還在等待。',
   messagesTextRefused: '未送出：文字裡有 Agent Board 自己的訊息標記。',

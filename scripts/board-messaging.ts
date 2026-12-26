@@ -537,7 +537,6 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   return {
     // Whether a damaged message file was replaced within the last day, so a person who was away still reads it (#2771).
     hasLostMessages: (now: number): boolean => now - tornAt < TORN_SAID_MS,
-    isForgotten: (now: number): boolean => now - tornAt <= TORN_KEPT_MS,
     recordOwner: (port: number, url: string): void => {
       requireOpen()
       const temp = `${owner}.${process.pid}.tmp`

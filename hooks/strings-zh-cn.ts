@@ -17,7 +17,6 @@ export const ZH_CN: Strings = {
   messagesAcknowledged: "已回复",
   messagesRejected: '已拒绝／未发送',
   messagesFailed: '未能发送。对方可能已离线，请复制后粘贴到那边。',
-  messagesForgotten: '没有再发一次：看板的消息文件坏过，查不到你的回答第一次送到了没有。请先到那个对话看看，没收到再发一次。',
   messagesConflict: '相同消息编号已有不同内容，已拒绝重发。',
   messagesBusy: '未发送：给这个对话的另一条消息还在等待。',
   messagesTextRefused: '未发送：文字里有 Agent Board 自己的消息标记。',
