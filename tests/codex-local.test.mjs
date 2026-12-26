@@ -6440,6 +6440,21 @@ for (const isWindows of [false, true]) test(`the ${isWindows ? 'PowerShell' : 's
   assert.doesNotMatch(log, /SECRET-PROMPT-WORDS|REPORTER_TIMEOUT/)
 }))
 
+test('the PowerShell reporter logs only REPORTER_FAILED when it cannot build the metadata of a complete prompt (#2003)', { skip: process.platform !== 'win32' }, () => fixture(async f => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, 'progress-report.ps1'), preload = join(f.home, 'failing-classifier.cjs')
+  const anchor = '      $metadata = New-Object Collections.Specialized.OrderedDictionary', source = reporterPs1()
+  assert.equal(source.split(anchor).length, 2, 'metadata build anchor must be unique')
+  f.save(script, source.replace(anchor, () => "      throw 'SYNTHETIC_METADATA_FAILURE'\n" + anchor))
+  f.save(preload, 'process.exit(1)\n')
+  const out = await nativeProcess(powershellPath(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'],
+    { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }, JSON.stringify({ session_id: 'synthetic-no-metadata', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.error, undefined, hookFailure(out))
+  assert.equal(out.status, 0, hookFailure(out))
+  assert.deepEqual(readdirSync(inbox), [])
+  assert.deepEqual(hookLog(f).match(/REPORTER_\w+|INCOMPLETE_INPUT/g), ['REPORTER_FAILED'])
+  assert.doesNotMatch(hookLog(f), /SECRET-PROMPT-WORDS/)
+}))
+
 // The sh watchdog can fire as a failed classifier exits, or after it exited and before the move: either way one
 // metadata fallback, written once (guards, as on main).
 const failedClassifierAtWatchdog = async (f, patch) => {
