@@ -7,4 +7,5 @@ export const findOnPath: (commands: string[], extensions?: string[], refused?: (
 export const discoverSetupAgents: (home: string, data: string, hostDirs: Partial<Record<string, string>>, isOwnHome: boolean) => (typeof setupAgents)[number][]
 export const hasBoardPlugin: (directory: string) => boolean
 export const isBoardPluginDisabled: (directory: string) => boolean
+export const setupRecords: (data: string) => { agent: string; file: string; files: string[] }[]
 export const setupRecordChanges: (plan: { data: string; changes: { file: string }[] }, selected: readonly string[]) => string[]

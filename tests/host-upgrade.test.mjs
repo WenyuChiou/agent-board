@@ -1738,6 +1738,115 @@ test("an update names the AIs whose files it changed on one line, in each langua
   }
 })
 
+test('an update of one AI also names the AI that uses the shared file it wrote (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  const older = sha256(readFileSync(olderSkill(f), 'utf8'))
+  const output = checked(await update(f, ['--agent', 'cursor']), 'setup --agent cursor --update')
+  assert.notEqual(sha256(readFileSync(sharedSkill(f), 'utf8')), older, 'the shared skill is new')
+  for (const agent of ['cursor', 'opencode']) assert.ok(Object.keys(readRecord(f, agent).files).some(file => resolve(file) === resolve(sharedSkill(f))), `${agent} uses the shared skill`)
+  assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor and OpenCode.\n")
+})
+
+test('an update does not name an AI whose shared file the person edited while the question waited (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderSkill(f)
+  beforeUses(f)
+  // The edit lands between the preview and the apply: right before the apply reads the files.
+  const preload = join(f.home, 'late-edit.cjs')
+  writeFileSync(preload, `if (process.argv.includes('--apply')) require('node:fs').appendFileSync(${JSON.stringify(sharedSkill(f))}, '\\nMy own line\\n')\n`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { input: 'y\n', env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.match(readFileSync(sharedSkill(f), 'utf8'), /My own line/)
+  assert.equal(existsSync(`${sharedSkill(f)}.new`), true)
+  assert.match(output, /Updated the board's files for Cursor\.\n/)
+})
+
+test('an update names no AI when another setup wrote the files while the question waited (#2363)', async () => {
+  const f = fixture(['.cursor'])
+  await apply(f, ['cursor'])
+  olderSkill(f)
+  beforeUses(f)
+  // The other setup finishes between the preview and the apply: the same apply runs whole before this one reads the files.
+  const preload = join(f.home, 'other-setup.cjs')
+  writeFileSync(preload, `if (process.argv.includes('--apply') && !process.env.OTHER_SETUP) require('node:child_process').spawnSync(process.execPath, process.argv.slice(1), { env: { ...process.env, OTHER_SETUP: '1' }, windowsHide: true })\n`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { input: 'y\n', env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.doesNotMatch(readFileSync(sharedSkill(f), 'utf8'), /an earlier build/, 'the other setup wrote the skill')
+  assert.equal(output.includes("Updated the board's files"), false, output)
+})
+
+test('an update that makes a deleted progress file again names each AI that uses it (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  // Cursor's part makes the file, so OpenCode's part finds nothing left to write.
+  const progress = readRecord(f, 'cursor').progress
+  rmSync(progress)
+  const output = checked(await update(f, []), 'setup --update')
+  assert.equal(existsSync(progress), true)
+  assert.match(output, /Updated the board's files for Cursor and OpenCode\.\n/)
+})
+
+test('an update does not name an AI that was set up only after it wrote the files (#2363)', async () => {
+  const f = fixture(['.cursor'])
+  await apply(f, ['cursor'])
+  olderSkill(f)
+  // The other AI's setup runs right after this update's apply has ended.
+  const preload = join(f.home, 'later-setup.cjs')
+  writeFileSync(preload, `const child = require('node:child_process')
+const real = child.spawnSync
+child.spawnSync = (file, args, options) => {
+  const result = real(file, args, options)
+  if (process.argv[1].endsWith('setup-agent.mjs') && args.includes('--apply') && args.includes('cursor')) real(file, args.map(word => word === 'cursor' ? 'opencode' : word), options)
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.ok(Object.keys(readRecord(f, 'opencode').files).some(file => resolve(file) === resolve(sharedSkill(f))), 'the other AI uses the shared skill now')
+  assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor.\n")
+})
+
+test('an update whose approval fails still names the AI whose files it wrote (#2368)', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  // A Codex that answers the approval and does not keep it.
+  writeFileSync(mock.executable, readFileSync(mock.executable, 'utf8').replace('JSON.stringify({ trusted: true })', 'JSON.stringify({ trusted: false })'))
+  await apply(f, ['codex'])
+  olderScript(f)
+  const older = readFileSync(f.script, 'utf8')
+  const result = await update(f, ['--codex-bin', mock.executable], { input: 'y\n' })
+  assert.equal(result.status, 1, `${result.stdout}${result.stderr}`)
+  assert.notEqual(readFileSync(f.script, 'utf8'), older, 'the board script is new')
+  const lines = result.stdout.split('[y/N]')[1].trim().split('\n')
+  assert.equal(lines[0], "Updated the board's files for Codex.", result.stdout)
+  assert.match(lines[1], /: failed\. Run: /)
+  assert.doesNotMatch(result.stdout, /Agent Board updated to/)
+})
+
+test('an update that could not write the files of one AI names only the other (#2368)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  olderHook(f, 'cursor', '.cursor/hooks.json')
+  const preload = join(f.home, 'failing-write.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+for (const name of ['linkSync', 'renameSync']) {
+  const real = fs[name]
+  fs[name] = function (from, to, ...rest) {
+    if (/[\\\\/]\\.cursor[\\\\/]hooks\\.json$/.test(String(to))) throw new Error('disk full')
+    return real.call(this, from, to, ...rest)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, [], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.equal(result.status, 1, `${result.stdout}${result.stderr}`)
+  const lines = result.stdout.trim().split('\n')
+  assert.equal(lines[0], "Updated the board's files for OpenCode.", result.stdout)
+  assert.match(lines[1], /Cursor.*: failed\. Run: /)
+})
+
 test('an update that changed no AI\'s files prints no line naming AIs (#2317)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
