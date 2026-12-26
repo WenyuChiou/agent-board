@@ -1419,7 +1419,7 @@ test('a replayed hook event never claims a mailbox message', async () => mailbox
   f.seed()
   const pending = join(f.root, 'pending', '000000000000001-replay.json')
   f.save(pending, JSON.stringify({ version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session, now: new Date().toISOString(), at: Date.now(), isPrompt: false, isBoardPrompt: false, payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'replay-turn' } }))
-  const result = spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--recover-hooks'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  const result = spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--recover-hooks'], { cwd: f.home, env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(result.status, 0, result.stderr)
   assert.equal(JSON.parse(result.stdout).processed, 1)
   assert.equal(f.state().messages[0].status, 'queued')
@@ -16293,14 +16293,29 @@ test('antigravity: setup-agent keeps the content and order of third-party hooks 
   assert.equal(readFileSync(config, 'utf8'), original)
 }))
 
-// An agy hook has three seconds. One that needs longer on a slow runner queues its event for the next hook, as it should (#2858): what
-// still waits is applied here, and the log may name such a hook, and a recovery helper that left the rest, but nothing else.
-const settleAgyHooks = (f, progress) => {
+// An agy hook has three seconds, two of them for the board script. One that needs longer on a slow runner queues its event for the
+// next hook, as it should (#2858). Fires one hook: `isLate` says that this happened, and only a hook that really took its two seconds
+// may do so.
+const fireAgy = async (f, command, payload) => {
+  const queued = () => hookLog(f).split(/\r?\n/).filter(line => / antigravity REPORTER_QUEUED$/.test(line)).length
+  const before = queued(), started = performance.now()
+  const result = await fireCommand(f, command, JSON.stringify(payload))
+  const isLate = queued() > before
+  if (isLate) assert.ok(performance.now() - started > 1950, `the hook queued its event before its time was up: ${hookLog(f)}`)
+  return { ...result, isLate }
+}
+// After an agy turn: applies what a late hook left in the queue, then asks that the session's record names each event once and in
+// order, and that the log is empty. After a late hook the log may name it, and a recovery helper that left work for the next one
+// (what starts and ends that helper has tests of its own).
+const settleAgyHooks = (f, progress, script, conversationId, events, isLate) => {
   if (pendingFiles(f).length > 0) {
-    const pass = spawnSync(process.execPath, [join(dirname(progress), 'agent-board.mjs'), '--home', f.home, '--data-dir', f.root, '--progress-file', progress, '--recover-hooks'], { env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    const pass = spawnSync(process.execPath, [script, '--home', f.home, '--data-dir', f.root, '--progress-file', progress, '--recover-hooks'], { env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
     assert.equal(pass.status, 0, hookFailure(pass))
   }
   assert.deepEqual(pendingFiles(f), [])
+  const record = join(f.root, 'sessions', createHash('sha256').update(`antigravity:${conversationId}`).digest('hex') + '.json')
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).activity.map(one => one.event), events)
+  if (!isLate) return assert.equal(hookLog(f), '')
   assert.deepEqual(hookLog(f).split(/\r?\n/).filter(line => line !== '' && !/ antigravity (?:REPORTER_QUEUED|HOOK_RECOVERY_NEEDED)$/.test(line)), [])
 }
 
@@ -16319,7 +16334,7 @@ test('Antigravity reports its own waiting question with the command bound by nat
     const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))[connector === 'connect' ? 'agent-board' : 'agent-board-local']
     const conversationId = 'synthetic-agy-question-session'
     const payload = { conversationId, session_id: 'synthetic-foreign-session', invocationNum: 0, transcriptPath: 'PRIVATE_TRANSCRIPT_DO_NOT_OPEN', prompt: 'PRIVATE_PROMPT', toolCall: { args: 'PRIVATE_TOOL' } }
-    const fire = event => fireCommand(f, hooks[event][0].command, JSON.stringify(payload))
+    const fire = event => fireAgy(f, hooks[event][0].command, payload)
     const started = await fire('SessionStart')
     assert.equal(started.status, 0, hookFailure(started))
     const context = nativeReportContext(started, `${connector} ${lang}`, () => hookLog(f))
@@ -16340,12 +16355,16 @@ test('Antigravity reports its own waiting question with the command bound by nat
     assert.equal(report.status, 0, hookFailure(report))
     const block = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex').slice(0, 8)
     assert.equal(JSON.parse(report.stdout).block, block)
+    let isLate = later.isLate
     for (const event of ['PostInvocation', 'Stop']) {
       const result = await fire(event)
       assert.equal(result.status, 0, hookFailure(result))
       assert.deepEqual(JSON.parse(result.stdout), {})
+      isLate ||= result.isLate
     }
-    settleAgyHooks(f, progress)
+    // Setup installs its script in the data folder, the connector beside the progress file. The second PreInvocation says nothing
+    // new, so the record keeps one.
+    settleAgyHooks(f, progress, connector === 'setup' ? f.script : join(dirname(progress), 'agent-board.mjs'), conversationId, ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'], isLate)
     const text = readFileSync(progress, 'utf8')
     const own = text.match(new RegExp(`<!-- auto session=${block} [^\\n]*-->[\\s\\S]*?<!-- /auto session=${block} -->`))?.[0]
     assert.ok(own, text)
@@ -16363,15 +16382,16 @@ test('antigravity: one synthetic agy turn reaches the board through the connecte
   legacyConnect(f, progress)
   const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))['agent-board']
   const conversationId = 'synthetic-agy-turn'
+  let isLate = false
   for (const [event, [hook]] of Object.entries(hooks)) {
-    const result = await fireCommand(f, hook.command, JSON.stringify({ conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' }))
+    const result = await fireAgy(f, hook.command, { conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' })
     assert.equal(result.status, 0, `${event} ${hookFailure(result)}`)
+    isLate ||= result.isLate
     // A start hook that ran late answers nothing, and agy goes on without the board's words.
-    const isLate = / REPORTER_QUEUED\r?$/m.test(hookLog(f))
-    if (event === 'SessionStart' && !isLate) assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
+    if (event === 'SessionStart' && !result.isLate) assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
     else assert.equal(result.stdout.trim(), '{}', event)
   }
-  settleAgyHooks(f, progress)
+  settleAgyHooks(f, progress, join(dirname(progress), 'agent-board.mjs'), conversationId, Object.keys(hooks), isLate)
   const text = readFileSync(progress, 'utf8')
   const marker = text.split(/\r?\n/).find(line => line.includes('agent=antigravity'))
   assert.ok(marker, text)
@@ -18971,7 +18991,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} event st
   const deliver = () => delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   const unchanged = readFileSync(f.progress)
   const weak = deliver()
   assert.equal(weak.status, 0, weak.stderr)
@@ -19012,7 +19032,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} parentle
   const deliver = () => delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   const unchanged = readFileSync(f.progress, 'latin1')
   assert.equal(rollout(f, execSession, { source: 'exec' }), path)
   const proven = deliver()
@@ -19078,7 +19098,7 @@ test('a proof that names a parent keeps a line another writer adds while it with
       : delivery === 'direct'
         ? f.command(['--codex-event', '--hook-started', String(at)], payload, race)
         : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-          f.command(['--recover-hooks'], {}, race))
+          f.command(['--recover-hooks'], {}, { ...race, ...noPassLimit(f) }))
     assert.equal(proven.status, 0, `${delivery}: ${proven.stderr}`)
     // The other writer's line lands between the read and the replace; the withdrawal goes onto the fresh bytes (#2272).
     assert.ok(readFileSync(f.progress, 'utf8').endsWith(line), delivery)
@@ -19135,7 +19155,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} run proo
   const result = delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(sessionRecord(f, execSession), before)
   assert.deepEqual(readFileSync(f.progress), bytes)
