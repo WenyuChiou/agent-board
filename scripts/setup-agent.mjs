@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url'
 import { findProgram, permitStarts, selectCodex, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
 import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
-import { installCommand, installContext } from './setup-command.mjs'
+import { installCommand, installContext, stopCommand } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
 // A Codex named with --codex-bin is resolved once, here, before the question: the question shows this real file, and the
@@ -1209,7 +1209,7 @@ const main = () => {
       // A board left running keeps its script, so the stop command named here can still run it.
       if (closing.error || (board !== 'none' && board !== 'stopped')) {
         process.exitCode = 1
-        process.stdout.write(`${words('removeStopFailed', { command: `${launcher} stop` })}\n`)
+        process.stdout.write(`${words('removeStopFailed', { command: stopCommand(launcher, first.data, boardProgress, quote) })}\n`)
         return
       }
     }
