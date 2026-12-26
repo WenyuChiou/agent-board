@@ -3,7 +3,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, renameSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
@@ -779,16 +779,56 @@ fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).in
 const versionOf = (block, step, updated) => block.replace('- [ ] Next', `- [ ] ${step}`).replace(/ updated=\S+/, updated === '' ? '' : ` updated=${updated}`)
 const blockOf = text => /<!-- auto [\s\S]*?<!-- \/auto [^\n]*-->/.exec(text)[0]
 
-test('of two blocks of one conversation in a damaged board the newest one is shown, wherever it stands (#2771)', () => lostFixture(({ report, board, zero, times, torn }) => {
+// A second block of the same conversation, as another reporter of that AI writes it.
+const twinOf = (block, step, updated, state = 'working', more = '') => [
+  `<!-- auto session=synthone agent=codex source=turns state=${state}${/ resume=\S+/.exec(block)[0]}${more} updated=${updated} -->`,
+  '### First task', step, '<!-- /auto session=synthone -->',
+].join('\n')
+
+test('a conversation with two blocks comes from the damaged board with both of them, and its next report is taken (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
   report('synthetic-one', 'First task')
-  const block = blockOf(board())
-  const newest = versionOf(block, 'Newest step', '2099-01-02T00:00:00.000Z')
-  const older = versionOf(block, 'Older step', '2099-01-01T00:00:00.000Z')
-  zero(`\n## Synthetic\n\n${newest}\n\n${older}\n\n${versionOf(block, 'Timeless step', '')}\n`)
+  const whole = board(), block = blockOf(whole)
+  const old = [versionOf(block, 'Old step', '2099-01-01T10:00:00.000Z'), twinOf(block, '- [ ] Twin step', '2099-01-01T10:01:00.000Z')]
+  writeFileSync(copy, whole.replace(block, () => old.join('\n\n')))
+  writeFileSync(paths.board, `${whole.replace(block, () => [versionOf(block, 'Newer step', '2099-01-01T10:02:00.000Z'), old[1]].join('\n\n'))}${'\0'.repeat(4096)}`)
   report('synthetic-two', 'Second task')
-  assert.equal(times('Newest step'), 1, board())
-  assert.equal(times('### First task'), 1, board())
-  for (const word of ['Older step', 'Timeless step']) assert.ok(torn().some(text => text.includes(word)), word)
+  assert.deepEqual([times('Newer step'), times('Twin step'), times('Old step')], [1, 1, 0], board())
+  report('synthetic-one', 'First task', 'Reported after it')
+  assert.equal(times('Reported after it'), 1, board())
+}))
+
+test('work that was finished before the loss does not come back as unfinished from the copy (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
+  report('synthetic-one', 'First task')
+  const whole = board(), block = blockOf(whole)
+  const working = twinOf(block, '- [ ] Unfinished step', '2099-01-01T10:00:00.000Z')
+  // The same block finished; then the finished report of the other reporter alone, which took the working block off the board.
+  for (const finished of [twinOf(block, '- [x] Finished step', '2099-01-01T10:01:00.000Z', 'done'), versionOf(block, 'Finished step', '2099-01-01T10:01:00.000Z').replace('- [ ]', '- [x]').replace('state=working', 'state=done')]) {
+    writeFileSync(copy, whole.replace(block, () => working))
+    writeFileSync(paths.board, `${whole.replace(block, () => finished)}${'\0'.repeat(4096)}`)
+    report('synthetic-two', 'Second task')
+    assert.deepEqual([times('Finished step'), times('Unfinished step')], [1, 0], board())
+  }
+}))
+
+test('two blocks of one conversation that were written after the zeros both stay, with the question and the run mark of the older one (#2771)', () => lostFixture(({ copy, report, board, zero, times }) => {
+  report('synthetic-one', 'First task')
+  const whole = board(), block = blockOf(whole)
+  for (const isCopied of [true, false]) {
+    if (isCopied) writeFileSync(copy, whole)
+    else renameSync(copy, `${copy}.gone`)
+    zero(`\n## Synthetic\n\n${twinOf(block, '- [?] Which port?', '2099-01-01T10:00:00.000Z', 'waiting', ' origin=run')}\n\n${versionOf(block, 'Newest step', '2099-01-01T10:01:00.000Z')}\n`)
+    report('synthetic-two', 'Second task')
+    assert.deepEqual([times('- [?] Which port?'), times(' origin=run'), times('Newest step'), times('- [ ] Next')], [1, 1, 1, 1], board())
+  }
+}))
+
+test('a block that the zeros took stays from the copy when the rest of its conversation has not changed since (#2771)', () => lostFixture(({ paths, copy, report, board, times }) => {
+  report('synthetic-one', 'First task')
+  const whole = board(), block = blockOf(whole)
+  writeFileSync(copy, whole.replace(block, () => [block, twinOf(block, '- [?] Which port?', '2020-01-01T10:00:00.000Z', 'waiting')].join('\n\n')))
+  writeFileSync(paths.board, `${whole}${'\0'.repeat(4096)}`)
+  report('synthetic-two', 'Second task')
+  assert.deepEqual([times('- [?] Which port?'), times('- [ ] Next')], [1, 2], board())
 }))
 
 test('a block in a damaged board that is older than the one in the copy does not replace it (#2771)', () => lostFixture(({ paths, copy, report, board, times, torn }) => {
