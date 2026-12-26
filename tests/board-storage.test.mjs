@@ -780,6 +780,23 @@ test('a link or a folder where the copy of a damaged board would be saved does n
   assert.deepEqual([times('### Second task'), readFileSync(`${name}-2`, 'utf8')], [1, kept])
 }))
 
+test('a large file or a link to one that has the name of the saved copy is not read (#2771)', () => lostFixture(({ dir, paths, copy, report, times }) => {
+  report('synthetic-one', 'First task')
+  const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
+  // Any open of it for reading fails the report, as one that takes longer than the hook has would.
+  const unread = (session, title) => report(session, title, 'Next', `const { openSync } = fs
+fs.openSync = (file, ...rest) => { if (file === ${JSON.stringify(name)} && rest[0] !== 'wx') process.exit(3); return openSync(file, ...rest) }`)
+  const large = join(dir, 'large')
+  writeFileSync(large, `${kept}more`)
+  for (const [session, title, take] of [['synthetic-two', 'Second task', () => writeFileSync(name, `${kept}more`)], ['synthetic-three', 'Third task', () => { try { symlinkSync(large, name) } catch { mkdirSync(name) } }]]) {
+    take()
+    writeFileSync(paths.board, `${HAND}${ZEROS}`)
+    unread(session, title)
+    assert.deepEqual([times(`### ${title}`), readFileSync(`${name}-2`, 'utf8')], [1, kept])
+    for (const file of [name, `${name}-2`]) renameSync(file, `${file}-first`)
+  }
+}))
+
 test('a pipe that takes the place of the saved copy holds no report (#2771)', { skip: process.platform === 'win32' }, () => lostFixture(({ dir, paths, copy, report, times }) => {
   report('synthetic-one', 'First task')
   const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
@@ -796,11 +813,11 @@ test('a saved copy that is replaced or emptied while it is read back does not co
   report('synthetic-one', 'First task')
   const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
   // Moved away with another file in its place, then emptied where it is.
-  const during = (session, title, change) => report(session, title, 'Next', `const { openSync, readFileSync, renameSync } = fs
+  const during = (session, title, change) => report(session, title, 'Next', `const { openSync, readSync, renameSync } = fs
 let reading = null
 fs.openSync = (file, ...rest) => { const fd = openSync(file, ...rest); if (file === ${JSON.stringify(name)} && rest[0] !== 'wx') reading = fd; return fd }
-fs.readFileSync = (from, ...rest) => {
-  const found = readFileSync(from, ...rest)
+fs.readSync = (from, ...rest) => {
+  const found = readSync(from, ...rest)
   if (from === reading) { reading = null; ${change} }
   return found
 }`)

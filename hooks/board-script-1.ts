@@ -4,7 +4,7 @@ export const LINES = [
 "import { createHash as createHash8, randomUUID as randomUUID2 } from \"node:crypto\";",
 "import * as nodeFs from \"node:fs\";",
 "import * as nodePath from \"node:path\";",
-"import { chmodSync as chmodSync2, closeSync as closeSync14, constants as constants8, existsSync as existsSync8, fstatSync as fstatSync12, fsyncSync as fsyncSync4, linkSync as linkSync3, lstatSync as lstatSync11, mkdirSync as mkdirSync6, openSync as openSync14, readFileSync as readFileSync15, readdirSync as readdirSync6, readlinkSync as readlinkSync2, readSync as readSync8, realpathSync as realpathSync8, renameSync as renameSync7, rmdirSync as rmdirSync5, statSync as statSync9, unlinkSync as unlinkSync11, writeFileSync as writeFileSync10 } from \"node:fs\";",
+"import { chmodSync as chmodSync2, closeSync as closeSync14, constants as constants8, existsSync as existsSync8, fstatSync as fstatSync12, fsyncSync as fsyncSync4, linkSync as linkSync3, lstatSync as lstatSync11, mkdirSync as mkdirSync6, openSync as openSync14, readFileSync as readFileSync15, readdirSync as readdirSync6, readlinkSync as readlinkSync2, readSync as readSync9, realpathSync as realpathSync8, renameSync as renameSync7, rmdirSync as rmdirSync5, statSync as statSync9, unlinkSync as unlinkSync11, writeFileSync as writeFileSync10 } from \"node:fs\";",
 "import { createRequire } from \"node:module\";",
 "import { homedir as homedir5 } from \"node:os\";",
 "import { basename as basename6, dirname as dirname8, isAbsolute as isAbsolute9, join as join19, relative as relative3, resolve as resolve14, sep as sep2 } from \"node:path\";",

@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -157,13 +157,20 @@ export const saveUnused = (progress: string, mended: MendedBoard): void => {
   }
 }
 // The name is looked at last, so a file that took it or was written to meanwhile does not count, nor does a link, since what
-// it leads to may change. Opening a FIFO without O_NONBLOCK can wait for ever.
+// it leads to may change. A file of another size is never read, nor more of one than the copy's own size: a hook that has to
+// save its report in seconds waits for this. Opening a FIFO without O_NONBLOCK can wait for ever.
 const isHolding = (file: string, bytes: Buffer): boolean => {
+  const size = BigInt(bytes.length)
   let fd: number | undefined
   try {
+    const found = lstatSync(file, { bigint: true })
+    if (!found.isFile() || found.size !== size) return false
     fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
     const opened = fstatSync(fd, { bigint: true })
-    if (!opened.isFile() || !readFileSync(fd).equals(bytes)) return false
+    if (!opened.isFile() || opened.size !== size) return false
+    const read = Buffer.alloc(bytes.length)
+    for (let at = 0, got = 1; got > 0 && at < read.length; at += got) got = readSync(fd, read, at, read.length - at, at)
+    if (!read.equals(bytes)) return false
     const named = lstatSync(file, { bigint: true })
     return named.isFile() && named.ino === opened.ino && named.size === opened.size && named.mtimeNs === opened.mtimeNs
   } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
