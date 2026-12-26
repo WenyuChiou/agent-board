@@ -207,6 +207,13 @@ const readMark = (line: string): { session: string; board: string; at: number; r
 // The plan a report applies. A mirrored plan keeps the block's own title, unless it is still the generic or fallback one
 // a lifecycle event wrote. A refused Antigravity report is checked with the same plan its replay applies (#1384).
 const isGenericTitleOf = (agent: string, title: string): boolean => Object.values(STRINGS).some(one => [one.codexTask, one.localAgentTask(agent)].includes(title) || title.startsWith(`${one.localAgentTask(agent)} · `))
+// null for a record that cannot be read, as a computer that stopped hard leaves one: full of zeros, cut off or empty.
+const recordOf = (saved: string): CodexReport & { appliedAt?: number } | null => {
+  try {
+    const record = JSON.parse(saved) as CodexReport | null
+    return typeof record?.session === 'string' ? record : null
+  } catch { return null }
+}
 const reportPlan = (payload: Json, previous: CodexReport | null, agent: string): Json => typeof payload.planTitle !== 'string' ? payload : {
   state: payload.state, steps: payload.steps,
   title: previous !== null && !isGenericTitleOf(agent, previous.title) && previous.titleSource !== 'fallback' ? previous.title : payload.planTitle,
@@ -1259,7 +1266,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       for (const file of readdirSync(join(root, 'sessions'))) {
         if (!/^[a-f0-9]{64}\.json$/.test(file)) continue
         try {
-          const record = object(JSON.parse(readLocal(join(root, 'sessions', file)) ?? '{}'))
+          const path = join(root, 'sessions', file), saved = readLocal(path)
+          // A record that cannot be read may be the one that this report is for: with it nothing is guessed, until its
+          // conversation is seen again and has its record back.
+          if (saved !== null && recordOf(saved) === null && started - statSync(path).mtimeMs <= STALE_MS) return undefined
+          const record = object(JSON.parse(saved ?? '{}'))
           const updated = Date.parse(String(record.updated))
           if (record.agent === targetAgent && matchesFolderIdentity(record, identity) && record.origin !== 'run' && (record.state === 'working' || record.state === 'waiting') && updated <= started && started - updated <= STALE_MS && typeof record.session === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{5,127}$/.test(record.session)) candidates.push(record.session)
         } catch {}
@@ -1469,13 +1480,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     let reportDropped = 0
     // Set once this call's own report or event is on the board: a refusal after that is no reason to keep it (#1384).
     let isBoardWritten = false
-    // null for a record that cannot be read, as a computer that stopped hard leaves one: full of zeros, cut off or empty.
-    const recordOf = (saved: string): CodexReport & { appliedAt?: number } | null => {
-      try {
-        const record = JSON.parse(saved) as CodexReport | null
-        return typeof record?.session === 'string' ? record : null
-      } catch { return null }
-    }
     const apply = (entry: Pending, isRawReplay = false): CodexReport => {
       const { mode, agent, session, now, at, status, event, folder = '', folderDigest, folderCanonicalDigest, isBoardPrompt, isDelivery = false, payload, run } = entry
       const displayAt = Date.parse(now)
@@ -1484,8 +1488,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const owner = hash(`${agent}:${session}`)
       const recordFile = join(root, 'sessions', `${owner}.json`)
       const saved = readLocal(recordFile)
-      const original: (CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }) | null = saved === null
-        ? null : recordOf(saved) ?? reportFromBlock(readLocal(progress) ?? '', owner, agent, session)
+      const read: (CodexReport & { appliedAt?: number; pushed?: string[]; reportedAt?: unknown }) | null = saved === null ? null : recordOf(saved)
+      const rebuilt = saved === null || read !== null ? null : reportFromBlock(readLocal(progress) ?? '', owner, agent, session)
+      // The block says its time in whole seconds, and not what it last applied: an event or a marked report that is not newer
+      // than that whole second is an old one.
+      const rebuiltAt = rebuilt === null ? 0 : Math.floor(Date.parse(rebuilt.updated) / 1000) * 1000 + 999
+      const original: typeof read = rebuilt === null ? read : { ...rebuilt, appliedAt: rebuiltAt, ...(agent === 'antigravity' ? { reportedAt: rebuiltAt } : {}) }
       // Raw recovery can start a fresh session within its allowed clock skew.
       // An existing session's clock must not move past the next real hook.
       const isSkewedBootstrap = isRawReplay && original === null
@@ -1516,7 +1524,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
-      const history = agent === 'codex' && mode === '--codex-report' && original === null ? findSessionFile(dirname(configs.codex!), session) : null
+      const history = agent === 'codex' && mode === '--codex-report' && read === null ? findSessionFile(dirname(configs.codex!), session) : null
       const meta = history === null ? null : readSessionMeta(history, session)
       const origin = withSignal(original, cleanSignal(run) ?? (meta === null ? undefined : codexSignal(true, history, meta)))
       // A run another session started writes no block: its parent's row counts it. A run that names
@@ -1601,8 +1609,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
             : 'report' as const,
         } : base
         const priorActivity = previous?.activity ?? []
-        // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
-        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+        // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none. A block does not say which of
+        // the two its run was, so nothing is guessed from it.
+        const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) || rebuilt !== null ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
         const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
         const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
         const full = { ...lifecycle, ...marked, ...directory, appliedAt: Math.max(sourceAt, original?.appliedAt ?? (original === null ? displayAt : Date.parse(original.updated))), ...(original?.pushed === undefined ? {} : { pushed: original.pushed }), ...(agent === 'antigravity' && mode === '--codex-report' ? { reportedAt: Math.max(sourceAt, reportedAt ?? 0) } : reportedAt === undefined ? {} : { reportedAt }), ...(isBoardPrompt && previous ? { state: previous.state, steps: previous.steps, ...(previous.approval === undefined ? {} : { approval: previous.approval }), ...(previous.asked === undefined ? {} : { asked: previous.asked }), ...(previous.askedOptions === undefined ? {} : { askedOptions: previous.askedOptions }) } : {}), agent, ...(event === undefined ? {} : { activity: [...priorActivity, { event, state: String(status), updated: clock }].slice(-16) }) }

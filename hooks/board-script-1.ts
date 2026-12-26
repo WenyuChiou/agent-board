@@ -9511,7 +9511,7 @@ export const LINES = [
 "    } catch {",
 "      text = \"<unreadable>\";",
 "    }",
-"    throw Object.assign(new Error(\"INVALID_STEP\"), { code: \"INVALID_STEP\", step: Array.from(text.replace(/[\\r\\n]+/g, \" \")).slice(0, 60).join(\"\") });",
+"    throw Object.assign(new Error(\"INVALID_STEP\"), { code: \"INVALID_STEP\", step: Array.from(text.replace(CONTROLS, \" \")).slice(0, 60).join(\"\") });",
 "  };",
 "  const steps = given.map((step) => {",
 "    let text;",
