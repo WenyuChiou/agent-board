@@ -1126,7 +1126,7 @@ export const EN: Strings = {
       steps: {
         approveCodex: "approve the board's hooks in Codex with /hooks",
         approveHermes: "approve the board's hooks in Hermes: npx @wenyuchiou/agent-board --agent hermes --hermes-trust",
-        changeBoard: 'let an AI report once, or change something on the board (npx @wenyuchiou/agent-board): either repairs the file',
+        changeBoard: 'let an AI report once, or tick a step or archive a task on the board (npx @wenyuchiou/agent-board): any of these repairs the file',
         restoreFile: (file: string): string => `restore ${file} from a complete copy, then run npx @wenyuchiou/agent-board doctor`,
         updatePlugin: 'update the plugin: claude plugin update agent-board@agent-board',
         reopen: 'run npx @wenyuchiou/agent-board to open the board again',
@@ -1164,7 +1164,7 @@ export const EN: Strings = {
     setup: ['Agent Board reporting files need repair', 'Preview setup for the named agent'],
     setupRecord: ['Setup stops until this record is moved aside', 'Move the named record out of the folder where setup keeps its data, then run setup again'],
     trust: ['Hook approval may be missing', 'Verify hook approval in the named agent'],
-    boardLost: ['The file itself is still damaged; the board shows its last good copy, if there is one', "An AI's next report, or a change made on the board, repairs it"],
+    boardLost: ['The file itself is still damaged; the board shows its last good copy, if there is one', "An AI's next report repairs it, and so does ticking a step or archiving a task on the board"],
     torn: ['The board may miss saved work', 'Preserve the damaged file and restore a complete copy'],
     temps: ['An interrupted write may have left unsaved work', 'Inspect the leftover temporary files after writers stop'],
     gate: ['Automatic lock recovery is blocked', 'After confirming the recovery owner exited, move the gate aside'],

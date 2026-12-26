@@ -1204,7 +1204,7 @@ test('an open page shows the tasks of a zero-filled board, and the next press pu
     assert.equal(readFileSync(copy, 'utf8'), whole)
     const lost = '\0'.repeat(Buffer.byteLength(whole)), note = board.path.replace(/\.md$/, '-restored.json')
     writeFileSync(board.path, lost)
-    const isTold = async () => (servedModel(await board.call('GET', '/api/board')).health ?? []).some(line => line.startsWith('The board file was damaged') && line.includes('The board is back as it was at'))
+    const isTold = async () => [servedModel(await board.call('GET', '/api/board')).warning ?? ''].some(line => line.startsWith('The board file was damaged') && line.includes('The board is back as it was at'))
     const shown = JSON.stringify((await board.call('GET', '/api/board')).json().model)
     for (const title of ['Fabrikam fellowship', 'Pick the cache', 'Fix the broken links']) assert.ok(shown.includes(title), title)
     assert.ok(await isTold(), shown)

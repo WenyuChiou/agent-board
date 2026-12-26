@@ -1167,7 +1167,7 @@ export const ZH_TW = {
       steps: {
         approveCodex: '在 Codex 輸入 /hooks，核准看板的 hook',
         approveHermes: '在 Hermes 核准看板的 hook：npx @wenyuchiou/agent-board --agent hermes --hermes-trust',
-        changeBoard: '讓一個 AI 回報一次，或在看板（npx @wenyuchiou/agent-board）上做一個變更，檔案就會修好',
+        changeBoard: '讓一個 AI 回報一次，或在看板（npx @wenyuchiou/agent-board）上勾一個步驟、封存一個任務，檔案就會修好',
         restoreFile: (file: string): string => `用完整的備份還原 ${file}，再執行 npx @wenyuchiou/agent-board doctor`,
         updatePlugin: '更新外掛：claude plugin update agent-board@agent-board',
         reopen: '執行 npx @wenyuchiou/agent-board 重新開啟看板',
@@ -1205,7 +1205,7 @@ export const ZH_TW = {
     setup: ['Agent Board 回報檔案需要修復', '預覽所列代理程式的安裝'],
     setupRecord: ['移走這份紀錄之前，setup 都無法執行', '把所列紀錄從 setup 存放資料的資料夾移到別處，再執行一次 setup'],
     trust: ['hooks 可能尚未獲准', '在所列代理程式中確認 hooks 核准狀態'],
-    boardLost: ['檔案本身仍是壞的；有備份時，看板顯示的是備份', 'AI 的下一次回報，或在看板上做的變更，會把檔案修好'],
+    boardLost: ['檔案本身仍是壞的；有備份時，看板顯示的是備份', 'AI 的下一次回報，或在看板上勾一個步驟、封存一個任務，都會把檔案修好'],
     torn: ['看板可能漏掉已儲存的工作', '保留受損檔案並從完整副本還原'],
     temps: ['寫入中斷後可能有尚未儲存的工作', '等寫入程序停止後檢查殘留的暫存檔'],
     gate: ['無法自動復原共用鎖', '確認復原程序結束後再移開閘鎖'],

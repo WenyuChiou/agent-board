@@ -657,6 +657,17 @@ test('a board that came back from its copy says so, and from when it is, while i
   }
 }))
 
+test('the line about a damaged board stands above the tasks, where a full terminal does not cut it off (#2771)', () => lostFixture(({ paths, act, report, zero }) => {
+  const tasks = Array.from({ length: 12 }, (_, n) => `## project-${n}\n\n### Task ${n}\n- [?] Which way for ${n}?\n- [~] Step ${n}\n`)
+  writeFileSync(paths.board, tasks.join('\n'))
+  report('synthetic-one', 'First task')
+  zero()
+  const printed = act(['--print'])
+  const said = printed.indexOf('The board file was damaged'), task = printed.indexOf('project-0')
+  assert.ok(said > 0 && task > said, printed)
+  assert.match(JSON.parse(act(['--json'])).notices[0], /^The board file was damaged/)
+}))
+
 test('a zero-filled board without a copy says that its tasks are gone (#2771)', () => lostFixture(({ act, report, zero }) => {
   const line = "The board file was damaged, probably when the computer stopped, and there was no copy, so its tasks are gone. An AI's task returns with its next report; write the tasks you keep by hand again."
   zero()
