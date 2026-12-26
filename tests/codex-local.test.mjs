@@ -22205,7 +22205,9 @@ test('three questions of one report keep their order after the turn ends on the 
 
 test('a closing question that repeats one of two reported questions lets a typed answer settle only itself (#2680)', () => fixture(f => {
   const other = 'Who writes the release note?'
-  askInReport(f, [`- [?] ${other}`, `- [?] ${REPORTED}`])
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  assert.equal(f.report('waiting', [`- [?] ${other}`, `- [?] ${REPORTED}`]).status, 0)
   endTurn(f, `It is ready. ${REPORTED}`, 'turn-1')
   typeAnswer(f)
   endTurn(f)
@@ -22214,7 +22216,9 @@ test('a closing question that repeats one of two reported questions lets a typed
 }))
 
 test('two reported lines of the same words count as two questions after the turn ends on them (#2680)', () => fixture(f => {
-  askInReport(f, [`- [?] ${REPORTED}`, `- [?] ${REPORTED}`])
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  assert.equal(f.report('waiting', [`- [?] ${REPORTED}`, `- [?] ${REPORTED}`]).status, 0)
   endTurn(f, `It is ready. ${REPORTED}`, 'turn-1')
   typeAnswer(f)
   endTurn(f)
