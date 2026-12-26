@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -130,12 +130,17 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
 
 // Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
 // some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
-// second try, or a second program, keeps one file. A file of that name with other bytes in it (one that a hard stop cut) is no
-// copy, so it gets them.
+// second try, or a second program, keeps one file. Whatever else has that name (a file that a hard stop cut or a person wrote
+// in, a link) is no copy and stays as it is: the copy gets the next free name.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
-  const file = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
-  if (!existsSync(file) || !readFileSync(file).equals(mended.unused)) place(progress, file, mended.unused)
+  const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
+  for (let n = 1; ; n += 1) {
+    const file = n === 1 ? name : `${name}-${n}`
+    const there = lstatSync(file, { throwIfNoEntry: false })
+    if (there === undefined) return place(progress, file, mended.unused)
+    if (there.isFile() && readFileSync(file).equals(mended.unused)) return
+  }
 }
 
 // Called right after it: when the board was put back, and how old the copy was. A board that was not put back goes on

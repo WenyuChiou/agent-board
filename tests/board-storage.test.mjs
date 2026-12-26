@@ -3,7 +3,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { basename, join } from 'node:path'
@@ -715,12 +715,25 @@ fs.renameSync = (from, to) => { if (String(to).includes('.torn-')) throw Object.
 let isDone = false
 fs.renameSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
   assert.deepEqual([times('### Second task'), times('Buy soil'), times('Buy more soil'), torn()], [1, 1, 0, [kept]])
-  // A file of that name whose text a hard stop took is no copy yet.
-  writeFileSync(`${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`, '')
-  writeFileSync(copy, kept)
-  writeFileSync(paths.board, damaged)
+  // A file of that name with other text in it stays as it is: a hard stop cut it, or a person wrote in it.
+  const name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
+  for (const other of ['', `${kept}> Check staging first\n`]) {
+    writeFileSync(name, other)
+    writeFileSync(copy, kept)
+    writeFileSync(paths.board, damaged)
+    report('synthetic-one', 'First task')
+    assert.deepEqual([torn(), existsSync(copy)], [[other, kept], false])
+  }
+}))
+
+test('a link or a folder where the copy of a damaged board would be saved does not count as saved (#2771)', () => lostFixture(({ paths, copy, report, times }) => {
   report('synthetic-one', 'First task')
-  assert.deepEqual([torn(), existsSync(copy)], [[kept], false])
+  const kept = readFileSync(copy, 'utf8'), name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
+  // A link to the copy itself, which goes away afterwards; a folder where the account may make no links.
+  try { symlinkSync(copy, name) } catch { mkdirSync(name) }
+  writeFileSync(paths.board, `${HAND}${ZEROS}`)
+  report('synthetic-two', 'Second task')
+  assert.deepEqual([times('### Second task'), existsSync(copy), readFileSync(`${name}-2`, 'utf8')], [1, false, kept])
 }))
 
 test('text that another program writes while a zero-filled board is put back stays (#2771)', () => lostFixture(({ paths, report, board, zero, times, torn }) => {

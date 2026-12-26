@@ -1018,7 +1018,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   test('the kept list after a remove names the copy of the board and the rest of a damaged one (#2771)', () => removeHome('setup-remove-2771-copy-', async ({ home, run }) => {
-    const names = ['progress.md.last-good', 'progress.md.torn-0123456789abcdef']
+    const names = ['progress.md.last-good', 'progress.md.torn-0123456789abcdef', 'progress.md.torn-0123456789abcdef-2']
     for (const name of [...names, 'progress.md.torn-note']) writeFileSync(join(home, '.agent-board', name), 'synthetic\n')
     const apply = succeededRun(await run('--remove', '--apply'))
     for (const name of names) assert.ok(apply.includes(name), `${name}: ${apply}`)
