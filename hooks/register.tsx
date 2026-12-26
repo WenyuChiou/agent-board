@@ -110,7 +110,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, applyOvertakenDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSameBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -343,6 +343,9 @@ let saves = 0
 let lastStored = 0
 // Counts the sessions this process has ended: a job started in one of them is not one of the next.
 let endedSessions = 0
+// Numbers the turns, and says which is the last one whose summary or question is in the steps.
+let turns = 0
+let recordedTurn = 0
 let isDraining = false
 // Other agents' turns are summed up one session's files at a time, after the drain that took
 // them has let go of the inbox.
@@ -2479,7 +2482,8 @@ const loadMine = async ($: EngineInterface, cwd: string): Promise<void> => {
   const held = await read($, mine)
   if (held !== null && held.sessionId === sessionId) {
     hasApprovalStep ||= held.tasks.some(one => one.id === 'approval')
-    background ??= held
+    // Only the jobs: the state of a session that ended would keep the next start out.
+    background ??= withBackgroundJobs(noJobs(), held)
     return
   }
   const key = `mirror:${sessionId}`
@@ -2639,20 +2643,26 @@ const summarize = async (
   return { digest: joined, now: await $.clock.now(), s }
 }
 
-// A turn of this session, which keeps no Task list.
-const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
+// A turn of this session, which keeps no Task list. `turn` and `session` are what turns and endedSessions were when it ended.
+const digestTurn = async ($: EngineInterface, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean, turn: number, session: number): Promise<void> => {
   const mirror = await readMine($)
   if (mirror === null || mirror.state === 'ended' || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
   const summed = await summarize($, mirror, prompt, answer)
   if (summed === null) return
   // Fold the finished steps onto the current mirror so concurrent releases survive.
   await saveMine($, current => {
-    if (current.source === 'tasks' && current.tasks.length > 0) return current
-    return current.replied === undefined
+    if (current.sessionId !== mirror.sessionId || (current.source === 'tasks' && current.tasks.length > 0)) return current
+    if (turn < recordedTurn) return applyOvertakenDigest(current, summed.digest, summed.now, summed.s)
+    recordedTurn = turn
+    const folded = current.replied === undefined
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
       : applyLateDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
+    // A session that ended as done has ended with work left when its last summary names some.
+    const isLeft = session !== endedSessions && folded.state === 'done' && folded.tasks.some(task => task.status !== 'completed')
+    return isLeft ? { ...folded, state: 'ended' } : folded
   })
-  await settle($)
+  if (session === endedSessions) await settle($)
+  else await queueWrite($)
 }
 
 // Another agent's turns, from its hook, written into its own block. Its mirror lives in
@@ -4541,10 +4551,11 @@ const setNotify = ($: EngineInterface, requested?: boolean): Promise<boolean> =>
 })
 
 const settle = async ($: EngineInterface, isWriteBlocking = true): Promise<void> => {
+  const session = endedSessions
   const at = await $.clock.now()
   await saveMine($, mirror => {
-    // A turn's summary can come after the session ended: that stays ended.
-    if (mirror.state === 'ended') return mirror
+    // A session that has ended meanwhile stays as its end left it.
+    if (session !== endedSessions) return mirror
     const isReplied = mirror.replied !== undefined && Number.isFinite(mirror.replied) && mirror.replied >= (mirror.updated ?? 0)
     return {
       ...mirror,
@@ -5006,6 +5017,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     journal($).catch(() => undefined)
     isTurnRunning = true
+    turns += 1
     await dropApproval($)
     hasTurnBackgroundLaunch = false
     observedTurnTools = []
@@ -5075,6 +5087,7 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     isTurnRunning = false
+    const turn = turns, session = endedSessions
     await dropApproval($)
     const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
     const isDelivery = ended?.isDelivery === true
@@ -5095,7 +5108,10 @@ export const register: Register = (on, options) => {
       const answered = answers === null ? null : await answeredBy($, answers, mirror)
       await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
-      if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
+      if (question !== null && (mirror.source === 'tasks' || isDelivery)) {
+        recordedTurn = turn
+        await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
+      }
       await settle($)
       if (!mirror.isTitleFinal) {
         $.clock.after(1, () => {
@@ -5115,7 +5131,7 @@ export const register: Register = (on, options) => {
       if (hasWork) {
         const prompt = turnPrompt
         $.clock.after(1, () => {
-          digestTurn($, prompt, e.answer, hasRunningTurnBackgroundJob).catch(() => undefined)
+          digestTurn($, prompt, e.answer, hasRunningTurnBackgroundJob, turn, session).catch(() => undefined)
         })
       }
     }
@@ -5268,7 +5284,8 @@ export const register: Register = (on, options) => {
     await dropApproval($)
     await journal($)
     const mirror = await read($, mine)
-    if (mirror !== null && (mirror.tasks.length > 0 || hadJobs)) {
+    // The mirror can still name a job whose end could not be saved.
+    if (mirror !== null && (mirror.tasks.length > 0 || hadJobs || (mirror.backgroundJobs ?? 0) > 0)) {
       const at = await $.clock.now()
       await saveMine($, one => {
         const state = one.tasks.length > 0 && one.tasks.every(task => task.status === 'completed') ? 'done' : 'ended'

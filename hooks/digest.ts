@@ -458,6 +458,13 @@ export const applyLateDigest = (mirror: ProgressMirror, digest: Digest, now: num
   return { ...next, updated: mirror.updated, autoAsk: mirror.autoAsk, tasks: [...next.tasks, ...mirror.tasks.filter(one => waitsOnYou(mirror, one))] }
 }
 
+// A summary that is stored after a later turn's adds only the work it finished: what is open is what the later one left.
+export const applyOvertakenDigest = (mirror: ProgressMirror, digest: Digest, now: number, s: Strings): ProgressMirror => {
+  const next = applyDigest(mirror, { ...digest, title: '', context: '', next: '', ask: '', why: '' }, now, s)
+  const isDone = (one: ProgressMirrorTask): boolean => one.status === 'completed'
+  return { ...next, updated: mirror.updated, autoAsk: mirror.autoAsk, tasks: [...next.tasks.filter(isDone), ...mirror.tasks.filter(one => !isDone(one))] }
+}
+
 // A turn that ended on a question, in a session whose list says nothing waits on the
 // person: the step in progress (else the next one) waits on them, with the question as its
 // note, until they answer.
