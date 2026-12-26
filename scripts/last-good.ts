@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -37,6 +37,18 @@ const create = (file: string, bytes: Buffer, then: () => void = () => {}): void 
 const place = (progress: string, file: string, bytes: Buffer): void => {
   const temp = temporary(progress)
   create(temp, bytes, () => renameSync(temp, file))
+}
+// The same for a name that must be free, EEXIST when it is not: a hard link puts the finished text there in one step and
+// replaces nothing. A disk with no hard links gets a new file under that name.
+const placeFresh = (progress: string, file: string, bytes: Buffer): void => {
+  const temp = temporary(progress)
+  create(temp, bytes, () => {
+    try { linkSync(temp, file) } catch (error) {
+      if ((error as { code?: string }).code === 'EEXIST') throw error
+      create(file, bytes)
+    }
+  })
+  try { unlinkSync(temp) } catch {}
 }
 
 export const isLastGoodDue = (progress: string, now: number): boolean => {
@@ -135,17 +147,16 @@ export const mendedBoard = (progress: string, bytes: Buffer): MendedBoard | null
 // Called before the board is written: a copy that is not used goes to a file of its own, as a cut-off last task does, since
 // some of its lines may be nowhere else. When that fails the damaged board must stay. The name comes from the text, so a
 // second try, or a second program, keeps one file. Whatever else has that name (a file that a hard stop cut or a person wrote
-// in, a link) is no copy and stays as it is: the copy gets the next free name. It is made under its name, not renamed to it,
-// since a rename would replace a file that took the name meanwhile.
+// in, a link, one that cannot be read) is no copy and stays as it is: the copy gets the next free name.
 export const saveUnused = (progress: string, mended: MendedBoard): void => {
   if (mended.unused === null) return
   const name = `${progress}.torn-${createHash('sha256').update(mended.unused).digest('hex').slice(0, 16)}`
   for (let n = 1; ; n += 1) {
     const file = n === 1 ? name : `${name}-${n}`
-    try { return create(file, mended.unused) } catch (error) {
+    try { return placeFresh(progress, file, mended.unused) } catch (error) {
       if ((error as { code?: string }).code !== 'EEXIST') throw error
     }
-    if (lstatSync(file, { throwIfNoEntry: false })?.isFile() === true && readFileSync(file).equals(mended.unused)) return
+    try { if (lstatSync(file).isFile() && readFileSync(file).equals(mended.unused)) return } catch {}
   }
 }
 

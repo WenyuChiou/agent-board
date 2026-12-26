@@ -704,16 +704,17 @@ test('the copy is saved before a damaged board is written, and when that fails t
   const damaged = `${board().replace('Buy soil', 'Buy more soil')}${ZEROS}`, kept = readFileSync(copy, 'utf8')
   writeFileSync(paths.board, damaged)
   // The disk refuses the file that the copy goes to, so neither a report nor a press may write the board.
-  const refused = `const original = fs.openSync
-fs.openSync = (file, ...rest) => { if (String(file).includes('.torn-')) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return original(file, ...rest) }`
+  const refused = `const refuse = (name, at) => { const original = fs[name]; fs[name] = (...args) => { if (String(args[at]).includes('.torn-')) throw Object.assign(new Error('synthetic refusal'), { code: 'ENOSPC' }); return original(...args) } }
+refuse('linkSync', 1)
+refuse('openSync', 0)`
   for (const [args, input] of [[['--codex-report', '--session', 'synthetic-two'], reported('Second task')], [['--keys', 'down x']]]) {
     spawnSync(...boardRun(dir, args, input, refused))
     assert.deepEqual([board(), readFileSync(copy, 'utf8'), torn()], [damaged, kept, []], args[0])
   }
   // Another program writes between the save and the replace, once: the change is made again on what that program wrote.
-  report('synthetic-two', 'Second task', 'Next', `const original = fs.openSync
+  report('synthetic-two', 'Second task', 'Next', `const original = fs.linkSync
 let isDone = false
-fs.openSync = (file, ...rest) => { const fd = original(file, ...rest); if (!isDone && String(file).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) }; return fd }`)
+fs.linkSync = (from, to) => { original(from, to); if (!isDone && String(to).includes('.torn-')) { isDone = true; fs.writeFileSync(${JSON.stringify(paths.board)}, ${JSON.stringify(HAND)}) } }`)
   assert.deepEqual([times('### Second task'), times('Buy soil'), times('Buy more soil'), torn()], [1, 1, 0, [kept]])
   // A file of that name with other text in it stays as it is: a hard stop cut it, or a person wrote in it.
   const name = `${paths.board}.torn-${createHash('sha256').update(kept).digest('hex').slice(0, 16)}`
@@ -724,15 +725,27 @@ fs.openSync = (file, ...rest) => { const fd = original(file, ...rest); if (!isDo
     report('synthetic-one', 'First task')
     assert.deepEqual([torn(), existsSync(copy)], [[other, kept], false])
   }
-  // The same when that file comes at the last moment, just before the copy gets the name.
-  for (const file of readdirSync(dir).filter(one => one.includes('.torn-'))) rmSync(join(dir, file))
-  writeFileSync(copy, kept)
-  writeFileSync(paths.board, damaged)
-  report('synthetic-one', 'First task', 'Next', `const { openSync, renameSync, writeFileSync } = fs
+  const setUp = other => {
+    for (const file of readdirSync(dir).filter(one => one.includes('.torn-'))) rmSync(join(dir, file))
+    if (other !== undefined) writeFileSync(name, other)
+    writeFileSync(copy, kept)
+    writeFileSync(paths.board, damaged)
+  }
+  // The same when that file comes at the last moment, just before the copy gets the name, on a disk with and without hard links.
+  for (const isLinked of [true, false]) {
+    setUp()
+    report('synthetic-one', 'First task', 'Next', `const { linkSync, openSync, renameSync, writeFileSync } = fs
 const take = file => { if (String(file) === ${JSON.stringify(name)} && !fs.existsSync(file)) writeFileSync(file, 'note') }
+fs.linkSync = (from, to) => { if (${isLinked}) { take(to); return linkSync(from, to) } throw Object.assign(new Error('synthetic refusal'), { code: 'EPERM' }) }
 fs.openSync = (file, ...rest) => { if (rest[0] === 'wx') take(file); return openSync(file, ...rest) }
 fs.renameSync = (from, to) => { take(to); return renameSync(from, to) }`)
-  assert.deepEqual([torn(), existsSync(copy)], [['note', kept], false])
+    assert.deepEqual([torn(), existsSync(copy)], [['note', kept], false], String(isLinked))
+  }
+  // And when it goes away while the board looks at it: the report is still taken.
+  setUp('note')
+  report('synthetic-two', 'Second task', 'Next', `const { lstatSync } = fs
+fs.lstatSync = (file, ...rest) => { const found = lstatSync(file, ...rest); if (String(file) === ${JSON.stringify(name)}) fs.renameSync(file, ${JSON.stringify(`${name}-9`)}); return found }`)
+  assert.deepEqual([times('### Second task'), torn(), existsSync(copy)], [1, [kept, 'note'], false])
 }))
 
 test('a link or a folder where the copy of a damaged board would be saved does not count as saved (#2771)', () => lostFixture(({ paths, copy, report, times }) => {

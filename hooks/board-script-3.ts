@@ -474,7 +474,7 @@ export const LINES = [
 "      current();",
 "      try {",
 "        if (isFree)",
-"          linkSync3(temporary, file);",
+"          linkSync4(temporary, file);",
 "        else",
 "          renameSync7(temporary, file);",
 "        break;",
