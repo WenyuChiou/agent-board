@@ -256,7 +256,7 @@ process.env.TEST_HOOK_BEGAN = String(at)
 Date.now = () => at
 Object.defineProperty(performance, 'timeOrigin', { configurable: true, value: at })
 Object.defineProperty(performance, 'now', { configurable: true, value: () => 0 })
-child.spawnSync = (file, args, options) => spawnSync(file, args, args.includes('--hook-deadline') && options.timeout > 0 ? { ...options, timeout: undefined } : options)
+child.spawnSync = (file, args, options) => spawnSync(file, args, args.includes('--hook-deadline') && args[1] !== '--mailbox' && Number.isInteger(options.timeout) && options.timeout > 0 ? { ...options, timeout: undefined } : options)
 `)
   return { ...f, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }
 }
