@@ -751,7 +751,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
           // first one's receipt, so it shows what came of the first instead of starting the question's turn twice.
           if (isAnswersId(input.answers)) {
             const first = openAnswer(state, address(target.agent, target.session), input.answers, gate?.reportedAt?.(target.agent, target.session) ?? -1)
-            if (first !== undefined) throw Object.assign(new Error('ANSWER_OPEN'), { receipt: shownMessage(first) })
+            if (first !== undefined) throw Object.assign(new Error('ANSWER_OPEN'), { receipt: pressReceipt(first) })
           }
         }
         // An agent's send made with its own connection meets the same check (#2037).
@@ -776,9 +776,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
           }
         }
         save(queued.state, now)
-        // The nonce is the receiver's alone; a retried send never learns it. A message to a closed Codex terminal session says so
-        // here too, as the board's snapshot does, so the press note reads the background turn's words (#2037).
-        return { ...shownMessage(queued.message), ...(queued.message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
+        return pressReceipt(queued.message)
       }
       if (action === 'dismiss') {
         messageFields(body, ['id'])
@@ -868,6 +866,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     },
   }
 }
+
+// What a press reads back, without the receiver's nonce. A message to a closed Codex terminal session says so, as the board's
+// snapshot does, so the note reads the background turn's words (#2037), also for a second answer that is refused (#2489).
+const pressReceipt = (message: Message) => ({ ...shownMessage(message), ...(message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) })
 
 // The server's startup boundary retains the message alone, so preserve a safe errno there.
 export const createMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {

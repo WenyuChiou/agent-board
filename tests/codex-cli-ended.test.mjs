@@ -195,7 +195,7 @@ const withStore = fn => withWorld(async world => {
     world,
     act: (...args) => messaging.act(...args),
     register: (surface, at, session = THREAD) => messaging.act('register', { agent: 'codex', session, surface, turn: 'session', scope: 'session', unclaimed: true, marksStart: true }, at),
-    send: (conn, id, at) => messaging.act('send', { id, target: conn.id, turn: 'session', text: `Synthetic words ${id}` }, at),
+    send: (conn, id, at, answers) => messaging.act('send', { id, target: conn.id, turn: 'session', text: `Synthetic words ${id}`, ...(answers === undefined ? {} : { answers }) }, at),
     poll: (conn, at) => messaging.act('poll', { connection: conn.id, secret: conn.secret, turn: 'session' }, at).messages,
     receipt: (conn, one, status, at) => messaging.act('receipt', { connection: conn.id, secret: conn.secret, id: one.id, nonce: one.nonce, status }, at),
     leave: (conn, at) => messaging.act('disconnect', { connection: conn.id, secret: conn.secret, turn: 'session' }, at),
@@ -1223,6 +1223,24 @@ test('codex-cli-ended: a row the receiver would skip shows no promise and refuse
     assert.equal(f.of('AB-END-REFUSED', t), undefined)
   })
 })
+
+test('codex-cli-ended: a second answer to the same question reads that the first one runs in the background (#2489)', () => withStore(async f => {
+  const t = Date.now()
+  candidate(f.world)
+  const r = receiver(f.world)
+  await r.app.tick()
+  const conn = f.register(r.client.attached.get(THREAD).options.surface, t)
+  const first = f.send(conn, 'AB-END-FIRST', t, 'synthetic-q1')
+  let refused
+  try { f.send(conn, 'AB-END-SECOND', t + 1, 'synthetic-q1') } catch (error) { refused = error }
+  assert.equal(refused?.message, 'ANSWER_OPEN')
+  // The page that was second shows the first answer's status line in the words that the first page showed.
+  for (const strings of [EN, ZH_TW, ZH_CN]) {
+    const line = messageStatus(refused.receipt, t + 1, strings).line
+    assert.ok(line.includes(strings.statusWhenBackground), line)
+    assert.equal(line, messageStatus(first, t + 1, strings).line)
+  }
+}))
 
 test('codex-cli-ended: the CLI and agent send view match the card for an ended row', () => withStore(async f => {
   const t = Date.now()
