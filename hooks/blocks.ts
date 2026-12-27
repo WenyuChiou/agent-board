@@ -7,7 +7,7 @@ import { stamped, stampOf, withoutStamp } from './done-stamp'
 import { localDay } from './journal'
 import { splitLines } from './lines'
 import { fallbackTitle, isAnswered, questionToken, refusesList, retainedCancelledOf } from './mirror'
-import { AUTO_END, AUTO_START, autoOf, doneKey, escapeOptionsJson, isCutMarker, isTaskComplete, NO_OPTIONS, optionsComment, parseAttrs, parseProgress, projectHead, readable, RESUME, STALE_MS } from './parse'
+import { AUTO_END, AUTO_START, autoOf, doneKey, escapeOptionsJson, isCutMarker, isTaskComplete, NO_OPTIONS, optionsComment, parseAttrs, parseProgress, readable, RESUME, STALE_MS } from './parse'
 import type { QuickEntry } from './quick'
 import type { StepRef, TaskRef } from './view'
 import { sha256 } from './sha256'
@@ -59,13 +59,14 @@ const cleanProject = (project: string): string => project.replace(/<!--|-->/g, '
 // left with nothing goes under the uncategorized heading rather than a `## ` the reader skips.
 const headingOf = (project: string, s: Strings): string => cleanProject(project) || s.uncategorized
 
-// The section a project's heading starts, by the cleaned name, else by the name as an earlier
-// version wrote it (`## a-->b`), so a second heading is not added beside it.
+// The section a project's heading starts: the heading with the whole name wherever it stands, before one that says more
+// behind it. By the cleaned name, else by the name as an earlier version wrote it (`## a-->b`), so a second heading is not
+// added beside it.
 const projectSection = (lines: readonly string[], project: string, heading: string): { heading: number; end: number } | null =>
-  sectionRange(lines, heading) ?? (heading !== project.trim() ? sectionRange(lines, project) : null)
+  sectionOfProject(lines, project) ?? sectionRange(lines, heading) ?? (heading !== project.trim() ? sectionRange(lines, project) : null)
 
 // The section a block the board writes joins (hooks/codex.ts): the same heading, letter case aside.
-// Never the first-word match a hand-kept task gets, or `my project` would join `## my other`.
+// Never a heading that says more behind the name, as a hand-kept task may get.
 export const sectionOfProject = (lines: readonly string[], project: string): { heading: number; end: number } | null => {
   const heading = cleanProject(project) || project.trim()
   return sectionRange(lines, heading, true) ?? (heading !== project.trim() ? sectionRange(lines, project, true) : null)
@@ -342,18 +343,22 @@ const trimBlankEdges = (lines: string[], at: number): void => {
 
 const sectionRange = (raws: readonly string[], project: string, exact = false): { heading: number; end: number } | null => {
   const lines = seenOf(raws)
-  const head = projectHead(project)
-  // A name that starts with a bracket (`（未分類）`, `(PFC) notes`) has no first word to match
-  // by, so it is matched whole, or every such heading would be taken for one project.
-  const heading = lines.findIndex(line => {
-    const match = PROJECT.exec(line)
-    if (match?.[1] === undefined) return false
-    const cand = match[1].trim()
-    const target = project.trim()
-    if (cand.toLowerCase() === target.toLowerCase()) return true
-    if (exact) return false
-    return head === '' ? cand === target : projectHead(cand) === head
-  })
+  const read = (name: string): string => exact ? name.trim().toLowerCase() : name.trim().replace(/\s+/g, ' ').toLowerCase()
+  const names = lines.map(line => read(PROJECT.exec(line)?.[1] ?? ''))
+  const given = read(exact ? project : project.replace(/\s#+\s*$/, ''))
+  const first = (isIt: (one: string, index: number) => boolean): number => names.findIndex((one, index) => one !== '' && isIt(one, index))
+  const whole = first(one => one === given)
+  // A heading reads back without the `#` at its end: `## C#` is the project `C`, and `## C# ##` is `C#`.
+  const target = read(PROJECT.exec(`## ${project.trim()}`)?.[1] ?? given)
+  // The name without a note behind it. One that starts with a bracket (`（未分類）`, `(PFC) notes`) has none, so it is
+  // matched whole, or every such heading would be taken for one project.
+  const name = (given.split(/[(（·—]/)[0] ?? '').trim()
+  // `demo` is also `## demo (shop)` and `## demo notes`, and `demo (shop)` is also `## demo`. `demo site` is neither
+  // `## demo` nor `## demo shop`. `C#` is `## C#`, then `## C# notes`, then `## C`: a new `## C#` would read as `C` too.
+  const heading = exact ? whole : [whole,
+    first((one, index) => one === target && read((lines[index] ?? '').slice(2)) === given),
+    first(one => name !== '' && (one === name || one.startsWith(given) && /^[\s(（·—]/.test(one.slice(given.length)))),
+    first(one => one === target)].find(index => index >= 0) ?? -1
   if (heading < 0) return null
   const next = lines.findIndex((line, index) => index > heading && PROJECT.test(line))
 
@@ -450,7 +455,8 @@ export const mayKeepTyped = (text: string, isTyped: (line: number) => boolean, l
   if (hasMark([...typed])) return false
   const blocks = (file: string): string => {
     const lines = linesOf(file)
-    return JSON.stringify([parseProgress(file).map(project => project.name),
+    // Without the unnamed project of a file with no heading: it is there only while it has a task, and those are compared below.
+    return JSON.stringify([parseProgress(file).map(project => project.name).filter(name => name !== ''),
       scanBlocks(lines).map(span => [span.project, span.isClosed, lines.slice(span.start, span.end + 1).filter(line => !typed.has(line))])])
   }
   const tasks = (file: string, isShown: (line: number) => boolean = () => true): string[] =>
@@ -520,7 +526,8 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
   let seen = seenOf(lines)
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const heading = PROJECT.exec(seen[index] ?? '')
-    if (heading?.[1] === undefined || !touched.has(heading[1])) continue
+    // A heading's line that holds more than the project's name, as a note a person wrote there, stays (#2728).
+    if (heading?.[1] === undefined || !touched.has(heading[1]) || lines[index] !== seen[index]) continue
     let end = index + 1
     while (end < lines.length && !PROJECT.test(seen[end] ?? '')) end += 1
     const body = lines.slice(index + 1, end)
@@ -548,24 +555,39 @@ export const removeSpans = (text: string, spans: readonly BlockSpan[], isTidied 
   return lines.length === 0 ? '' : lines.join(eol) + eol
 }
 
+// Takes `blocks` out of `text`, but leaves the lines a person typed into one (`from` on) at their place, without the markers
+// (#2865). null when there are none, or when `text` would then not read as `left`, the file without them, plus the typed tasks.
+const removeAround = (text: string, blocks: ReadonlyArray<{ span: BlockSpan; from: number | null }>, left: string): string | null => {
+  const spans = blocks.map(({ span }) => span)
+  const around = blocks.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
+  const isTyped = (line: number): boolean => blocks.some(({ span, from }) => from !== null && line >= from && line < span.end)
+  // Compared before an emptied section goes: the typed task may be all that is left in its own.
+  const untidied = removeSpans(text, around, false)
+  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), untidied)) return null
+  const kept = removeSpans(text, around), rest = linesOf(left).filter(line => line.trim() !== '')
+  // A section that stays can make another empty one removable. No line may go that stays without the typed task: then the
+  // emptied sections stay as well.
+  let found = 0
+  for (const line of linesOf(kept)) if (line === rest[found]) found += 1
+
+  return found === rest.length ? kept : untidied
+}
+
+// `typedFrom` of a block that leaves: null too when its typed lines hold a mark that must go with it.
+const typedLeft = (lines: readonly string[], span: BlockSpan): number | null => {
+  const from = typedFrom(lines, span)
+
+  return from !== null && hasMark(lines.slice(from, span.end)) ? null : from
+}
+
 export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string => {
   const lines = linesOf(text)
   const spans = scanBlocks(lines).filter(span => matchesSpan(span, target, agent, resume))
   if (spans.length === 0) return text
-  // A task that a person typed into the block stays at its place, without the markers (#2865). Each block is asked on its own.
-  const typed = spans.map(span => ({ span, from: typedFrom(lines, span) }))
-    .map(({ span, from }) => ({ span, from: from !== null && hasMark(lines.slice(from, span.end)) ? null : from }))
-  const around = typed.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
-  const isTyped = (line: number): boolean => typed.some(({ span, from }) => from !== null && line >= from && line < span.end)
   const left = removeSpans(text, spans)
-  // Compared before an emptied section goes: the typed task may be all that is left in its own.
-  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))) return left
-  const kept = removeSpans(text, around), rest = linesOf(left).filter(line => line.trim() !== '')
-  // A section that stays can make another empty one removable: no line may go that stays without the typed task.
-  let found = 0
-  for (const line of linesOf(kept)) if (line === rest[found]) found += 1
 
-  return found === rest.length ? kept : left
+  // A task that a person typed into the block stays. Each block is asked on its own.
+  return removeAround(text, spans.map(span => ({ span, from: typedLeft(lines, span) })), left) ?? left
 }
 
 export const extractAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string | null => {
@@ -787,14 +809,24 @@ export const takeArchivable = (text: string, now: number, keep?: string, s: Stri
   }
   const spans = allSpans.filter(span => selected.has(span))
   if (spans.length === 0) return { text, entries: [] }
-  const entries = spans.map(span => {
-    const body = lines.slice(span.start + 1, span.end)
+  // While a task that a person typed into a block is open, the typed lines stay on the board and only the agent's own go (#2876).
+  const typed = spans.map(span => ({ span, from: typedLeft(lines, span) }))
+  const open = typed.some(({ from }) => from !== null) ? parseProgress(text).flatMap(project => project.tasks).filter(task => !isTaskComplete(task)) : []
+  const blocks = typed.map(({ span, from }) => {
+    const isOpen = from !== null && open.some(task => task.line >= from && task.line < span.end)
+
+    return { span, from: isOpen && removeAround(text, [{ span, from }], removeSpans(text, [span])) !== null ? from : null }
+  })
+  const left = removeSpans(text, spans)
+  const kept = removeAround(text, blocks, left)
+  const entries = blocks.map(({ span, from }) => {
+    const body = lines.slice(span.start + 1, kept === null || from === null ? span.end : from)
     const day = localDay(span.updated || now)
 
     return [`## ${span.project || s.uncategorized} · ${day}`, ...body].join('\n')
   })
 
-  return { text: removeSpans(text, spans), entries }
+  return { text: kept ?? left, entries }
 }
 
 const manualDoneTasks = (

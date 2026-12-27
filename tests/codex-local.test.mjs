@@ -18797,6 +18797,22 @@ test("a tidied run's question does not come back as a card", () => fixture(f => 
   assert.deepEqual(open(), ['Person session'])
 }))
 
+test('tidy takes a run and closes its question, and leaves the open task a person typed into its block (#2876)', () => fixture(f => {
+  f.install('--apply')
+  rollout(f, execSession, { source: 'exec', parent_thread_id: session })
+  f.save(f.progress, '## demo\n' + oldBlock(execSession, 'Run with my task').replace('<!-- /auto', () => '\n### My own task\n- [ ] Call the bank\n<!-- /auto'))
+  const open = () => {
+    const shown = f.command(['--keys', 'j'])
+    assert.equal(shown.status, 0, shown.stderr)
+    return JSON.parse(readFileSync(f.progress.replace(/\.md$/, '-questions.json'), 'utf8')).records.filter(record => record.isUnresolved).map(record => record.source.task)
+  }
+  assert.deepEqual(open(), ['Run with my task'])
+  const result = f.command(['--tidy'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(readFileSync(f.progress, 'utf8'), '## demo\n\n### My own task\n- [ ] Call the bank\n')
+  assert.deepEqual(open(), [])
+}))
+
 test('tidy keeps a parentless run block until the age rules archive it', () => fixture(f => {
   f.install('--apply')
   const ids = ['synthetic-loose-working', 'synthetic-loose-waiting', 'synthetic-loose-done', 'synthetic-loose-old-done']

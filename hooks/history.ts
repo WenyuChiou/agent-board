@@ -1,10 +1,10 @@
 import type { ProgressTask } from '../types'
 import { stamped, stampOf } from './done-stamp'
-import { eolOf, HIDDEN, linesOf, scanBlocks, seenOf } from './blocks'
+import { closingLinesOf, eolOf, HIDDEN, linesOf, manualTaskLast, scanBlocks, seenOf } from './blocks'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { localDay } from './journal'
-import { AUTO_END, AUTO_START, isTaskComplete, parseProgress } from './parse'
+import { isTaskComplete, parseProgress } from './parse'
 import { EN } from './strings-en'
 import { ZH_CN } from './strings-zh-cn'
 
@@ -16,7 +16,6 @@ import { ZH_CN } from './strings-zh-cn'
 export const HISTORY_DAYS = 7
 const DAY = 24 * 60 * 60 * 1000
 const MAX_DAYS = 3650
-const HEADING = /^#{2,3}\s/
 
 export const settingsPath = (progressPath: string): string => `${progressPath.replace(/\.md$/i, '')}-settings.json`
 export const sharedLock = (progress: string): string => `${progress}.agent-board-lock`
@@ -92,6 +91,7 @@ export const sweepHistory = (text: string, now: number, days: number, s: Strings
   const lines = linesOf(text)
   const seen = seenOf(lines)
   const spans = scanBlocks(lines)
+  const closers = closingLinesOf(lines)
   const today = localDay(now)
   const isInBlock = (index: number): boolean => spans.some(span => index >= span.start && index <= span.end)
   const tasks = parseProgress(text).flatMap(project => project.tasks.map(task => ({ project: project.name, task })))
@@ -122,13 +122,7 @@ export const sweepHistory = (text: string, now: number, days: number, s: Strings
     }
     const firstStep = moving[0]
     if (firstStep === undefined) continue
-    // The task's lines run to the next heading or block marker.
-    let end = task.line
-    for (let index = task.line + 1; index < lines.length; index += 1) {
-      const line = seen[index] ?? ''
-      if (HEADING.test(line) || AUTO_START.test(line) || AUTO_END.test(line)) break
-      end = index
-    }
+    const end = manualTaskLast(lines, seen, task.line, closers)
     let summaryAt = -1
     let before: HistoryLine | null = null
     for (let index = task.line + 1; index <= end && before === null; index += 1) {
@@ -136,6 +130,8 @@ export const sweepHistory = (text: string, now: number, days: number, s: Strings
       before = historyLineOf(seen[index] ?? '')
       if (before !== null) summaryAt = index
     }
+    // A person wrote a comment on the summary line: it is not written again, so the task keeps its steps (#2876).
+    if (summaryAt >= 0 && lines[summaryAt] !== seen[summaryAt]) continue
     const dates = moving.map(one => one.day).sort()
     const from = [...dates, ...(before === null ? [] : [fullDay(before.from, now)])].sort()[0] ?? today
     const to = [...dates, ...(before === null ? [] : [fullDay(before.to, now)])].sort().at(-1) ?? today

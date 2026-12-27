@@ -10,7 +10,7 @@ registerHooks({ resolve(specifier, context, next) {
 } })
 
 const { addNotes, archivedNotesOf, dropNotes, dropOwnNotes, hasNote, mirrorNote, NOTES_MAX, parseNotes, spanNote, undoneNotesOf } = await import('../hooks/archived-block.ts')
-const { linesOf, scanBlocks, upsertAutoBlock } = await import('../hooks/blocks.ts')
+const { linesOf, scanBlocks, takeArchivable, upsertAutoBlock } = await import('../hooks/blocks.ts')
 const { emptyMirror } = await import('../hooks/mirror.ts')
 const { recordUndo } = await import('../hooks/undo.ts')
 
@@ -50,6 +50,73 @@ test('a task that a person typed into a block is no part of the note, so the arc
   const typed = fileOf(ONE).replace('<!-- /auto', () => '\n### Mine\n- [ ] Personal\n<!-- /auto')
   assert.deepEqual(noteOf(typed), mirrorNote(ONE))
   assert.ok(hasNote(addNotes(empty, archivedNotesOf(typed, '# Progress\n\n## alpha\n'), NOW), ONE))
+})
+
+// What the sweeps take, with a task that a person typed inside an agent's block (#2876).
+const HOUR = 60 * 60 * 1000
+const agentBlock = (state, hours, ...typed) => [`<!-- auto session=0123abcd agent=codex state=${state} updated=${new Date(NOW - hours * HOUR).toISOString()} -->`,
+  '### Prepare the draft', '- [x] Write it', ...typed, '<!-- /auto session=0123abcd -->'].join('\n')
+const boardOf = (...blocks) => `# Progress\n\n## alpha\n${blocks.join('\n\n')}\n\n### Other\n- [ ] Stays\n`
+const sweeps = {
+  hourly: text => takeArchivable(text, NOW),
+  cleanUpNow: text => takeArchivable(text, NOW, undefined, undefined, true),
+  finishedRun: text => takeArchivable(text, NOW, undefined, undefined, false, undefined, () => true),
+}
+
+const REPORT = /^## alpha · \d{4}-\d\d-\d\d\n### Prepare the draft\n- \[x\] Write it$/
+
+test('a sweep takes the block of an agent and leaves the open task that a person typed into it (#2876)', () => {
+  for (const [name, sweep] of Object.entries(sweeps)) for (const [state, hours] of [['done', 13], ['ended', 4 * 24], ['working', 4 * 24]]) {
+    for (const typed of [['- [ ] Book the flight'], ['> due: 2026-12-20', '- [x] Ask <!-- done 2026-12-09 -->', '- [~] Book the flight'], ['- [>] Wait for the visa'], ['- [!] Stuck'], ['Think about the hotel'], []]) for (const eol of ['\n', '\r\n']) {
+      const label = `${name} ${state} ${JSON.stringify(typed)} ${JSON.stringify(eol)}`
+      const { text, entries } = sweep(boardOf(agentBlock(state, hours, '', '### Pack for the trip', ...typed)).replaceAll('\n', eol))
+      assert.equal(text, ['# Progress', '', '## alpha', '', '### Pack for the trip', ...typed, '', '### Other', '- [ ] Stays', ''].join(eol), label)
+      assert.equal(entries.length, 1, label)
+      assert.match(entries[0], REPORT, label)
+      assert.deepEqual(sweep(text), { text, entries: [] }, label)
+    }
+  }
+  // Also on a board with no project heading, where the block is all there is.
+  for (const [name, sweep] of Object.entries(sweeps)) {
+    const { text, entries } = sweep(`# Progress\n\n${agentBlock('done', 13, '', '### Pack for the trip', '- [ ] Book the flight')}\n`)
+    assert.equal(text, '# Progress\n\n### Pack for the trip\n- [ ] Book the flight\n', name)
+    assert.deepEqual(entries.map(entry => entry.split('\n').slice(1)), [['### Prepare the draft', '- [x] Write it']], name)
+  }
+})
+
+test('typed tasks stay together while one of them is open, also below the last block of a project and beside a copy that leaves (#2876)', () => {
+  const typed = ['### Packed', '- [x] Bag', '### Pack for the trip', '- [ ] Book the flight', '### Paid', '- [x] Hotel']
+  const last = sweeps.hourly(`## alpha\n${agentBlock('done', 13, ...typed)}\n\n## beta\n### Other\n- [ ] Stays\n`)
+  assert.equal(last.text, `## alpha\n${typed.join('\n')}\n\n## beta\n### Other\n- [ ] Stays\n`)
+  assert.match(last.entries[0], REPORT)
+  // An older copy of the same conversation leaves with the newer one, as without the typed task.
+  const copy = (session, state, days, ...body) => [`<!-- auto session=${session} agent=codex state=${state} updated=${new Date(NOW - days * 24 * HOUR).toISOString()} resume=synthetic-twin -->`, ...body, `<!-- /auto session=${session} -->`].join('\n')
+  const twins = `## alpha\n${copy('33333333', 'done', 9, '### Earlier', '- [?] Publish it, OK?')}\n${copy('44444444', 'working', 8, '### Later', '- [x] Prepare', '### Mine', '- [ ] Call')}\n`
+  const both = takeArchivable(twins, NOW, undefined, undefined, false, () => true)
+  assert.equal(both.text, '## alpha\n### Mine\n- [ ] Call\n')
+  assert.deepEqual(both.entries.map(entry => entry.split('\n').slice(1)), [['### Earlier', '- [?] Publish it, OK?'], ['### Later', '- [x] Prepare']])
+})
+
+test('a typed task whose lines would read differently on their own goes with its block, and holds no other one back (#2876)', () => {
+  const own = agentBlock('done', 13, '### Mine', '- [ ] Call').replaceAll('0123abcd', '4567cdef')
+  // The loose step below the end marker would become a step of the typed task.
+  const { text, entries } = sweeps.hourly(`## alpha\n${own}\n\n## beta\n${agentBlock('done', 13, '### Pack for the trip', '- [ ] Book the flight')}\n- [ ] Loose\n`)
+  assert.equal(text, '## alpha\n### Mine\n- [ ] Call\n\n## beta\n- [ ] Loose\n')
+  assert.equal(entries.length, 2)
+  assert.ok(entries[1].endsWith('### Pack for the trip\n- [ ] Book the flight'), entries[1])
+})
+
+test('a block leaves as before with no typed task, or with typed tasks that are all finished', () => {
+  for (const [name, sweep] of Object.entries(sweeps)) for (const typed of [[], ['### Pack for the trip', '- [x] Book the flight <!-- done 2026-12-09 -->', '- [-] Hotel']]) {
+    const block = agentBlock('done', 13, ...typed)
+    const { text, entries } = sweep(boardOf(block))
+    assert.equal(entries.length, 1, name)
+    assert.ok(entries[0].endsWith(block.split('\n').slice(1, -1).join('\n')), entries[0])
+    assert.equal(text, '# Progress\n\n## alpha\n\n### Other\n- [ ] Stays\n', name)
+  }
+  // Before its time it stays, with or without them.
+  const early = boardOf(agentBlock('done', 5, '### Pack for the trip', '- [x] Book the flight'))
+  assert.deepEqual(sweeps.hourly(early), { text: early, entries: [] })
 })
 
 test('#2548: a note ends when its session writes a changed block, so a return to the first body is written', () => {

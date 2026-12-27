@@ -862,6 +862,43 @@ test('Undo after another write puts a task back under the section heading the pr
   } finally { await bulk.close() }
 })
 
+test('an archive that empties a project keeps the note a person wrote on its heading, and Undo puts the task back under it (#2728)', { timeout: 60_000 }, async () => {
+  const noted = '## alpha <!-- due Friday, ask Sam -->'
+  const rest = '\n## Keep\n### C\n- [ ] stay\n'
+  const press = {
+    'one row': async board => {
+      const [row] = await finishedRows(board, 'B')
+      return board.call('POST', '/api/act', { key: row.key, type: 'archive', text: '', session: '', fp: row.fp })
+    },
+    'the shown rows': async board => board.call('POST', '/api/archive-shown', { rows: await finishedRows(board, 'B') }),
+  }
+  for (const [name, archive] of Object.entries(press)) {
+    const before = `# Progress\n\n${noted}\n### B\n- [x] row b\n${rest}`
+    const board = await startBoard(before)
+    try {
+      const first = await archive(board)
+      assert.equal(first.status, 200, first.body)
+      const left = readFileSync(board.path, 'utf8')
+      assert.ok(left.includes(`${noted}\n`) && !left.includes('row b'), `${name}: ${left}`)
+      assert.equal(entriesLeft(board, /row b/g), 1, name)
+      const undone = await board.call('POST', '/api/undo', { token: first.json().undoToken })
+      assert.equal(undone.status, 200, undone.body)
+      assert.equal(readFileSync(board.path, 'utf8'), before, name)
+      // The same with another write in between: one heading, the note on it and the task below it.
+      const second = await archive(board)
+      assert.equal(second.status, 200, second.body)
+      writeFileSync(board.path, readFileSync(board.path, 'utf8') + '\n## omega\n### Added meanwhile\n- [ ] open\n')
+      const again = await board.call('POST', '/api/undo', { token: second.json().undoToken })
+      assert.equal(again.status, 200, again.body)
+      const text = readFileSync(board.path, 'utf8')
+      assert.equal(text.match(/^## alpha/gm)?.length, 1, text)
+      assert.match(text, /^## alpha <!-- due Friday, ask Sam -->\n+### B\n- \[x\] row b\n/m, name)
+      assert.ok(text.includes('Added meanwhile'), text)
+      assert.equal(entriesLeft(board, /row b/g), 0, name)
+    } finally { await board.close() }
+  }
+})
+
 // Review of #2512 on 97c289e1, owner's call: where the Undo record cannot place a task (a hand-kept task an earlier step's
 // cleanup moved, or an emptied heading next to a comment beside a twin section), Undo after another write refuses and changes
 // neither file; Undo right after the press still gives the file back. Other twin sections keep it (tests/undo.test.mjs).
