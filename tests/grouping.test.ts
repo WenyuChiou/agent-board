@@ -489,6 +489,47 @@ test('grouping names one project per repository and lists only projects with som
   expect(new Set(calls).size).toBe(8)
 })
 
+test('two open rows of one project show their folder names; a single row shows none', () => {
+  const repoOf = (dir: string): string | null => dir.startsWith('/work/app') ? 'app' : null
+  const at = ago(MIN)
+  const placesOf = (rows: GroupingRow[], over: Partial<GroupingInput> = {}): Array<[string, string | undefined]> => {
+    const result = groupBoard(board({ groups: grouped(rows), ...over }), NOW, repoOf, EN)
+    return result.all.open.map((one): [string, string | undefined] => [one.title, one.place?.text]).sort((a, b) => a[0].localeCompare(b[0]))
+  }
+  const menu = row('claude', 'app-menu', 'A menu', { dir: '/work/app-menu', at })
+  const login = row('codex', 'app-login', 'B login', { dir: 'C:\\work\\app-login\\', at })
+  const known = row('codex', 'app-login', 'B login', { dir: '/work/app-login/', at })
+  const site = row('claude', 'site', 'S pages', { dir: '/work/site', at })
+
+  expect(placesOf([menu, known, site])).toEqual([['A menu', 'menu'], ['B login', 'login'], ['S pages', undefined]])
+  expect(placesOf([menu, site])).toEqual([['A menu', undefined], ['S pages', undefined]])
+  // A folder the caller does not know is a project of its own.
+  expect(placesOf([menu, login])).toEqual([['A menu', undefined], ['B login', undefined]])
+  // The pull request stands for the folder, also when both run in one folder.
+  expect(placesOf([{ ...menu, prNumber: 12 }, known])).toEqual([['A menu', '#12'], ['B login', 'login']])
+  expect(placesOf([{ ...menu, prNumber: 12 }, row('codex', 'app-menu', 'B again', { dir: '/work/app-menu', prNumber: 13, at })])).toEqual([['A menu', '#12'], ['B again', '#13']])
+  // The folder that has the project's own name says nothing new; the other row still names its own.
+  expect(placesOf([menu, row('codex', 'app', 'C main', { dir: '/work/app', at })])).toEqual([['A menu', 'menu'], ['C main', undefined]])
+  // The whole name stays with the row, for the tooltip and the search.
+  expect(groupBoard(board({ groups: grouped([menu, known]) }), NOW, repoOf, EN).all.open.map(one => one.place?.whole).sort()).toEqual(['app-login', 'app-menu'])
+  // A folder with the same rest as another: both say their whole names.
+  expect(placesOf([menu, row('codex', 'menu', 'D other', { dir: '/work/app/menu', at })])).toEqual([['A menu', 'app-menu'], ['D other', 'menu']])
+  // A name is drawn as it stands, also one like a list or a number; a folder named by an id is not named.
+  expect(placesOf([row('claude', 'app', 'A one', { dir: '/work/app-[1]', at }), row('claude', 'app', 'B two', { dir: '/work/app-[2]', at })])).toEqual([['A one', '[1]'], ['B two', '[2]']])
+  expect(groupBoard(board({ groups: grouped([{ ...menu, dir: '/work/app-#128' }, { ...known, prNumber: 7 }]) }), NOW, repoOf, EN).all.open.map(one => one.place).sort((a, b) => a!.text.localeCompare(b!.text))).toEqual([
+    { text: '#128', whole: 'app-#128', isNumber: false }, { text: '#7', whole: '#7', isNumber: true },
+  ])
+  for (const dir of ['/work/app-1a2b3c4', '/work/app_1a2b3c4', '/work/app-x_1a2b3c4', '/work/app-12345678-1234-4abc-8abc-123456789012', `/work/app-${'1'.repeat(40)}`, '/work/app-session=12345678']) expect(placesOf([menu, row('codex', 'app', 'E id', { dir, at })])).toEqual([['A menu', 'menu'], ['E id', undefined]])
+  // A date and a time are no id, also with an underscore between the parts.
+  expect(placesOf([menu, row('codex', 'app', 'F feed', { dir: '/work/app-20261227_0900-1000_feed-import', at })])).toEqual([['A menu', 'menu'], ['F feed', '20261227_0900-1000_feed-import']])
+  // Two rows in one folder: its name would not tell them apart.
+  expect(placesOf([menu, row('codex', 'app-menu', 'B again', { dir: '/work/app-menu', at })])).toEqual([['A menu', undefined], ['B again', undefined]])
+  // A task kept by hand, a stopped row and a finished one are not the second row.
+  expect(placesOf([menu, row('', 'app', 'H own', { isOwn: true, at })], { stopped: [known], recent: [done('app-old', 'Old', { dir: '/work/app-old', at })] })).toEqual([['A menu', undefined], ['H own', undefined]])
+  // Nor is a task whose question stands under Needs you: it has no row there.
+  expect(placesOf([menu, known], { asks: [ask('codex', 'app-login', 'B login', 'Reset the synthetic session?', { dir: '/work/app-login/', at })] })).toEqual([['A menu', undefined]])
+})
+
 test('grouping keeps a helper run\'s question under its starter\'s agent', () => {
   const starterId = 'a1b2c3d4-0000-4000-8000-000000000001'
   const runId = 'f0e1d2c3-0000-4000-8000-000000000002'

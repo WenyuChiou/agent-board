@@ -3,7 +3,7 @@ import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox
 import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM, REASON_MAX } from './clip'
 import { groupBoard } from './grouping'
-import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
+import type { Bucket, Card, GroupedPlace, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentMarkCss, boardIcon, faviconLink, ICON_CSS, LOGO_STATES, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { startCss, startScript } from './page-start'
@@ -365,6 +365,7 @@ export type ServeRow = {
   due: string | null
   dueTone: Tone | null
   pr: string
+  prNumber?: number
   steps: ServeStep[]
   next: string | null
   // The words of the Done button for `next`, clipped; `next` itself is what a press must send back.
@@ -413,7 +414,7 @@ export type ServeTurn = { key: string; project: string; agent: string; text: str
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string; hasLostMessages?: boolean }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; held?: Held; delivery?: Delivery }
-type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
+type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; place?: GroupedPlace; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
   now: number
@@ -898,6 +899,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         due: row.due?.left ?? null,
         dueTone: row.due?.tone ?? null,
         pr: row.pr,
+        ...(row.prNumber === undefined ? {} : { prNumber: row.prNumber }),
         steps: row.steps.map(step => ({ text: step.text, note: step.note, status: step.status, isCurrent: step.isCurrent, ...lined(step.note ? `${step.text} — ${step.note}` : step.text), ...(step.line === null ? {} : { fileLine: step.line }) })),
         next: row.next?.step ?? null,
         ...(nextLabel === undefined ? {} : { nextLabel }),
@@ -1051,6 +1053,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     at: one.at,
     ...('shelf' in one && one.source.key !== one.key ? { sourceKey: one.source.key } : {}),
     ...('waitsOnOthers' in one && one.waitsOnOthers ? { waitsOnOthers: true as const } : {}),
+    ...('place' in one && one.place !== undefined ? { place: one.place } : {}),
     ...('isAnswerableEarlier' in one && one.isAnswerableEarlier ? { isAnswerableEarlier: true as const } : {}),
   })
   const bucket = (one: Bucket): PageBucket => ({ counts: one.counts, cards: one.cards.map(ref), open: one.open.map(ref), stopped: one.stopped.map(ref), done: one.done.map(ref), older: one.older.map(ref), olderLabel: one.olderLabel, waitingOthers: one.waitingOthers.map(ref), waitingOthersLabel: one.waitingOthersLabel })
@@ -1743,11 +1746,18 @@ div.row-btn{cursor:default}
 .r-meta>.r-ai{flex:none}
 .r-meta>.st{flex:none;max-width:100%;color:var(--ink)}
 .r-meta>.st.t-quiet{color:var(--muted)}
-.r-meta>.r-proj{max-width:24ch}
+.r-meta>.r-proj,.r-meta>.r-place{max-width:24ch}
+/* Beside a folder the project keeps its width, and the folder gives way after the step. */
+.r-meta>.r-place{min-width:4ch}
+.r-meta>.r-proj:has(+.r-place){flex:none;max-width:16ch}
+/* A pull request's number says nothing when it is cut. */
+.r-meta>.r-place.is-number{flex:none;max-width:none}
 .r-meta>.r-step{flex-shrink:10000;min-width:6ch}
 .r-meta>.r-ctx{max-width:24ch;min-width:8ch}
 .row.open .r-meta{flex-wrap:wrap;white-space:normal}
 .row.open .r-meta>span{overflow:visible;text-overflow:clip}
+/* An opened row has room for both names whole. */
+.row.open .r-meta>.r-proj,.row.open .r-meta>.r-place{max-width:100%}
 .open-top{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s3);font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
 .surf-wrap{display:inline-flex;align-items:center;gap:var(--s1);flex:none}
 .surf-pill{display:inline-flex;align-items:center;gap:var(--s1);padding:0 var(--s1);border:1px solid transparent;border-radius:var(--radius-s);font:600 var(--text-xs)/1.3 var(--font-sans);white-space:nowrap;flex:none}
@@ -1917,8 +1927,13 @@ ${ICON_CSS}
   .row-btn>.r-right{grid-area:1/4}
   .row-btn>.r-chev{grid-area:1/5}
   .r-meta{grid-area:2/3/3/6}
+  /* On a phone a long project, and then the step, leave the folder room to be read. */
+  .r-meta>.r-proj:has(+.r-place){max-width:10ch}
+  .r-meta>.r-place~.r-step{min-width:4ch}
   .pfoot{gap:var(--s2)}
 }
+/* On a narrow phone the folder takes the step's place, which would be three dots; the opened row has both. */
+@media (max-width:430px){.row:not(.open) .r-place:not(.is-number)~.r-step{display:none}}
 /* A finger, not the width, decides target size: a narrow window with a mouse keeps the desktop sizes. */
 @media (pointer:coarse){
   .btn,.acts button,.state button,.composer button,.shelf-head,.row-btn,.pfoot #close,.pulse-bar button{min-height:44px}
@@ -3628,7 +3643,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchHaystack(ref) {
     var one = source(ref);
-    var chunks = [aiName(ref), agentOf(ref) === '?' ? '' : agentOf(ref), projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, wholeContext(one)];
+    var chunks = [aiName(ref), agentOf(ref) === '?' ? '' : agentOf(ref), projectOf(ref), ref.project, one.project, ref.place && ref.place.whole, one.title, one.task, one.text, one.note, wholeContext(one)];
     if (Array.isArray(one.steps)) one.steps.forEach(function (step) { chunks.push(step.text, step.note); });
     if (Array.isArray(one.questions)) one.questions.forEach(function (q) { chunks.push(q); });
     return foldSearchText(chunks.filter(Boolean).join(' '));
@@ -4301,10 +4316,15 @@ const PAGE_SCRIPT = String.raw`
     var statusNode = status ? el('span', 'st' + (isUnsureRow ? ' t-quiet' : ''), status) : null;
     if (statusNode) statusNode.setAttribute('title', status);
     var projectNode = project ? el('span', 'r-proj', project) : null;
+    // Which of the project's open rows this is: its folder, or its pull request (#1893).
+    // The tooltip has the folder's whole name.
+    var place = ref.place;
+    var placeNode = place ? el('span', place.isNumber ? 'r-place is-number' : 'r-place', place.text) : null;
+    if (placeNode) placeNode.setAttribute('title', place.whole);
     var sameNode = sameTitle ? el('span', 'r-ctx', sameTitle) : null;
     var aiWord = aiName(ref);
     var isWarned = isAnsweredWaiting || isUnsureRow;
-    var facts = add(el('span', 'r-meta'), isWarned ? null : statusNode, projectNode, aiWord ? el('span', 'r-ai', aiWord) : null, stepNode, sameNode);
+    var facts = add(el('span', 'r-meta'), isWarned ? null : statusNode, projectNode, placeNode, aiWord ? el('span', 'r-ai', aiWord) : null, stepNode, sameNode);
     var meta = isWarned ? add(el('span', 'r-meta r-warned'), statusNode, facts.firstChild ? facts : null) : facts;
     var titleNode = el('span', 'r-title', title);
     titleNode.setAttribute('title', titleFull || title);
@@ -4353,7 +4373,7 @@ const PAGE_SCRIPT = String.raw`
       node: li,
       trigger: head,
       title: title,
-      meta: [railProject, dueOf(ref) || ageOf(ref)].filter(Boolean).join(' · '),
+      meta: [railProject, placeNode && place.text, dueOf(ref) || ageOf(ref)].filter(Boolean).join(' · '),
       renderBody: isExpandable ? function () { return inner; } : null,
     };
     return { li: li, block: block, mark: rowMarkNode };
