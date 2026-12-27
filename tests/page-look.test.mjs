@@ -1616,3 +1616,35 @@ test('a working row on a `[>]` step shows what it waits on', async () => {
     })
   }
 })
+
+test('a native question lists its options as text and offers no reply box', async () => {
+  const now = Date.UTC(2026, 10, 24, 12, 0, 0)
+  const block = (id, title, ...steps) => [`## ${title.toLowerCase().replaceAll(' ', '-')}`,
+    `<!-- auto session=cc50000${id} agent=codex state=waiting updated=${new Date(now - 60_000).toISOString()} -->`,
+    `### ${title}`, ...steps, `<!-- /auto session=cc50000${id} -->`, ''].join('\n')
+  const text = [
+    block(1, 'Tidy the build', '- [?] Delete the old build?', '<!-- native=codex options=["Delete it","Keep it"] -->'),
+    block(2, 'Send the draft', '- [?] Codex asks to run a command', '<!-- native=codex -->'),
+    block(3, 'Name the page', '- [?] Which name fits?'),
+  ].join('\n')
+  for (const [s, words] of [[STRINGS.en, 'Answer in its window'], [STRINGS['zh-TW'], '在視窗回答'], [STRINGS['zh-CN'], '在窗口回答']]) {
+    const view = buildView(parseProgress(text), [], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
+    const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
+    const dom = await pageDom(servePage(s, 'n'), model)
+    const cards = Object.fromEntries(byClass(dom.node('needs'), 'card').map(card => [byClass(card, 'q')[0].textContent, card]))
+    const seen = Object.fromEntries(Object.entries(cards).map(([question, card]) => {
+      const line2 = byClass(card, 'c-line2')[0], fold = byClass(card, 'card-fold')[0]
+      return [question, {
+        tags: byClass(byClass(line2, 'c-meta')[0], 'route-pill').map(tag => tag.textContent),
+        listed: byClass(fold, 'native-options').flatMap(list => list.childNodes.map(node => node.textContent)),
+        presses: byClass(card, 'answers').flatMap(nodesUnder).filter(node => node.tag === 'button').map(node => node.textContent),
+        boxes: nodesUnder(card).filter(node => node.tag === 'textarea').length,
+      }]
+    }))
+    assert.deepEqual(seen, {
+      'Delete the old build?': { tags: [words], listed: ['Delete it', 'Keep it'], presses: [s.answeredHide], boxes: 0 },
+      'Codex asks to run a command': { tags: [words], listed: [], presses: [s.answeredHide], boxes: 0 },
+      'Which name fits?': { tags: [], listed: [], presses: [s.pgWriteOwn], boxes: 1 },
+    })
+  }
+})
