@@ -4312,8 +4312,8 @@ const PAGE_SCRIPT = String.raw`
     var isExpandable = inner.childNodes.length > 0;
     if (isExpandable) resultSlot(inner, key, row.fp, row.title || row.task);
     // A step that moves on its own (CI, a long job, someone else) has the mark it has in the opened row's list: nothing to
-    // do here now (#1893).
-    var isRunning = !!detail && section === 'working' && current.status === 'running';
+    // do here now (#1893). Not where the step at work is folded away and the first open one stands in for it.
+    var isRunning = !!detail && section === 'working' && current.isCurrent && current.status === 'running';
     var stepNode = detail ? el('span', 'r-step', isRunning ? '' : detail) : null;
     if (isRunning) {
       var runMark = el('span', 'mk s-running', GLYPH.running);
