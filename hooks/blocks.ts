@@ -520,7 +520,8 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
   let seen = seenOf(lines)
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const heading = PROJECT.exec(seen[index] ?? '')
-    if (heading?.[1] === undefined || !touched.has(heading[1])) continue
+    // A heading's line that holds more than the project's name, as a note a person wrote there, stays (#2728).
+    if (heading?.[1] === undefined || !touched.has(heading[1]) || lines[index] !== seen[index]) continue
     let end = index + 1
     while (end < lines.length && !PROJECT.test(seen[end] ?? '')) end += 1
     const body = lines.slice(index + 1, end)
