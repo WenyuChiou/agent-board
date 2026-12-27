@@ -1578,3 +1578,37 @@ test('an open row with sixty-four cancelled steps keeps its bar inside the row a
     }
   }
 })
+
+test('a working row on a `[>]` step shows what it waits on', async () => {
+  const now = Date.UTC(2026, 10, 24, 12, 0, 0)
+  const block = (id, title, state, minutes, ...steps) => [`## ${title.toLowerCase().replaceAll(' ', '-')}`,
+    `<!-- auto session=cc40000${id} agent=codex state=${state} updated=${new Date(now - minutes * 60_000).toISOString()} -->`,
+    `### ${title}`, ...steps, `<!-- /auto session=cc40000${id} -->`, ''].join('\n')
+  const text = [
+    block(1, 'Ship the menu', 'working', 6, '- [x] Write it', '- [>] Wait for CI — run 42', '- [ ] Merge'),
+    block(2, 'Fix the search', 'working', 2, '- [>] Wait for Sam', '- [~] Write the test'),
+    // The session ended there: nothing says that the step still moves.
+    block(3, 'Convert the images', 'ended', 90, '- [>] Wait for the upload'),
+  ].join('\n')
+  const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
+  const has = name => node => String(node?.className ?? '').split(/\s+/).includes(name)
+  for (const [s, words] of [[STRINGS.en, 'Running, or waiting on someone else'], [STRINGS['zh-TW'], '在跑，或在等別人'], [STRINGS['zh-CN'], '在跑，或在等别人']]) {
+    const view = buildView(parseProgress(text), [], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
+    const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
+    const dom = await pageDom(servePage(s, 'n'), model)
+    const rows = walk(dom.node('board')).filter(node => node.tag === 'li' && has('row')(node))
+    const steps = Object.fromEntries(rows.map(row => {
+      const meta = walk(row).find(has('r-meta'))
+      const mark = walk(meta).find(has('mk'))
+      return [walk(row).find(has('r-title')).textContent, {
+        step: walk(meta).find(has('r-step'))?.textContent.replace(/\s+/g, ' '), full: walk(meta).find(has('r-step'))?.getAttribute('title'),
+        mark: mark && [mark.textContent, mark.getAttribute('role'), mark.getAttribute('aria-label'), mark.getAttribute('title')],
+      }]
+    }))
+    assert.deepEqual(steps, {
+      'Ship the menu': { step: '◐ Wait for CI — run 42', full: 'Wait for CI — run 42', mark: ['◐', 'img', words, words] },
+      'Fix the search': { step: 'Write the test', full: 'Write the test', mark: undefined },
+      'Convert the images': { step: 'Wait for the upload', full: 'Wait for the upload', mark: undefined },
+    })
+  }
+})
