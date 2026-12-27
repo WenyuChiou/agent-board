@@ -548,24 +548,37 @@ export const removeSpans = (text: string, spans: readonly BlockSpan[], isTidied 
   return lines.length === 0 ? '' : lines.join(eol) + eol
 }
 
-export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string => {
-  const lines = linesOf(text)
-  const spans = scanBlocks(lines).filter(span => matchesSpan(span, target, agent, resume))
-  if (spans.length === 0) return text
-  // A task that a person typed into the block stays at its place, without the markers (#2865). Each block is asked on its own.
-  const typed = spans.map(span => ({ span, from: typedFrom(lines, span) }))
-    .map(({ span, from }) => ({ span, from: from !== null && hasMark(lines.slice(from, span.end)) ? null : from }))
-  const around = typed.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
-  const isTyped = (line: number): boolean => typed.some(({ span, from }) => from !== null && line >= from && line < span.end)
-  const left = removeSpans(text, spans)
+// Takes `blocks` out of `text`, but leaves the lines a person typed into one (`from` on) at their place, without the markers
+// (#2865). null when there are none, or when `text` would then not read as `left`, the file without them, plus the typed tasks.
+const removeAround = (text: string, blocks: ReadonlyArray<{ span: BlockSpan; from: number | null }>, left: string): string | null => {
+  const spans = blocks.map(({ span }) => span)
+  const around = blocks.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
+  const isTyped = (line: number): boolean => blocks.some(({ span, from }) => from !== null && line >= from && line < span.end)
   // Compared before an emptied section goes: the typed task may be all that is left in its own.
-  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))) return left
+  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))) return null
   const kept = removeSpans(text, around), rest = linesOf(left).filter(line => line.trim() !== '')
   // A section that stays can make another empty one removable: no line may go that stays without the typed task.
   let found = 0
   for (const line of linesOf(kept)) if (line === rest[found]) found += 1
 
-  return found === rest.length ? kept : left
+  return found === rest.length ? kept : null
+}
+
+// `typedFrom` of a block that leaves: null too when its typed lines hold a mark that must go with it.
+const typedLeft = (lines: readonly string[], span: BlockSpan): number | null => {
+  const from = typedFrom(lines, span)
+
+  return from !== null && hasMark(lines.slice(from, span.end)) ? null : from
+}
+
+export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string => {
+  const lines = linesOf(text)
+  const spans = scanBlocks(lines).filter(span => matchesSpan(span, target, agent, resume))
+  if (spans.length === 0) return text
+  const left = removeSpans(text, spans)
+
+  // A task that a person typed into the block stays. Each block is asked on its own.
+  return removeAround(text, spans.map(span => ({ span, from: typedLeft(lines, span) })), left) ?? left
 }
 
 export const extractAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string | null => {
@@ -787,14 +800,24 @@ export const takeArchivable = (text: string, now: number, keep?: string, s: Stri
   }
   const spans = allSpans.filter(span => selected.has(span))
   if (spans.length === 0) return { text, entries: [] }
-  const entries = spans.map(span => {
-    const body = lines.slice(span.start + 1, span.end)
+  // While a task that a person typed into a block is open, the typed lines stay on the board and only the agent's own go (#2876).
+  const typed = spans.map(span => ({ span, from: typedLeft(lines, span) }))
+  const open = typed.some(({ from }) => from !== null) ? parseProgress(text).flatMap(project => project.tasks).filter(task => !isTaskComplete(task)) : []
+  const blocks = typed.map(({ span, from }) => {
+    const isOpen = from !== null && open.some(task => task.line >= from && task.line < span.end)
+
+    return { span, from: isOpen && removeAround(text, [{ span, from }], removeSpans(text, [span])) !== null ? from : null }
+  })
+  const left = removeSpans(text, spans)
+  const kept = removeAround(text, blocks, left)
+  const entries = blocks.map(({ span, from }) => {
+    const body = lines.slice(span.start + 1, kept === null || from === null ? span.end : from)
     const day = localDay(span.updated || now)
 
     return [`## ${span.project || s.uncategorized} · ${day}`, ...body].join('\n')
   })
 
-  return { text: removeSpans(text, spans), entries }
+  return { text: kept ?? left, entries }
 }
 
 const manualDoneTasks = (
