@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
@@ -352,3 +352,111 @@ test('a first-run setup preview that fails shows its own error and exit status, 
     removeTree(shimDir)
   }
 })
+
+// What a computer that stops hard can leave of the board program that setup installed (#2771).
+const launcherPath = fileURLToPath(new URL('../bin/agent-board.mjs', import.meta.url))
+const { name: packageName, version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const ZEROS = '\0'.repeat(9000)
+const crashed = async check => {
+  const root = mkdtempSync(join(tmpdir(), 'board-crashed-'))
+  try {
+    const home = join(root, 'home'), folder = join(home, '.agent-board')
+    mkdirSync(folder, { recursive: true })
+    mkdirSync(join(home, '.cursor'))
+    const env = {
+      ...Object.fromEntries(['SystemRoot', 'SystemDrive', 'windir', 'ComSpec'].filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]])),
+      PATH: dirname(process.execPath), CI: '', LANG: 'en_US.UTF-8', HOME: home, USERPROFILE: home, TEMP: root, TMP: root, TMPDIR: root, NO_COLOR: '1', AGENT_BOARD_TEST_PID: String(process.pid),
+    }
+    const open = (...args) => new Promise(done => {
+      execFile(process.execPath, [launcherPath, ...args], { env, encoding: 'utf8', timeout: 25_000, windowsHide: true }, (error, stdout, stderr) => done({ status: error ? (error.code ?? 1) : 0, stdout, stderr }))
+    })
+    await check({ home, folder, script: join(folder, 'agent-board.mjs'), env, open })
+  } finally {
+    assert.ok(resolve(root).startsWith(resolve(tmpdir()) + sep))
+    removeTree(root)
+  }
+}
+const setupCommand = `npx ${packageName}@${version} setup`
+const REPAIR = `Move that file to another folder, then set Agent Board up again the way you did before, with the same options (and CLAUDE_PROGRESS_FILE set only if it was set then): ${setupCommand}, or /progress connect in Claude Code.`
+const damagedText = script => `agent-board: The board program ${script} is damaged, as a computer crash can leave it.\n${REPAIR}\n`
+
+test('a board program that a computer crash damaged is named with its repair in each language (#2771)', { timeout: 60_000 }, () => crashed(async ({ folder, script, open }) => {
+  for (const [text, commands] of [[ZEROS, [[], ['--print'], ['--json'], ['stop']]], ['', [['--print']]]]) {
+    writeFileSync(script, text)
+    for (const args of commands) assert.deepEqual(await open(...args), { status: 1, stdout: '', stderr: damagedText(script) }, args.join(' '))
+    assert.equal(readFileSync(script, 'utf8'), text)
+  }
+  // The doctor says it too.
+  const doctor = await open('doctor', '--json')
+  assert.equal(doctor.status, 2, doctor.stderr)
+  assert.deepEqual(JSON.parse(doctor.stdout), { checks: [{
+    check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE', detail: `The board program ${script} is damaged, as a computer crash can leave it`, breaks: 'Doctor cannot run', fix: REPAIR,
+  }] })
+  for (const [lang, said] of [
+    ['zh-TW', `agent-board: 看板程式 ${script} 壞了，電腦突然當機可能會這樣。\n請把這個檔案移到別的資料夾，再照你原本的方式重新設定 Agent Board，選項要和當時一樣（CLAUDE_PROGRESS_FILE 也是，當時有設定才設定）：執行 ${setupCommand}，或在 Claude Code 執行 /progress connect。\n`],
+    ['zh-CN', `agent-board: 看板程序 ${script} 坏了，电脑突然死机可能会这样。\n请把这个文件移到别的文件夹，再照你原来的方式重新设置 Agent Board，选项要和当时一样（CLAUDE_PROGRESS_FILE 也是，当时有设置才设置）：运行 ${setupCommand}，或在 Claude Code 运行 /progress connect。\n`],
+  ]) {
+    assert.equal((await open('--print', '--lang', lang)).stderr, said)
+    // The program's first line is lost, and the language chosen on the page is saved beside the board.
+    writeFileSync(join(folder, 'progress-settings.json'), JSON.stringify({ lang }))
+    assert.equal((await open('--print')).stderr, said)
+    writeFileSync(join(folder, 'progress-settings.json'), '{}')
+  }
+}))
+
+test('a damaged board program is named wherever the launcher finds it (#2771)', { timeout: 60_000 }, () => crashed(async ({ home, folder, script, env, open }) => {
+  // The Claude Code plugin's own copy, beside the progress.md it is connected to.
+  const claude = join(home, '.claude'), copy = join(claude, 'agent-board.mjs')
+  mkdirSync(claude)
+  writeFileSync(copy, ZEROS)
+  assert.equal((await open('--print')).stderr, damagedText(copy))
+  const other = join(home, 'work board'), theirs = join(other, 'agent-board.mjs')
+  mkdirSync(other)
+  writeFileSync(theirs, ZEROS)
+  writeFileSync(join(folder, 'legacy-connect.json'), JSON.stringify({ version: 1, disabled: false, connectedProgress: join(other, 'progress.md') }))
+  assert.equal((await open('--print')).stderr, damagedText(theirs))
+  assert.equal(JSON.parse((await open('doctor', '--json')).stdout).checks[0].fix, REPAIR)
+  renameSync(join(folder, 'legacy-connect.json'), join(folder, 'old-connect.json'))
+  // A board of setup's in another folder, however it is chosen.
+  writeFileSync(script, ZEROS)
+  assert.equal((await open('--print', '--data-dir', other)).stderr, damagedText(theirs))
+  assert.equal((await open('--print', '--progress-file', join(other, 'progress.md'))).stderr, damagedText(theirs))
+  env.CLAUDE_PROGRESS_FILE = join(other, 'progress.md')
+  assert.equal((await open('--print')).stderr, damagedText(theirs))
+  delete env.CLAUDE_PROGRESS_FILE
+}))
+
+test('the repair named for a damaged board program gives the board back (#2771)', { timeout: 120_000 }, () => crashed(async ({ home, folder, script, open }) => {
+  const shows = async args => {
+    const board = await open('--print', ...args)
+    assert.equal(board.status, 0, board.stderr)
+    assert.notEqual(board.stdout, '')
+  }
+  const other = join(home, 'work board'), theirs = join(other, 'agent-board.mjs')
+  const make = ['setup', '--agent', 'cursor', '--lang', 'en', '--apply']
+  const setup = await open(...make)
+  assert.equal(setup.status, 0, setup.stderr)
+  assert.equal((await open(...make, '--data-dir', other)).status, 0)
+  const worker = join(folder, 'agent-board-hook.mjs'), program = readFileSync(worker)
+  // Also in an installation in which the person edited another program: setup leaves a damaged file there where it is.
+  for (const [name, file, args, edit] of [
+    ['zeros', script, [], program],
+    ['empty', script, [], program],
+    ['edited', script, [], `${program}\n// my own line\n`],
+    ['other folder', theirs, ['--data-dir', other], program],
+  ]) {
+    const whole = readFileSync(file)
+    writeFileSync(worker, edit)
+    writeFileSync(file, Buffer.alloc(name === 'empty' ? 0 : whole.length))
+    assert.equal((await open('--print', ...args)).stderr, damagedText(file), name)
+    renameSync(file, join(home, `${name}.txt`))
+    assert.equal((await open(...make, ...args)).status, 0, name)
+    assert.ok(readFileSync(file).equals(whole), name)
+    await shows(args)
+  }
+}))
+
+test('a board program that works and holds a zero byte runs as before (#2771)', { timeout: 30_000 }, () => crashed(async ({ script, open }) => {
+  writeFileSync(script, `globalThis.AGENT_BOARD = {}\nconsole.log('a\0b'.length)\n`)
+  assert.deepEqual(await open('--print'), { status: 0, stdout: '3\n', stderr: '' })
+}))
