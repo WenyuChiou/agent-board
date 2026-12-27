@@ -1922,10 +1922,14 @@ export const startServer = (o: ServeOptions): void => {
             if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) {
               // The line is the one the question's card shows for that answer, read from the card itself: the card also knows of a
               // turn that runs in the background, of the session's later report and of a receiver that holds the answer (#2489).
-              const now = Date.now(), group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: [] }
-              const shown = serveModel(o.view(), o.pending(false), o.s, sending, false, messaging.snapshot(now), o.allowResume, group, o.routes)
-                .asks.find(one => one.questionId === input.answers)?.receipt
-              const line = shown !== undefined && 'id' in first && shown.id === first.id ? shown.shown?.line : undefined
+              // The refusal is known by now: a card that cannot be read at this moment leaves it the stored status line.
+              let line: string | undefined
+              try {
+                const now = Date.now(), group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: [] }
+                const shown = serveModel(o.view(), o.pending(false), o.s, sending, false, messaging.snapshot(now), o.allowResume, group, o.routes)
+                  .asks.find(one => one.questionId === input.answers)?.receipt
+                if (shown !== undefined && 'id' in first && shown.id === first.id) line = shown.shown?.line
+              } catch {}
               return json(res, 409, { note: o.s.statusAnswerOpen(line ?? statusNote(first)), receipt: first })
             }
             const code = (error as { code?: unknown } | null)?.code

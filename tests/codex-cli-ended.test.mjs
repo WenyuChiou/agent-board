@@ -1244,9 +1244,15 @@ test('codex-cli-ended: a second page that answers the same question reads the st
     const steps = '- [?] Teal or blue?'
     world.row(THREAD, 'waiting', { steps })
     world.history(THREAD)
+    // How many times the board has read its file, and the one read that another program makes fail.
+    let reads = 0, failing = 0
+    const view = () => {
+      if (++reads === failing) throw Object.assign(new Error('EBUSY: progress.md'), { code: 'EBUSY' })
+      return observedView(world, s)
+    }
     const board = await new Promise((resolve, reject) => {
       startServer({
-        port: 0, messagesDirectory: join(world.dir, 'messages'), routes, s, ping: {}, idleMs: 0, view: () => observedView(world, s),
+        port: 0, messagesDirectory: join(world.dir, 'messages'), routes, s, ping: {}, idleMs: 0, view,
         pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000, paste: () => ({ isAdded: false, note: '' }), failure: () => null,
         onReady: url => { resolve(new URL(url)); return true }, onStop: () => reject(new Error('stopped before ready')),
       })
@@ -1264,8 +1270,10 @@ test('codex-cli-ended: a second page that answers the same question reads the st
       }
       const { id: connection, secret } = await asReceiver('register', { agent: 'codex', session: THREAD, surface, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })
       const askOf = async () => (await call('/api/board')).json.model.asks[0]
-      const press = async id => {
+      const press = async (id, failingRead = 0) => {
         const ask = await askOf()
+        reads = 0
+        failing = failingRead
         const { status, json } = await call('/api/act', { key: ask.key, type: 'message', id, text: 'Teal', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
         return { status, note: json.note, id: json.receipt?.id }
       }
@@ -1288,6 +1296,12 @@ test('codex-cli-ended: a second page that answers the same question reads the st
       // The session reports again with the question still in it.
       world.row(THREAD, 'waiting', { steps, updated: at })
       await refused('AB-END-FOURTH', 'answered')
+      // The refusal is known before its card is read, the last read of a press. When only that read fails, the page still hears
+      // that another answer went first, and which one, with the status line the board has stored for it.
+      const last = reads, { status, note, id: went } = await press('AB-END-FIFTH', last)
+      assert.equal(reads, last)
+      const stored = messageStatus((await call('/api/board')).json.messaging.messages.find(one => one.id === 'AB-END-FIRST'), at, s).line
+      assert.deepEqual({ status, note, went }, { status: 409, note: s.statusAnswerOpen(stored), went: 'AB-END-FIRST' }, `${lang}, ${surface}: a card that cannot be read`)
     } finally { await call('/api/close', {}) }
   })
 })
