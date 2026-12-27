@@ -1756,6 +1756,8 @@ div.row-btn{cursor:default}
 .r-meta>.r-ctx{max-width:24ch;min-width:8ch}
 .row.open .r-meta{flex-wrap:wrap;white-space:normal}
 .row.open .r-meta>span{overflow:visible;text-overflow:clip}
+/* An opened row has room for both names whole. */
+.row.open .r-meta>.r-proj,.row.open .r-meta>.r-place{max-width:100%}
 .open-top{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s3);font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
 .surf-wrap{display:inline-flex;align-items:center;gap:var(--s1);flex:none}
 .surf-pill{display:inline-flex;align-items:center;gap:var(--s1);padding:0 var(--s1);border:1px solid transparent;border-radius:var(--radius-s);font:600 var(--text-xs)/1.3 var(--font-sans);white-space:nowrap;flex:none}
@@ -4317,7 +4319,7 @@ const PAGE_SCRIPT = String.raw`
     // Which of the project's open rows this is: its folder, or its pull request (#1893).
     // The tooltip has the folder's whole name.
     var place = ref.place;
-    var placeNode = place && !sameName(place.text, title) ? el('span', place.isNumber ? 'r-place is-number' : 'r-place', place.text) : null;
+    var placeNode = place ? el('span', place.isNumber ? 'r-place is-number' : 'r-place', place.text) : null;
     if (placeNode) placeNode.setAttribute('title', place.whole);
     var sameNode = sameTitle ? el('span', 'r-ctx', sameTitle) : null;
     var aiWord = aiName(ref);

@@ -59,6 +59,8 @@ const FOLDERS = [
   ['claude', '/work/demo-site', '', 'Rewrite the front page', 'Check the wording'],
   ['opencode', '/work/synthetic-warehouse-stock-service-labels', '', 'Print the labels', 'Read the label sizes'],
   ['hermes', '/work/synthetic-warehouse-stock-service-nightly', '', 'Count the stock', 'Read the shelf list'],
+  ['muse', '/work/demo-shop-checkout', '', 'checkout', 'Read the order form'],
+  ['antigravity', '/work/demo-shop-internationalizationmigrationvalidationcampaign', '', 'Translate the pages', 'Compare the word lists'],
 ]
 const LONG_REPO = 'synthetic-warehouse-stock-service'
 const repoOfFolder = dir => dir === '/work/demo-site' ? 'demo-site' : dir.includes(LONG_REPO) ? LONG_REPO : 'demo-shop'
@@ -312,14 +314,16 @@ test('open rows of one project say which folder or pull request each is, and a p
       assert.deepEqual(partsOf('Fix the phone menu').words.slice(0, 2), ['demo-shop', 'phone-menu'], where)
       assert.deepEqual(partsOf('Convert the images').words.slice(0, 2), ['demo-shop', '#128'], where)
       assert.deepEqual(partsOf('Import the orders').words.slice(0, 2), ['demo-shop', 'a-long-named-synthetic-worktree-for-the-nightly-import'], where)
-      for (const title of ['Fix the phone menu', 'Convert the images', 'Import the orders']) assert.deepEqual(partsOf(title).parts, ['r-proj', 'r-place', 'r-ai', 'r-step'], `${where} ${title}`)
+      // A task with the folder's own name still says its folder: another row can have the same title.
+      assert.deepEqual(partsOf('checkout').words.slice(0, 2), ['demo-shop', 'checkout'], where)
+      for (const title of ['Fix the phone menu', 'Convert the images', 'Import the orders', 'checkout']) assert.deepEqual(partsOf(title).parts, ['r-proj', 'r-place', 'r-ai', 'r-step'], `${where} ${title}`)
       // The folder with the project's own name, one named by an id, and the only row of its project.
       for (const title of ['Update the price list', 'Try the new layout', 'Rewrite the front page']) assert.deepEqual(partsOf(title).parts, ['r-proj', 'r-ai', 'r-step'], `${where} ${title}`)
       for (const row of seen.rows) {
         assert.ok(row.metaHeight <= 19 && row.box.height <= 48, `${where} ${row.title}: still two lines, ${row.box.height}`)
         assert.ok(row.isNameWhole, `${where} ${row.title}: the AI name is whole`)
         // On a phone a folder takes the step's place; a number leaves room for both.
-        const isStepLeftOut = width === 375 && ['Fix the phone menu', 'Import the orders', 'Print the labels', 'Count the stock'].includes(row.title)
+        const isStepLeftOut = width === 375 && ['Fix the phone menu', 'Import the orders', 'Print the labels', 'Count the stock', 'checkout', 'Translate the pages'].includes(row.title)
         assert.ok(row.step && (isStepLeftOut ? row.step.width === 0 : row.step.width >= 24), `${where} ${row.title}: the step, ${row.step?.width}`)
       }
       const places = await page.locator('#board .r-place').evaluateAll(nodes => nodes.map(node => {
@@ -329,7 +333,7 @@ test('open rows of one project say which folder or pull request each is, and a p
         return { title: node.title, text: node.textContent, width: node.getBoundingClientRect().width, isCut: cut(node), isMuted: getComputedStyle(node).color === getComputedStyle(node.parentNode).color, project: project.textContent, projectWidth: project.getBoundingClientRect().width, isProjectCut: cut(project) }
       }))
       if (process.env.AB_SHOW) { console.log(where, JSON.stringify(places)); await page.screenshot({ path: `${process.env.AB_SHOW}/place-${lang}-${width}-${colorScheme}.png` }) }
-      assert.equal(places.length, 5, where)
+      assert.equal(places.length, 7, where)
       for (const one of places) {
         // The tooltip has the folder's whole name.
         assert.equal(one.title, FOLDERS.map(([, dir]) => dir.split('/').pop()).find(name => name === one.text || name === `${one.project}-${one.text}`) ?? one.text, where)
@@ -344,6 +348,16 @@ test('open rows of one project say which folder or pull request each is, and a p
       assert.ok(await opened.locator('.r-place').isVisible(), where)
       // On a wide page its details open beside the list and name the same folder.
       if (width === 1440) assert.match(await page.locator('#detail-rail .d-meta').textContent(), /^demo-shop · phone-menu · [^·\[]+$/, where)
+      // An opened row has room for long names: they do not run down a narrow column.
+      if (width !== 1440) for (const title of ['Translate the pages', 'Print the labels']) {
+        const long = page.locator('#board .row').filter({ hasText: title })
+        await long.locator('.row-btn').click()
+        const lines = await long.locator('.r-meta').evaluate(meta => ['.r-proj', '.r-place'].map(selector => {
+          const range = document.createRange(); range.selectNodeContents(meta.querySelector(selector))
+          return new Set([...range.getClientRects()].map(one => Math.round(one.top))).size
+        }))
+        assert.ok(lines[0] === 1 && lines[1] <= 2, `${where} ${title}: ${lines.join(' and ')} lines`)
+      }
       // What the row says, the search finds.
       for (const [words, title] of [['#128', 'Convert the images'], ['nightly-import', 'Import the orders']]) {
         await page.fill('#search', words)
