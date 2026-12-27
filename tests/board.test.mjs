@@ -3557,10 +3557,10 @@ test('ticking the next step from the page still works when the step list folded 
   try {
     const { path, call, rowOf } = board
     const row = await rowOf('Long haul')
-    // The doing step is the next one, and the list shows only the first five open steps.
+    // The doing step is the next one, and the list of five open steps shows it although it stands sixth.
     assert.equal(row.next, 'Step six')
     assert.equal(typeof row.nextFileLine, 'number')
-    assert.ok(row.steps.every(step => step.fileLine !== row.nextFileLine), 'the next step is folded out of the shown steps')
+    assert.deepEqual(row.steps.filter(step => step.fileLine === row.nextFileLine).map(step => step.text), ['Step six'])
     const ticked = await call('POST', '/api/act', { body: { key: row.key, type: 'tick', text: row.next, line: row.nextFileLine, fp: row.tickFp } })
     assert.equal(ticked.status, 200, ticked.body)
     const left = readFileSync(path, 'utf8').split('\n')
