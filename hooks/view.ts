@@ -979,14 +979,16 @@ export const buildView = (
   // block reads as ended (#2504): a Done row speaks for its session only when its block is the only one that names it.
   // A Claude Done row can send, so a Claude block is counted by the short id of every id it carries (its block id and its
   // full id): a block that names the session by its full id, its short id or both always shares it (round cap of #2515),
-  // and two Claude sessions whose ids share their first eight characters offer no Send from Done. Other agents' Done rows
-  // send nothing, so blocks with a full id (resume= or a session= longer than eight characters) are counted by their full
-  // id rather than colliding on a shared eight-character prefix (#2668), while a short-id-only block still collides with
-  // matching full ids and aliases.
+  // and two Claude sessions whose ids share their first eight characters offer no Send from Done. The page sends to no other
+  // agent's Done row by itself (an ended Codex or Grok one can be resumed with `--allow-resume`), so blocks with a full id
+  // (resume= or a session= longer than eight characters) are counted by that id and do not collide on a shared
+  // eight-character prefix (#2668). A block with a short id only still shares it with every block whose resume= starts with
+  // it or that has the same session=, and a full id that is also the whole session= of another block names two of them.
   const claudeNames = new Map<string, number>()
   const fullNames = new Map<string, number>()
   const fullShortAliases = new Map<string, number>()
   const shortOnlyNames = new Map<string, number>()
+  const blockNames = new Map<string, number>()
   const bumpName = (map: Map<string, number>, key: string): void => { map.set(key, (map.get(key) ?? 0) + 1) }
   const blockShape = (auto: ProgressAuto) => {
     const agent = auto.agent || 'claude'
@@ -997,8 +999,8 @@ export const buildView = (
       return { kind: 'short' as const, key: `${agent}\n${auto.session}` }
     }
     const full = new Set((auto.resume === null ? [auto.session] : auto.session.length > 8 ? [auto.resume, auto.session] : [auto.resume]).map(id => `${agent}\n${id}`))
-    const aliases = new Set((auto.resume === null ? [shortId(auto.session)] : [shortId(auto.resume), ...(auto.session.length > 8 ? [shortId(auto.session)] : [auto.session])]).map(id => `${agent}\n${id}`))
-    return { kind: 'full' as const, full, aliases }
+    const aliases = new Set((auto.resume === null ? [] : [shortId(auto.resume), ...(auto.session.length > 8 ? [] : [auto.session])]).map(id => `${agent}\n${id}`))
+    return { kind: 'full' as const, full, aliases, block: `${agent}\n${auto.session}` }
   }
   for (const project of projects) {
     for (const task of project.tasks) {
@@ -1009,6 +1011,7 @@ export const buildView = (
       else {
         for (const key of shape.full) bumpName(fullNames, key)
         for (const key of shape.aliases) bumpName(fullShortAliases, key)
+        bumpName(blockNames, shape.block)
       }
     }
   }
@@ -1016,7 +1019,8 @@ export const buildView = (
     const shape = blockShape(auto)
     if (shape.kind === 'claude') return [...shape.keys].every(key => claudeNames.get(key) === 1)
     if (shape.kind === 'short') return shortOnlyNames.get(shape.key) === 1 && (fullShortAliases.get(shape.key) ?? 0) === 0
-    return [...shape.full].every(key => fullNames.get(key) === 1) && [...shape.aliases].every(key => (shortOnlyNames.get(key) ?? 0) === 0)
+    return [...shape.full].every(key => fullNames.get(key) === 1 && (blockNames.get(key) ?? 0) === (key === shape.block ? 1 : 0))
+      && [...shape.aliases].every(key => (shortOnlyNames.get(key) ?? 0) === 0)
   }
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.

@@ -991,6 +991,20 @@ test('an idle Codex Done row reads idle, and takes a peer message, when another 
   }
 })
 
+test('a Done row whose full id is the block id of another session keeps its state unknown (#2668)', () => {
+  const alpha = { project: 'alpha', agent: 'openclaw', session: '11111111', resume: 'deadbeef', state: 'waiting', ageMin: 2, title: 'Alpha finished', steps: doneSteps }
+  const beta = { project: 'beta', agent: 'openclaw', session: 'deadbeef', resume: 'another-session', state: 'ended', ageMin: 1, title: 'Beta finished', steps: doneSteps }
+  for (const blocks of [[alpha, beta], [beta, alpha]]) {
+    const { view } = doneViewOf(blocks.map(block).join(''), [])
+    assert.equal(sessionState(view, 'openclaw', 'deadbeef'), undefined)
+  }
+  // Alone, Alpha is the only one with that id, also when its block id says the same.
+  for (const session of ['11111111', 'deadbeef']) assert.equal(sessionState(doneViewOf(block({ ...alpha, session }), []).view, 'openclaw', 'deadbeef'), 'idle')
+  // A block id longer than eight characters is a full id: one that is only its start names another session.
+  const long = { ...alpha, session: 'deadbeef-1', resume: undefined }, short = { ...beta, resume: undefined }
+  assert.equal(sessionState(doneViewOf(block(long) + block(short), []).view, 'openclaw', 'deadbeef-1'), 'idle')
+})
+
 test('pressing Send on an eligible Done row through the page server delivers to the live connection and refuses an ineligible Done row (#2669)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-2669-'))
   const messages = mkdtempSync(join(dir, 'messages-'))
@@ -1043,6 +1057,7 @@ test('pressing Send on an eligible Done row through the page server delivers to 
     }
     const reg1 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669001', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
     const reg3 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669003', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    assert.ok(reg1.id && reg3.id)
 
     const board = (await call('/api/board?shelves=all')).body
     const eligible = board.model.finished.find(card => card.title === 'Waiting work done')
