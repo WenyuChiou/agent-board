@@ -5319,6 +5319,7 @@ test('a hand-kept task, a session block and a pasted block land under the headin
     // As before: the heading `## demo C#` reads back without its `#`, and a wide space is a space.
     [['demo C'], 'demo C#', 'demo C'],
     [['demo\u3000site'], 'demo site', 'demo\u3000site'],
+    [['demo notes'], 'demo #', 'demo notes'],
   ]
   for (const [headings, project, under] of cases) for (const [index, next] of writers(board(...headings), project).entries()) {
     const placed = parseProgress(next).filter(one => one.tasks.some(entry => entry.title === 'New')).map(one => one.name)
@@ -5326,6 +5327,10 @@ test('a hand-kept task, a session block and a pasted block land under the headin
     expect([project, headings, index, placed, next.match(/^## /gm)?.length]).toEqual([project, headings, index, [under], headings.length + (headings.includes(under) ? 0 : 1)])
     // No other task moves.
     expect(parseProgress(next).flatMap(one => one.tasks.filter(entry => entry.title !== 'New').map(entry => [one.name, entry.title]))).toEqual(headings.map((heading, at) => [heading, `Old ${at + 1}`]))
+  }
+  // As before: `C#` is the first word of `## C# notes`, and not of `## C notes`.
+  for (const [headings, under] of [[['C notes', 'C# notes'], 'C# notes'], [['C notes'], 'C']] as const) for (const next of writers(board(...headings), 'C#').slice(0, 2)) {
+    expect(parseProgress(next).filter(one => one.tasks.some(entry => entry.title === 'New')).map(one => one.name)).toEqual([under])
   }
 })
 

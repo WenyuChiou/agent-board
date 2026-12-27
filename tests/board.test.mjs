@@ -401,15 +401,20 @@ require('node:module').syncBuiltinESMExports()`)
   assert.doesNotMatch(ran.archive, /Pack for the trip/)
 })
 
-test('a sweep that folds a typed step into a history line keeps the comment a person wrote on that line (#2876)', () => {
+test('a sweep leaves a history line with a comment of a person as it is, and that task keeps its finished steps (#2876)', () => {
   const line = '1 earlier step archived (from 09-28 to 09-28)'
   const block = '<!-- auto session=0123abcd agent=codex state=done updated=2026-10-15T20:00:00.000Z -->\n### Synthetic report\n- [x] Written\n### Pack for the trip\n- [x] Book the flight <!-- done 2026-10-01 -->\n- [ ] Pack\n<!-- /auto session=0123abcd -->\n'
-  for (const [before, after] of [[line, ''], [line, ' <!-- Keep invoice 47 -->'], ['<!-- Keep invoice 47 --> ' + line, ''], [line, ' <!-- Keep\ninvoice 47 -->']]) {
-    const ran = histRun(['--tidy'], `## synthetic-project\n${block}${before}${after}\n`)
+  const noted = [`${line} <!-- Keep invoice 47 -->`, `<!-- Keep invoice 47 --> ${line}`, `<!-- Was: ${line} --> ${line}`, line.replace('archived', '<!-- invoice 47 -->archived'), `${line} <!-- Keep\ninvoice 47 -->`]
+  for (const summary of noted) {
+    const ran = histRun(['--tidy'], `## synthetic-project\n${block}${summary}\n`)
     assert.equal(ran.status, 0, ran.stderr)
-    assert.equal(ran.board, `## synthetic-project\n### Pack for the trip\n- [ ] Pack\n${before.replace(line, '2 earlier steps archived (from 09-28 to 10-01)')}${after}\n`)
-    assert.match(ran.archive, /### Pack for the trip\n- \[x\] Book the flight/)
+    assert.equal(ran.board, `## synthetic-project\n### Pack for the trip\n- [x] Book the flight <!-- done 2026-10-01 -->\n- [ ] Pack\n${summary}\n`)
+    assert.match(ran.archive, /### Synthetic report\n- \[x\] Written/)
+    assert.doesNotMatch(ran.archive, /Book the flight/)
   }
+  const plain = histRun(['--tidy'], `## synthetic-project\n${block}${line}\n`)
+  assert.equal(plain.board, '## synthetic-project\n### Pack for the trip\n- [ ] Pack\n2 earlier steps archived (from 09-28 to 10-01)\n', plain.stderr)
+  assert.match(plain.archive, /### Pack for the trip\n- \[x\] Book the flight/)
 })
 
 test('tidy that empties a project keeps a heading that holds more than its name, and drops a plain one (#2728)', () => {
