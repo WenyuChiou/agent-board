@@ -158,6 +158,9 @@ test('a removed block leaves a typed task only where every other line still read
   // A comment among them ends a cut-off marker above the block, and a task below would no longer say who wrote it.
   const signed = `${['## Demo', cut, '### First', '- [~] Work', '', '<!-- question=', ...block('bbbb2222', [...agent, '<!-- a note -->### Mine', '- [ ] Personal']), '-->## Demo', '### Other <!-- session=aaaa1111 agent=codex -->', '- [?] Review?'].join('\n')}\n`
   for (const text of [signed, removeAutoBlock(signed, 'bbbb2222')]) expect(parseProgress(text).flatMap(project => project.tasks).at(-1)).toMatchObject({ title: 'Other', writer: 'aaaa1111', writerAgent: 'codex' })
+  // The section that stays for the typed task must not let an empty one go, with the note in its heading, that stays without it.
+  const noted = ['<!-- question=', '## Keep <!-- Renew lease -->', '## Demo', ...block('bbbb2222', [...agent, ...own]), '<!-- note -->## Next', '### Other', '## Keep', '<!-- auto session=bbbb2222 agent=claude -->', ''].join('\n')
+  expect(removeAutoBlock(noted, 'bbbb2222')).toBe(['<!-- question=', '## Keep <!-- Renew lease -->', '<!-- note -->## Next', '### Other', ''].join('\n'))
   // The section held nothing else: it stays for the typed task.
   expect(left([...block('bbbb2222', [...agent, ...own]), '', '## Next', '### Other', '- [ ] Elsewhere'])).toEqual([mine, ['Next', 'Other', ['Elsewhere']]])
 })

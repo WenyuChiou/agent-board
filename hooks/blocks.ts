@@ -553,10 +553,15 @@ export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: str
   const typed = spans.map(span => ({ span, from: typedFrom(lines, span) }))
   const around = typed.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
   const isTyped = (line: number): boolean => typed.some(({ span, from }) => from !== null && line >= from && line < span.end)
+  const left = removeSpans(text, spans)
   // Compared before an emptied section goes: the typed task may be all that is left in its own.
-  const isKept = around.length > spans.length && mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))
+  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))) return left
+  const kept = removeSpans(text, around), rest = linesOf(left).filter(line => line.trim() !== '')
+  // A section that stays can make another empty one removable: no line may go that stays without the typed task.
+  let found = 0
+  for (const line of linesOf(kept)) if (line === rest[found]) found += 1
 
-  return removeSpans(text, isKept ? around : spans)
+  return found === rest.length ? kept : left
 }
 
 export const extractAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string | null => {
