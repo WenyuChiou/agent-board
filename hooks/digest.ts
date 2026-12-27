@@ -1,6 +1,6 @@
 import type { ProgressMirror, ProgressMirrorTask } from '../types'
 import { cleanContext, cleanTitle, clip, markAnswered, renewQuestion, stampGuessed, waitsOnYou, withoutMarks } from './mirror'
-import { answeredStep, oneLine } from './step-words'
+import { answeredStep, oneLine, withoutTicks } from './step-words'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 
@@ -216,6 +216,17 @@ export const recordStepWords = (text: string, s: Strings): string | null => {
 export const lastQuestion = (answer: string, isFull = false): string | null => {
   const prose = normalizeReply(answer)
   return prose === null ? null : lastQuestionInProse(prose, isFull)
+}
+
+// Whether the whole closing line writes out the road of a board task from `question` to done, and the reply asks nothing
+// else (#2498): `Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.` Only these forms
+// count: free words before the road can deny it. `question` is what the reader above made of the reply, and it must be the
+// whole question that the line writes out: one that it cut or changed is asked. The record says whether it is settled.
+const TOLD_DONE = /^(?:[-*+]\s+)?(?:Transitioned (?:the )?(?:Agent Board )?(?:task|block|card|row) (?:through|from) |(?:(?:Agent )?Board|Task|Status|(?:任務|任务)?(?:狀態|状态))[:：]\s*)?(?:working\s*(?:→|->)\s*)?waiting\s*[(（]\s*(?:[-*+]\s+)?\[\?\]\s+(\S[^?？]*[?？])\s*[)）]\s*(?:→|->)\s*(?:working\s*(?:→|->)\s*)?done[.。]?$/
+export const isQuestionToldDone = (answer: string, question: string): boolean => {
+  const prose = normalizeReply(answer)
+  const told = prose?.match(/[?？]/g)?.length === 2 ? TOLD_DONE.exec(withoutTicks(prose.trim().split(/\r?\n/).at(-1) ?? '').trim())?.[1] : undefined
+  return told !== undefined && question.replace(/\)$/, '') === `] ${told}`
 }
 
 // A web link, without the punctuation or closing quote that follows it in a sentence

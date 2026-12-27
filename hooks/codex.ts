@@ -3,7 +3,7 @@ import { STRINGS } from './strings'
 import type { LocalAgent } from './local-agents'
 import { baseName, escapeOptionsJson, NO_OPTIONS, optionsOf, parseAttrs, parseProgress, QUESTION, RESUME, validOptions } from './parse'
 import { mayKeepTyped, scanBlocks, sectionOfProject, seenOf, typedFrom } from './blocks'
-import { cutLine } from './step-words'
+import { cutLine, splitStepText, withoutTicks } from './step-words'
 import { CONTROLS } from './redact'
 import type { BlockSpan } from './blocks'
 import { sha256 } from './sha256'
@@ -235,6 +235,14 @@ export const settleAnswered = (steps: string[], answered: readonly number[], bef
   if (end === 'settled') for (const index of all) steps[index] = closedStep(steps[index]!)
   const kept = end === 'unknown' ? all.filter(index => !steps[index]!.startsWith('- [?] ')) : all
   return { answered: kept, isWaiting: isAwaitingEnd(steps, kept) }
+}
+
+// Whether the record agrees that the question a closing line tells as done is settled (#2498): its words, which the reader
+// cut out of `[?] …?)`, are a step of the task, and every step is finished.
+export const isToldDone = (input: Record<string, unknown>, steps: readonly string[] | undefined): boolean => {
+  const told = input.question_told === true && typeof input.question === 'string' ? /^\]\s+(.+[?？])\)?$/.exec(input.question)?.[1] : undefined
+  return told !== undefined && steps !== undefined && steps.every(step => /^- \[[x\-]\] /.test(step))
+    && steps.some(step => [step.slice(6), splitStepText(step.slice(6)).text].some(words => withoutTicks(words) === told))
 }
 
 export const withoutAnswered = ({ answered: _answered, replied: _replied, ...kept }: CodexReport): CodexReport => kept

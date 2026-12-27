@@ -9,6 +9,8 @@ export const splitStepText = (text: string): { text: string; note: string } => {
   return at < 0 ? { text, note: '' } : { text: text.slice(0, at).trim(), note: text.slice(at + 3).trim() }
 }
 
+export const withoutTicks = (text: string): string => text.replaceAll('`', '')
+
 // Explicit producer asks advance only this task. Heartbeats, list reloads and unrelated
 // metadata keep its revision; decimal strings do not wrap a numeric counter.
 export const renewQuestion = (task: ProgressMirrorTask, floor = '0'): ProgressMirrorTask => ({
