@@ -1416,6 +1416,7 @@ export const EN: Strings = {
   pgInterfaceApp: 'App',
   pgRouteQueue: 'Arrives later',
   pgPasteNeeded: 'Paste needed',
+  pgWindowAnswer: 'Answer in its window',
   pgRowStaleHint: 'No update for 10+ minutes',
   pgSearchEmpty: (q: string): string => `Nothing matches "${q}"`,
   pgSearchNotesFailed: 'Some notes could not be searched. Press to try again.',
