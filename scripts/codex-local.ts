@@ -297,6 +297,10 @@ const readLocal = (file: string): string | null => readBytes(file)?.toString('ut
 const isTaken = (file: string): boolean => {
   try { lstatSync(file); return true } catch (error) { return (error as { code?: string }).code !== 'ENOENT' }
 }
+// Whether a path is a link, whatever it leads to. One look, so a report that puts a file there meanwhile is no error.
+const isLink = (file: string): boolean => {
+  try { return lstatSync(file).isSymbolicLink() } catch { return false }
+}
 // What setup saw at a path when it planned (#1488): the kind of the path itself (lstat follows no link), a link's
 // target, and the bytes read through it. Decoded text is not enough to compare later: bytes that decode alike
 // (EF BF BD and FF) would pass, and a dangling link would read as a missing file. lstat sees the last part of the
@@ -2605,8 +2609,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // For doctor and Settings a missing progress.md is no broken setup: the next report makes it again.
   if (!remove && local?.inspectSetup === undefined && readLocal(progress) === null) {
     // A link to nothing also reads as missing, but setup makes no file in a link's place: it names the link (#1712).
-    const board = take(progress)
-    if (board.kind === 'link' && board.bytes === null && !conflicts.includes(progress)) conflicts.push(progress)
+    if (isLink(progress) && !conflicts.includes(progress)) conflicts.push(progress)
     before.set(progress, NO_PATH)
     changes.push({ file: progress, action: 'create' })
   }

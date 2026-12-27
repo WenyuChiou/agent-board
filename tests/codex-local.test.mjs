@@ -23589,19 +23589,85 @@ test('setup names a progress file that is a link to nothing and writes nothing (
   assert.equal(lstatSync(board).isFile(), true)
 }))
 
-test('a progress file that a report makes while setup plans is no conflict (#1712)', () => fixture(f => {
-  const board = join(f.home, 'synthetic progress.md'), preload = join(f.home, 'report-first.cjs')
-  // The first look at the path itself finds the file a report made a moment before.
-  f.save(preload, `const fs = require('node:fs'), look = fs.lstatSync
-fs.lstatSync = (file, ...rest) => {
-  if (file === ${JSON.stringify(board)} && !fs.existsSync(file)) fs.writeFileSync(file, '')
-  return look(file, ...rest)
-}
-require('node:module').syncBuiltinESMExports()
-`)
-  f.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`
+// A link to a path that is not there. Windows lets every account make a junction, a file link only some.
+const linkToNothing = (f, board, target = join(f.home, 'synthetic gone')) => symlinkSync(target, board, process.platform === 'win32' ? 'junction' : 'file')
+const planned = (f, board) => {
   const result = f.install('--agent', 'codex', '--progress-file', board)
   assert.equal(result.status, 0, result.stderr)
-  assert.deepEqual(JSON.parse(result.stdout).conflicts, [])
-  assert.equal(existsSync(board), true)
+  return JSON.parse(result.stdout).conflicts
+}
+
+test('a report that makes the progress file while setup plans is no conflict and no error (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), text = '# Synthetic board\n'
+  const make = `fs.writeFileSync(file, ${JSON.stringify(text)})`, drop = 'fs.unlinkSync(file)'
+  linkToNothing(f, board)
+  assert.deepEqual(planned(f, board), [board])
+  unlinkSync(board)
+  // Each happens between setup's failed read of the file and its look at the path itself.
+  for (const [isLinked, step] of [[false, make], [true, `${drop}; ${make}`], [true, drop]]) {
+    if (isLinked) linkToNothing(f, board)
+    const conflicts = withFs(f, 'report-between.cjs', `const read = fs.readFileSync
+let done = false
+fs.readFileSync = (file, ...rest) => {
+  try { return read(file, ...rest) } catch (error) {
+    if (!done && file === ${JSON.stringify(board)}) { done = true; ${step} }
+    throw error
+  }
+}`, () => planned(f, board))
+    assert.deepEqual(conflicts, [], step)
+    assert.equal(existsSync(board) ? readFileSync(board, 'utf8') : null, step === drop ? null : text, step)
+    if (step !== drop) unlinkSync(board)
+  }
+}))
+
+test('a named progress link whose place a file takes before the check stops setup as busy (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), text = '# Synthetic board\n'
+  mkdirSync(f.root, { recursive: true })
+  linkToNothing(f, board)
+  assert.deepEqual(planned(f, board), [board])
+  const apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  // The check before a conflict is reported takes the install lock: a report comes in just then.
+  const result = withFs(f, 'report-at-check.cjs', `const open = fs.openSync
+let done = false
+fs.openSync = (file, ...rest) => {
+  if (!done && String(file).endsWith('install.lock')) { done = true; fs.unlinkSync(${JSON.stringify(board)}); fs.writeFileSync(${JSON.stringify(board)}, ${JSON.stringify(text)}) }
+  return open(file, ...rest)
+}`, apply)
+  assert.ok(isBusy(result), result.stderr + result.stdout)
+  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+  assert.equal(readFileSync(board, 'utf8'), text)
+  assert.equal(apply().status, 0)
+  assert.equal(readFileSync(board, 'utf8'), text)
+}))
+
+test('a progress link is named only once no other setup holds the lock (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), lock = join(f.root, 'install.lock')
+  linkToNothing(f, board)
+  const link = readlinkSync(board), apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  // A live setup's lock, held for longer than this run waits.
+  f.save(lock, JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'synthetic-held-lock' }))
+  assert.ok(isBusy(apply()))
+  unlinkSync(lock)
+  const free = apply()
+  assert.notEqual(free.status, 0)
+  assert.deepEqual(JSON.parse(free.stdout).conflicts, [board], free.stderr)
+  assert.equal(readlinkSync(board), link)
+  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+}))
+
+test('a progress link to the install lock is named as a conflict and leaves no lock behind (#1712)', t => fixture(f => {
+  // The check takes the lock itself, so the link reads for that moment. It needs a file link, which Windows gives only some accounts.
+  const board = join(f.home, 'synthetic progress.md'), lock = join(f.root, 'install.lock')
+  mkdirSync(f.root, { recursive: true })
+  try { symlinkSync(lock, board, 'file') } catch (error) {
+    if (error.code !== 'EPERM') throw error
+    t.skip('this account cannot make a file link')
+    return
+  }
+  const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  assert.notEqual(result.status, 0, result.stdout)
+  assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
+  assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stderr)
+  assert.equal(existsSync(lock), false)
+  assert.equal(readlinkSync(board), lock)
 }))
