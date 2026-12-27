@@ -1527,7 +1527,7 @@ const PAGE_WORDS = [
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'replyTooLong', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
-  'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
+  'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgWindowAnswer', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
   'pgConnectHere', 'pgNoAgents', 'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
@@ -3884,7 +3884,9 @@ const PAGE_SCRIPT = String.raw`
     var smallMark = isOwnCard && agent ? agentMark(agent, agentName(agent)) : null;
     if (smallMark) smallMark.className += ' ag-sm';
     var aiWord = aiName(ref);
-    var meta = add(el('div', 'c-meta'), smallMark, isOlder ? cardSurf : null, projectName, aiWord ? el('span', 'c-ai', aiWord) : null);
+    // Nothing on this page answers such a question, so the folded card says where to: its AI's own window (#1893).
+    var windowTag = !isStuck && !isOlder && ask.native ? el('span', 'route-pill', w('pgWindowAnswer')) : null;
+    var meta = add(el('div', 'c-meta'), smallMark, isOlder ? cardSurf : null, projectName, aiWord ? el('span', 'c-ai', aiWord) : null, windowTag);
     var age = ageOf(ref);
     add(head, age ? el('span', 'c-age', age) : null, detailBtn);
     var detailIn = el('div', isCardRailSelected ? 'row-open' : 'fold-in');

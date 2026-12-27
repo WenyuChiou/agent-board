@@ -1408,6 +1408,7 @@ export const ZH_CN: Strings = {
   pgInterfaceApp: 'App',
   pgRouteQueue: '稍后送达',
   pgPasteNeeded: '需粘贴',
+  pgWindowAnswer: '在窗口回答',
   pgRowStaleHint: '超过 10 分钟未更新进度',
   pgSearchEmpty: (q: string): string => `找不到“${q}”`,
   pgSearchNotesFailed: '部分备注没能搜索，点此重试。',

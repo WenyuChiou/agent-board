@@ -1616,3 +1616,49 @@ test('a working row on a `[>]` step shows what it waits on', async () => {
     })
   }
 })
+
+test('a native question lists its options as text and offers no reply box', async () => {
+  const now = Date.UTC(2026, 10, 24, 12, 0, 0)
+  const block = (id, title, minutes, ...steps) => [`## ${title.toLowerCase().replaceAll(' ', '-')}`,
+    `<!-- auto session=cc50000${id} agent=codex state=waiting updated=${new Date(now - minutes * 60_000).toISOString()} -->`,
+    `### ${title}`, ...steps, `<!-- /auto session=cc50000${id} -->`, ''].join('\n')
+  const text = [
+    block(1, 'Tidy the build', 1, '- [?] Delete the old build?', '<!-- native=codex options=["Delete it","Keep it"] -->'),
+    block(2, 'Send the draft', 1, '- [?] Codex asks to run a command', '<!-- native=codex -->'),
+    block(3, 'Name the page', 1, '- [?] Which name fits?'),
+    // Quiet for so long that its window may be closed: its card stands under the older questions.
+    block(4, 'Move the files', 31, '- [?] Move them now?', '<!-- native=codex options=["Move","Wait"] -->'),
+  ].join('\n')
+  for (const [s, words] of [[STRINGS.en, 'Answer in its window'], [STRINGS['zh-TW'], '在視窗回答'], [STRINGS['zh-CN'], '在窗口回答']]) {
+    const view = buildView(parseProgress(text), [], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
+    const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
+    const dom = await pageDom(servePage(s, 'n'), model)
+    nodesUnder(dom.node('needs')).find(node => node.tag === 'button' && node.textContent === s.groupOlderCount(1)).click()
+    const cards = Object.fromEntries(byClass(dom.node('needs'), 'card').map(card => [byClass(card, 'q')[0].textContent, card]))
+    const seen = Object.fromEntries(Object.entries(cards).map(([question, card]) => {
+      // The page keeps the parts of another state in a block it marks as gone, and those of a folded card in an inert one.
+      const isHidden = node => Boolean(node) && (node.hidden === true || node.inert === true || classList(node).includes('gone') || isHidden(node.parentNode))
+      const shown = () => nodesUnder(card).filter(node => !isHidden(node))
+      const listOf = nodes => nodes.filter(node => classList(node.parentNode).includes('native-options')).map(node => [node.tag, node.childNodes.length, node.visibleText])
+      const tags = byClass(byClass(card, 'c-line2')[0], 'c-meta').flatMap(meta => byClass(meta, 'route-pill')).filter(tag => !isHidden(tag)).map(tag => tag.textContent)
+      assert.deepEqual(listOf(shown()), [], `${question}: folded`)
+      byClass(card, 'q-toggle')[0].click()
+      const parts = shown()
+      return [question, {
+        // On the folded card; the rest is read with the card open.
+        tags,
+        listed: listOf(parts),
+        // Every button but the two that open the card and its details.
+        presses: parts.filter(node => node.tag === 'button' && !['q-toggle', 'card-detail-btn'].some(name => classList(node).includes(name))).map(node => node.textContent),
+        // Every field the card holds, also one not shown yet.
+        boxes: nodesUnder(card).filter(node => ['textarea', 'input', 'select'].includes(node.tag)).length,
+      }]
+    }))
+    assert.deepEqual(seen, {
+      'Delete the old build?': { tags: [words], listed: [['li', 0, 'Delete it'], ['li', 0, 'Keep it']], presses: [s.answeredHide], boxes: 0 },
+      'Codex asks to run a command': { tags: [words], listed: [], presses: [s.answeredHide], boxes: 0 },
+      'Which name fits?': { tags: [], listed: [], presses: [s.pgWriteOwn, s.answeredHide], boxes: 1 },
+      'Move them now?': { tags: [words], listed: [['li', 0, 'Move'], ['li', 0, 'Wait']], presses: [s.answeredHide], boxes: 0 },
+    })
+  }
+})

@@ -1458,6 +1458,7 @@ export const ZH_TW = {
   pgInterfaceApp: 'App',
   pgRouteQueue: '稍後送達',
   pgPasteNeeded: '需貼上',
+  pgWindowAnswer: '在視窗回答',
   pgRowStaleHint: '超過 10 分鐘未更新進度',
   pgSearchEmpty: (q: string): string => `找不到「${q}」`,
   pgSearchNotesFailed: '部分備註沒能搜尋，點此重試。',
