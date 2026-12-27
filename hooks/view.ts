@@ -982,8 +982,9 @@ export const buildView = (
   // and two Claude sessions whose ids share their first eight characters offer no Send from Done. The page sends to no other
   // agent's Done row by itself (an ended Codex or Grok one can be resumed with `--allow-resume`), so blocks with a full id
   // (resume= or a session= longer than eight characters) are counted by that id and do not collide on a shared
-  // eight-character prefix (#2668). A block with a short id only still shares it with every block whose resume= starts with
-  // it or that has the same session=, and a full id that is also the whole session= of another block names two of them.
+  // eight-character prefix (#2668). A block with a short id only still shares it with every block whose resume= has it as its
+  // first eight characters or that has the same session=, and a full id that is also the whole session= of another block names
+  // two of them.
   const claudeNames = new Map<string, number>()
   const fullNames = new Map<string, number>()
   const fullShortAliases = new Map<string, number>()
