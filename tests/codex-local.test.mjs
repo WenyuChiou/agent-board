@@ -229,6 +229,37 @@ Object.defineProperty(performance, 'now', { configurable: true, value: () => ${n
 `)
   return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
 }
+// The environment of a recovery pass whose own limit never comes: a slow runner can use up its 1.8 s before the pass has applied
+// its events, which then wait for the next pass, as they should (#2858). Both clocks the limit reads stand still, not one of the
+// two (#2653). For a board nothing else holds for long: a pass that finds the lock taken waits until it is free.
+const noPassLimit = f => {
+  const preload = join(f.home, 'no-pass-limit.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const at = Date.now(), now = performance.now()
+Date.now = () => at
+Object.defineProperty(performance, 'now', { configurable: true, value: () => now })
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
+// The fixture for hooks that never run out of their own time. An agy hook has three seconds, two of them for the board script; one that
+// needs longer on a slow runner queues its event for the next hook, as it should (#2858). Here the clocks of a hook and of the board
+// script it starts stand still at the one moment the hook began (its launch's own stamp, where it has one), and the limit the hook
+// gives the board script is taken off that one call. What stays is the test's own limit on the whole command, and the 2.7 s a hook
+// that has started waits for its input, which the test writes as it starts the command. For a board nothing else holds, as above.
+const noHookLimit = f => {
+  const preload = join(f.home, 'no-hook-limit.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const child = require('node:child_process')
+const stamp = process.argv.indexOf('--hook-started') + 1, { spawnSync } = child
+const at = Number(process.env.TEST_HOOK_BEGAN ?? (stamp > 0 ? process.argv[stamp] : Date.now()))
+process.env.TEST_HOOK_BEGAN = String(at)
+Date.now = () => at
+Object.defineProperty(performance, 'timeOrigin', { configurable: true, value: at })
+Object.defineProperty(performance, 'now', { configurable: true, value: () => 0 })
+child.spawnSync = (file, args, options) => spawnSync(file, args, args.includes('--hook-deadline') && args[1] !== '--mailbox' && Number.isInteger(options.timeout) && options.timeout > 0 ? { ...options, timeout: undefined } : options)
+`)
+  return { ...f, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }
+}
 const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
 
 const hookFailure = result => JSON.stringify({ status: result.status, signal: result.signal, error: result.error && { code: result.error.code, message: result.error.message }, termination: result.termination, stdout: result.stdout, stderr: result.stderr })
@@ -1407,7 +1438,7 @@ test('a replayed hook event never claims a mailbox message', async () => mailbox
   f.seed()
   const pending = join(f.root, 'pending', '000000000000001-replay.json')
   f.save(pending, JSON.stringify({ version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session, now: new Date().toISOString(), at: Date.now(), isPrompt: false, isBoardPrompt: false, payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'replay-turn' } }))
-  const result = spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--recover-hooks'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  const result = spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--recover-hooks'], { cwd: f.home, env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(result.status, 0, result.stderr)
   assert.equal(JSON.parse(result.stdout).processed, 1)
   assert.equal(f.state().messages[0].status, 'queued')
@@ -5080,7 +5111,7 @@ test('a late Codex worker queues an ISO event time and recovery preserves it', t
   assert.equal(queued.at, at)
   assert.equal(queued.now, now)
   assert.ok(Number.isFinite(Date.parse(queued.now)))
-  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
   const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
   const saved = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
   assert.equal(saved.turn, 'late-iso-turn')
@@ -5103,7 +5134,7 @@ test('recovery derives the original event time for legacy raw entries without no
     argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {},
     payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'legacy-raw-turn' },
   }))
-  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
   const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
   const saved = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
   assert.equal(saved.turn, 'legacy-raw-turn')
@@ -10230,7 +10261,7 @@ test('a future queued Codex prompt cannot move the clock past a real chat reply'
     at: original.appliedAt, now: new Date(future).toISOString(), isPrompt: false, isBoardPrompt: false,
     payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'future-display-turn' },
   }))
-  const recovered = f.command(['--recover-hooks'])
+  const recovered = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(recovered.status, 0, recovered.stderr)
   assert.deepEqual(JSON.parse(recovered.stdout), { recoveryVersion: 1, processed: 2, pending: 0 })
   assert.deepEqual(sessionRecord(f, session), original)
@@ -14101,7 +14132,7 @@ test('#2044 a Grok or Hermes event queued while the board was busy files under i
     assert.equal(raw.status, 0, raw.stderr)
   }
   assert.equal(pendingFiles(f).filter(name => name.endsWith('.raw.json')).length, 2)
-  const recovered = f.command(['--recover-hooks'])
+  const recovered = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(recovered.status, 0, recovered.stderr)
   assert.deepEqual(pendingFiles(f), [])
   const text = readFileSync(f.progress, 'utf8')
@@ -14837,7 +14868,7 @@ const r2622Record = (f, agent, id) => JSON.parse(readFileSync(join(f.root, 'sess
 const r2622Shape = record => ({ state: record.state, steps: record.steps, asked: record.asked, askedRevision: record.askedRevision, events: record.events })
 const r2622RawFiles = f => pendingFiles(f).filter(name => name.endsWith('.raw.json'))
 const r2622Drain = f => {
-  const result = f.command(['--recover-hooks'])
+  const result = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), [])
 }
@@ -15070,7 +15101,7 @@ test('a second board on the same data root still queues and applies while the fi
   assert.equal(viaWorker.status, 0, hookFailure(viaWorker))
   assert.deepEqual(r2622Counts(f), { [f.progress]: 300, [resolve(other)]: 2 })
   unlinkSync(locked.marker)
-  const drained = r2622Board(f, other, ['--recover-hooks'])
+  const drained = r2622Board(f, other, ['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(drained.status, 0, drained.stderr)
   assert.deepEqual(r2622Counts(f), { [f.progress]: 300 })
   assert.deepEqual(Object.fromEntries(pendingFiles(f).map(name => [name, readFileSync(join(f.root, 'pending', name), 'utf8')])), first, 'the first board\'s copies are untouched')
@@ -16296,7 +16327,8 @@ test('Antigravity reports its own waiting question with the command bound by nat
     const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))[connector === 'connect' ? 'agent-board' : 'agent-board-local']
     const conversationId = 'synthetic-agy-question-session'
     const payload = { conversationId, session_id: 'synthetic-foreign-session', invocationNum: 0, transcriptPath: 'PRIVATE_TRANSCRIPT_DO_NOT_OPEN', prompt: 'PRIVATE_PROMPT', toolCall: { args: 'PRIVATE_TOOL' } }
-    const fire = event => fireCommand(f, hooks[event][0].command, JSON.stringify(payload))
+    const unlimited = noHookLimit(f)
+    const fire = event => fireCommand(unlimited, hooks[event][0].command, JSON.stringify(payload))
     const started = await fire('SessionStart')
     assert.equal(started.status, 0, hookFailure(started))
     const context = nativeReportContext(started, `${connector} ${lang}`, () => hookLog(f))
@@ -16313,7 +16345,7 @@ test('Antigravity reports its own waiting question with the command bound by nat
     const foreign = '<!-- auto session=abcdef12 agent=opencode state=waiting updated=2026-10-24T00:00:00Z -->\n### Foreign question\n- [?] Blue or green?\n<!-- /auto session=abcdef12 -->\n'
     f.save(progress, readFileSync(progress, 'utf8') + foreign)
     const steps = ['- [x] Synthetic first step', '- [x] Synthetic second step', '- [?] Blue or green?']
-    const report = await fireCommand(f, command, JSON.stringify({ title: 'Synthetic Antigravity question', project: 'Synthetic test', state: 'waiting', steps }))
+    const report = await fireCommand(unlimited, command, JSON.stringify({ title: 'Synthetic Antigravity question', project: 'Synthetic test', state: 'waiting', steps }))
     assert.equal(report.status, 0, hookFailure(report))
     const block = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex').slice(0, 8)
     assert.equal(JSON.parse(report.stdout).block, block)
@@ -16341,7 +16373,7 @@ test('antigravity: one synthetic agy turn reaches the board through the connecte
   const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))['agent-board']
   const conversationId = 'synthetic-agy-turn'
   for (const [event, [hook]] of Object.entries(hooks)) {
-    const result = await fireCommand(f, hook.command, JSON.stringify({ conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' }))
+    const result = await fireCommand(noHookLimit(f), hook.command, JSON.stringify({ conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' }))
     assert.equal(result.status, 0, `${event} ${hookFailure(result)}`)
     if (event === 'SessionStart') assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
     else assert.equal(result.stdout.trim(), '{}', event)
@@ -16416,7 +16448,7 @@ test('manual hook recovery drains a queued final Stop without waiting for stdin'
   assert.equal(source.payload.hook_event_name, 'Stop')
   unlinkSync(locked.marker)
   const isolated = ['--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes')]
-  const recovered = await nativeProcess(process.execPath, [f.script, ...isolated, '--recover-hooks'], f.env, '', callback => setTimeout(callback, 10000), stopNativeTree, { isInputOpen: true })
+  const recovered = await nativeProcess(process.execPath, [f.script, ...isolated, '--recover-hooks'], { ...f.env, ...noPassLimit(f) }, '', callback => setTimeout(callback, 10000), stopNativeTree, { isInputOpen: true })
   assert.equal(recovered.error, undefined, hookFailure(recovered))
   assert.equal(recovered.status, 0, hookFailure(recovered))
   assert.deepEqual(JSON.parse(recovered.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
@@ -16462,7 +16494,7 @@ test('manual hook recovery drops stale metadata and leaves other boards and mess
   const invoked = join(f.home, 'unexpected-model-send')
   const standIn = join(f.home, 'unexpected-model-send.cjs')
   f.save(standIn, `require('node:fs').writeFileSync(${JSON.stringify(invoked)}, 'invoked')\n`)
-  const result = f.command(['--recover-hooks', '--messages-dir', dirname(messages)], undefined, { AGENT_BOARD_CODEX: standIn })
+  const result = f.command(['--recover-hooks', '--messages-dir', dirname(messages)], undefined, { ...noPassLimit(f), AGENT_BOARD_CODEX: standIn })
   assert.equal(result.status, 0, result.stderr)
   // The result counts this selected board; a different board's queue remains below.
   assert.deepEqual(JSON.parse(result.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
@@ -16619,7 +16651,7 @@ const heldLockRecovery = async (f, slowStart) => {
     assert.equal(pendingFiles(f).length, 1)
     assert.equal(JSON.parse(readFileSync(recovery.record, 'utf8')).state, 'working')
     unlinkSync(locked.marker)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
     assert.deepEqual(pendingFiles(f), [])
@@ -16762,7 +16794,7 @@ test('automatic hook recovery keeps a young claim whose holder is alive, and a m
   // A pass that asks for the claim is told another holder has it.
   assert.equal(askRecoveryPass(f, { previous: 'a'.repeat(32), token: 'b'.repeat(32), created: Date.now() }).owned, false)
   assert.equal(readFileSync(recovery.lease, 'utf8'), claim)
-  const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+  const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
   assert.equal(manual.status, 0, manual.stderr)
   assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   assert.equal(readFileSync(recovery.lease, 'utf8'), claim, 'manual recovery does not take another live owner claim')
@@ -16861,7 +16893,7 @@ require('node:module').syncBuiltinESMExports()
     }
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED/)
     // Neither event was lost: a replay with a working helper applies both.
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 2, pending: 0 })
     assert.deepEqual(pendingFiles(f), [])
@@ -17366,7 +17398,7 @@ test('busy recovery passes wait longer before each retry, make at most three, an
     assert.equal(existsSync(recovery.lease), false)
     // Manual recovery stays possible.
     assert.equal(pendingFiles(f).length, 1)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   } finally { await stopRecoveryHelpers(probe) }
@@ -17399,7 +17431,7 @@ test('recovery passes that hold the board but replay nothing while an event is q
     assert.equal(existsSync(recovery.lease), false)
     assert.equal(pendingFiles(f).length, 1, 'the event stays queued')
     rmSync(locked.marker, { force: true })
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   } finally { await stopRecoveryHelpers(probe) }
@@ -17495,7 +17527,7 @@ test('a recovery job makes at most three passes, also when its third pass replay
     assert.equal(probe.starts().length, 1, 'its hook met the claim and started nothing')
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED\r?\n$/)
     assert.equal(existsSync(recovery.lease), false)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
     assert.ok(isRecoveryApplied(f, 'third-pass-late'))
@@ -18946,7 +18978,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} event st
   const deliver = () => delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   const unchanged = readFileSync(f.progress)
   const weak = deliver()
   assert.equal(weak.status, 0, weak.stderr)
@@ -18987,7 +19019,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} parentle
   const deliver = () => delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   const unchanged = readFileSync(f.progress, 'latin1')
   assert.equal(rollout(f, execSession, { source: 'exec' }), path)
   const proven = deliver()
@@ -19053,7 +19085,7 @@ test('a proof that names a parent keeps a line another writer adds while it with
       : delivery === 'direct'
         ? f.command(['--codex-event', '--hook-started', String(at)], payload, race)
         : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-          f.command(['--recover-hooks'], {}, race))
+          f.command(['--recover-hooks'], {}, { ...race, ...noPassLimit(f) }))
     assert.equal(proven.status, 0, `${delivery}: ${proven.stderr}`)
     // The other writer's line lands between the read and the replace; the withdrawal goes onto the fresh bytes (#2272).
     assert.ok(readFileSync(f.progress, 'utf8').endsWith(line), delivery)
@@ -19110,7 +19142,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} run proo
   const result = delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(sessionRecord(f, execSession), before)
   assert.deepEqual(readFileSync(f.progress), bytes)
