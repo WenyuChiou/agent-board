@@ -3403,10 +3403,10 @@ test('a saved checkbox press refuses after another card moves its twin lines (#1
   }
 })
 
-for (const ordering of ['lock', 'retry', 'readback', 'replacement', 'folded-visible', 'folded-lock', 'card-lock', 'card-readback', 'untitled-lock']) test('a checkbox keeps its original twin through the actual write boundary: ' + ordering, { timeout: 30_000 }, async () => {
+for (const ordering of ['lock', 'retry', 'readback', 'replacement', 'folded-visible', 'late-lock', 'card-lock', 'card-readback', 'untitled-lock']) test('a checkbox keeps its original twin through the actual write boundary: ' + ordering, { timeout: 30_000 }, async () => {
   const isLocked = ordering.endsWith('lock')
   const isCards = ordering.startsWith('card-')
-  const isLateNext = ordering === 'folded-lock'
+  const isLateNext = ordering === 'late-lock'
   const isFoldedVisible = ordering === 'folded-visible'
   const isUntitled = ordering === 'untitled-lock'
   const faults = mkdtempSync(join(tmpdir(), 'board-checkbox-write-'))
@@ -3477,7 +3477,7 @@ withLocalLock(${JSON.stringify(board.path + '.agent-board-lock')}, () => {
   const file = ${JSON.stringify(board.path)}
   const before = readFileSync(file, 'utf8')
   const at = before.lastIndexOf('### Twin steps')
-  const after = ordering === 'untitled-lock' ? before.replace('## Untitled project', '> Synthetic extra context\\n## Untitled project') : ordering === 'folded-lock' ? before.replace('- [ ] Check the sample\\n', '') : ordering === 'card-lock' ? before.slice(0, at) + before.slice(at).replace('### Twin steps\\n', '### Twin steps\\n> Changed selected card\\n') : before.replace('### Twin steps', '> Synthetic extra context\\n### Twin steps')
+  const after = ordering === 'untitled-lock' ? before.replace('## Untitled project', '> Synthetic extra context\\n## Untitled project') : ordering === 'late-lock' ? before.replace('- [ ] Check the sample\\n', '') : ordering === 'card-lock' ? before.slice(0, at) + before.slice(at).replace('### Twin steps\\n', '### Twin steps\\n> Changed selected card\\n') : before.replace('### Twin steps', '> Synthetic extra context\\n### Twin steps')
   writeFileSync(file, after)
 })
 `)
