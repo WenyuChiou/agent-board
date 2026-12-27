@@ -1637,9 +1637,9 @@ test('a native question lists its options as text and offers no reply box', asyn
     const cards = Object.fromEntries(byClass(dom.node('needs'), 'card').map(card => [byClass(card, 'q')[0].textContent, card]))
     const seen = Object.fromEntries(Object.entries(cards).map(([question, card]) => {
       // The page keeps the parts of another state in a block it marks as gone, and those of a folded card in an inert one.
-      const isHidden = node => node !== card && (node.inert === true || classList(node).includes('gone') || isHidden(node.parentNode))
+      const isHidden = node => Boolean(node) && (node.hidden === true || node.inert === true || classList(node).includes('gone') || isHidden(node.parentNode))
       const shown = () => nodesUnder(card).filter(node => !isHidden(node))
-      const listOf = nodes => nodes.filter(node => classList(node).includes('native-options')).flatMap(list => list.childNodes.map(node => [node.tag, node.childNodes.length, node.visibleText]))
+      const listOf = nodes => nodes.filter(node => classList(node.parentNode).includes('native-options')).map(node => [node.tag, node.childNodes.length, node.visibleText])
       const tags = byClass(byClass(card, 'c-line2')[0], 'c-meta').flatMap(meta => byClass(meta, 'route-pill')).filter(tag => !isHidden(tag)).map(tag => tag.textContent)
       assert.deepEqual(listOf(shown()), [], `${question}: folded`)
       byClass(card, 'q-toggle')[0].click()
@@ -1650,6 +1650,7 @@ test('a native question lists its options as text and offers no reply box', asyn
         listed: listOf(parts),
         // Every button but the two that open the card and its details.
         presses: parts.filter(node => node.tag === 'button' && !['q-toggle', 'card-detail-btn'].some(name => classList(node).includes(name))).map(node => node.textContent),
+        // Every field the card holds, also one not shown yet.
         boxes: nodesUnder(card).filter(node => ['textarea', 'input', 'select'].includes(node.tag)).length,
       }]
     }))
