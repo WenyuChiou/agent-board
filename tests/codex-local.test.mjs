@@ -1,4 +1,5 @@
 import { codexHomes } from './helpers/codex-env.mjs'
+import { placedIn, refuseFlush, watchPlaced } from './helpers/flushed-writes.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire, registerHooks } from 'node:module'
@@ -23728,4 +23729,29 @@ test('a progress link to the install lock is named as a conflict and leaves no l
   assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stderr)
   assert.equal(existsSync(lock), false)
   assert.equal(readlinkSync(board), lock)
+}))
+
+test('what setup writes is on the disk before it takes the place of the old file (#2771)', () => fixture(f => {
+  olderCodex(f)
+  f.save(f.skill, `${readFileSync(f.skill, 'utf8')}My own line\n`)
+  const log = join(f.home, 'placed.log')
+  const applied = withFs(f, 'watch.cjs', watchPlaced(log), () => f.install('--agent', 'codex', '--apply'))
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  const placed = placedIn(log, f.home)
+  // The board script, the hook program, Codex's settings, the skill's new copy, the list that names it and the record.
+  for (const file of [f.script, join(f.root, 'agent-board-hook.mjs'), f.hooks, `${f.skill}.new`, pendingListOf(f, 'codex'), join(f.root, 'install-codex.json')]) assert.ok(placed.files.includes(file), `${file} in ${placed.files.join(', ')}`)
+  assert.deepEqual(placed.unflushed, [])
+}))
+
+test('a disk that refuses to take a file leaves the old one, and the next setup finishes (#2771)', () => fixture(f => {
+  const state = olderCodex(f), old = readFileSync(f.script, 'utf8'), record = readFileSync(join(f.root, 'install-codex.json'), 'utf8')
+  const refused = withFs(f, 'refuse.cjs', refuseFlush('agent-board.mjs.'), () => f.install('--agent', 'codex', '--apply'))
+  assert.notEqual(refused.status, 0, refused.stdout)
+  assert.match(refused.stderr, /reported an input or output error during setup; check the disk and run the command again/)
+  assert.equal(readFileSync(f.script, 'utf8'), old)
+  assert.equal(readFileSync(join(f.root, 'install-codex.json'), 'utf8'), record)
+  assert.deepEqual(readdirSync(f.root).filter(name => name.endsWith('.tmp')), [])
+  const next = f.install('--agent', 'codex', '--apply')
+  assert.equal(next.status, 0, next.stderr + next.stdout)
+  assert.equal(readFileSync(f.script, 'utf8'), state.wanted.script)
 }))
