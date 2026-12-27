@@ -3461,6 +3461,28 @@ test('a version-check switch answer that is cut off shows the failure and leaves
   assert.equal(dom.node('settings-result').textContent, EN.versionSwitchFailed)
 })
 
+test('an approvals switch answer that is cut off shows the failure, leaves the switch as it was and reads the board again (#2613)', async () => {
+  for (const isOff of [false, true]) {
+    let reads = 0
+    const dom = await approvalPageDom({
+      html: servePage(EN, 'synthetic', false),
+      approvals: isOff ? { cards: [], isOff, note: EN.approvalSwitchedOff } : undefined,
+      boardAnswer: () => { reads += 1 },
+      // The board answered 200 and the page could not read the body: it has no way to know what was switched.
+      post: req => ({ ok: true, status: 200, json: async () => { if (req.path === '/api/approvals/switch') throw new Error('cut off'); return {} } }),
+    })
+    const toggle = dom.node('settings-approvals-toggle'), shown = String(!isOff)
+    assert.equal(toggle.getAttribute('aria-checked'), shown)
+    const before = reads
+    toggle.click()
+    for (let turn = 0; turn < 10; turn += 1) await new Promise(done => setImmediate(done))
+    assert.deepEqual(dom.requests.filter(req => req.path === '/api/approvals/switch').map(req => req.body), [{ enabled: isOff }])
+    assert.equal(dom.node('settings-result').textContent, EN.approvalSwitchFailed)
+    assert.equal(toggle.getAttribute('aria-checked'), shown, 'the switch still shows what it showed')
+    assert.equal(reads, before + 1, 'the page asks the board what it holds')
+  }
+})
+
 test('a switch in Settings keeps the keyboard while its press is under way, and a second press then sends nothing (#2683)', async () => {
   for (const [id, path] of [['settings-approvals-toggle', '/api/approvals/switch'], ['settings-version-check-toggle', '/api/version-check/switch']]) {
     let answer

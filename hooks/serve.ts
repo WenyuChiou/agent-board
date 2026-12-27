@@ -5436,8 +5436,10 @@ const PAGE_SCRIPT = String.raw`
     var nextEnabled = isApprovalsOff;
     isApprovalsSwitching = true;
     call('/api/approvals/switch', { enabled: nextEnabled }).then(function (data) {
-      if (!data.ok) { settingsSay(data.note || w('approvalSwitchFailed'), true); return; }
-      approvalsSwitchShown({ isOff: Boolean(data.isOff), isLockdown: false });
+      // A 200 whose body could not be read has no isOff: the page does not know what was switched, so it says it failed and
+      // asks the board (#2613).
+      if (!data.ok || typeof data.isOff !== 'boolean') { settingsSay(data.note || w('approvalSwitchFailed'), true); refresh(true); return; }
+      approvalsSwitchShown({ isOff: data.isOff, isLockdown: false });
       settingsSay(data.note || w('settingsChanged', w('settingsApprovals'), w(data.isOff ? 'settingsOff' : 'settingsOn')));
       refresh(true);
     }, function () { settingsSay(w('approvalSwitchFailed'), true); }).finally(function () {
