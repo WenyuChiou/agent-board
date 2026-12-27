@@ -23584,7 +23584,10 @@ test('setup names a progress file that is a link to nothing and writes nothing (
     const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
     assert.notEqual(result.status, 0, result.stdout)
     assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
-    assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stdout + result.stderr)
+    const plan = JSON.parse(result.stdout)
+    assert.deepEqual(plan.conflicts, [board], result.stdout + result.stderr)
+    // The file it cannot make is not among the files it says it would write.
+    assert.deepEqual(plan.changes.filter(change => change.file === board), [])
     assert.deepEqual(everything(f), before)
   }
   // With the link out of the way, the same command sets up and makes the file.
