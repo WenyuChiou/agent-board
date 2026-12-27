@@ -28,6 +28,9 @@ const { shownMessages } = await import('../hooks/queued-store.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { startServer } = await import('../scripts/board-serve.ts')
+const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
+const { buildView } = await import('../hooks/view.ts')
 const appReceiver = await import('../scripts/codex-app-receiver.ts')
 const { isDaemonsThread, startCodexAppReceiver } = appReceiver
 const { startCodexReceiver } = await import('../scripts/codex-receiver.mjs')
@@ -1224,23 +1227,60 @@ test('codex-cli-ended: a row the receiver would skip shows no promise and refuse
   })
 })
 
-test('codex-cli-ended: a second answer to the same question reads that the first one runs in the background (#2489)', () => withStore(async f => {
-  const t = Date.now()
-  candidate(f.world)
-  const r = receiver(f.world)
-  await r.app.tick()
-  const conn = f.register(r.client.attached.get(THREAD).options.surface, t)
-  const first = f.send(conn, 'AB-END-FIRST', t, 'synthetic-q1')
-  let refused
-  try { f.send(conn, 'AB-END-SECOND', t + 1, 'synthetic-q1') } catch (error) { refused = error }
-  assert.equal(refused?.message, 'ANSWER_OPEN')
-  // The page that was second shows the first answer's status line in the words that the first page showed.
-  for (const strings of [EN, ZH_TW, ZH_CN]) {
-    const line = messageStatus(refused.receipt, t + 1, strings).line
-    assert.ok(line.includes(strings.statusWhenBackground), line)
-    assert.equal(line, messageStatus(first, t + 1, strings).line)
-  }
-}))
+// The view as the page server's board builds it: each question carries its id in the question ledger.
+const observedView = (world, s) => {
+  const projects = parseProgress(world.read()), now = Date.now()
+  return buildView(projects, [], null, now, 0, {}, s, [], {}, observeQuestions(emptyQuestions(), projects, null, [], now).ledger)
+}
+
+test('codex-cli-ended: a second page that answers the same question reads the status line of the first answer (#2489)', async t => {
+  let late = 0
+  const now = Date.now
+  t.mock.method(Date, 'now', () => now() + late)
+  for (const [lang, s] of LANGUAGES) await withWorld(async world => {
+    late = 0
+    world.row(THREAD, 'waiting', { steps: '- [?] Teal or blue?' })
+    world.history(THREAD)
+    const board = await new Promise((resolve, reject) => {
+      startServer({
+        port: 0, messagesDirectory: join(world.dir, 'messages'), routes: ROUTES, s, ping: {}, idleMs: 0, view: () => observedView(world, s),
+        pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000, paste: () => ({ isAdded: false, note: '' }), failure: () => null,
+        onReady: url => { resolve(new URL(url)); return true }, onStop: () => reject(new Error('stopped before ready')),
+      })
+    })
+    const call = async (path, body) => {
+      const headers = { 'x-board-token': board.searchParams.get('t'), 'content-type': 'application/json' }
+      const response = await fetch(new URL(path, board.origin), body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) })
+      return { status: response.status, json: await response.json() }
+    }
+    try {
+      const asReceiver = async (action, body) => {
+        const { status, json } = await call(`/api/messages/${action}`, body)
+        assert.equal(status, 200, `${action}: ${JSON.stringify(json)}`)
+        return json
+      }
+      const { id: connection, secret } = await asReceiver('register', { agent: 'codex', session: THREAD, surface: CLI, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })
+      const askOf = async () => (await call('/api/board')).json.model.asks[0]
+      const ask = await askOf()
+      const press = async id => {
+        const { status, json } = await call('/api/act', { key: ask.key, type: 'message', id, text: 'Teal', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
+        return { status, note: json.note, id: json.receipt?.id }
+      }
+      const refused = async () => ({ status: 409, note: s.statusAnswerOpen((await askOf()).receipt.shown.line), id: 'AB-END-FIRST' })
+      const first = await press('AB-END-FIRST')
+      assert.equal(first.status, 200)
+      assert.ok(first.note.includes(s.statusWhenBackground), first.note)
+      assert.deepEqual(await press('AB-END-SECOND'), { status: 409, note: s.statusAnswerOpen(first.note), id: 'AB-END-FIRST' }, `${lang}: queued`)
+      const { messages: [{ id, nonce }] } = await asReceiver('poll', { connection, secret, turn: 'session', receive: true })
+      await asReceiver('receipt', { connection, secret, id, nonce, status: 'starting' })
+      // The resumed turn goes on and its receiver keeps polling: the card says that it runs, and so does the refusal.
+      for (late = 10_000; late < 40_000; late += 10_000) await asReceiver('poll', { connection, secret, turn: 'session', receive: false })
+      const running = await refused()
+      assert.ok(running.note.includes(s.statusResumeRunning), running.note)
+      assert.deepEqual(await press('AB-END-THIRD'), running, `${lang}: running`)
+    } finally { await call('/api/close', {}) }
+  })
+})
 
 test('codex-cli-ended: the CLI and agent send view match the card for an ended row', () => withStore(async f => {
   const t = Date.now()

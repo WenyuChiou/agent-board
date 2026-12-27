@@ -4349,7 +4349,7 @@ export const LINES = [
 "      }",
 "      if (url.pathname === \"/api/act\") {",
 "        const state = isLan ? undefined : messaging.snapshot(Date.now());",
-"        const statusNote = (receipt) => (\"status\" in receipt) ? messageStatus(receipt, Date.now(), o.s)?.line ?? \"\" : o.s.messagesFailed;",
+"        const statusNote = (receipt) => (\"status\" in receipt) ? receiptStatus(receipt, Date.now(), o.s)?.line ?? \"\" : o.s.messagesFailed;",
 "        const sendMessage = (input, agent) => {",
 "          try {",
 "            const receipt = messaging.act(\"send\", input, Date.now(), undefined, isStopping);",

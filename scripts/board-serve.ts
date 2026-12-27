@@ -29,7 +29,8 @@ import { boardVersion } from '../hooks/board-version'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
-import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
+import { nextStatusDeadline } from '../hooks/message-status'
+import { receiptStatus } from '../hooks/receipt-view'
 import { folderAt, watchBoard } from './board-watch'
 import { IDLE_RETRY_MS, idleStep } from './board-idle'
 import type { IdleWatch } from './board-idle'
@@ -1909,7 +1910,7 @@ export const startServer = (o: ServeOptions): void => {
         // A message sent, and what came of it, in the one status line the terminal board and --json read from its stored
         // receipt, the same words for every agent and route (#1843, B4).
         const statusNote = (receipt: ReturnType<typeof messaging.act>): string =>
-          'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
+          'status' in receipt ? receiptStatus(receipt as Parameters<typeof receiptStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
             const receipt = messaging.act('send', input, Date.now(), undefined, isStopping)
