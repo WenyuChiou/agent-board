@@ -25,8 +25,11 @@ const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
 const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
 const { enrollMailbox } = await import('../hooks/hook-messages.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
+const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { buildView } = await import('../hooks/view.ts')
+const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { startServer } = await import('../scripts/board-serve.ts')
 
 const NOW = Date.parse('2026-10-20T12:00:00Z')
 const MIN = 60_000
@@ -933,4 +936,191 @@ test('a sole idle Done row of a Claude session that no live route reaches offers
   assert.equal(card.canSend, undefined)
   const action = serveAction(boardItems(view, [], true, false, true), { key: card.key, type: 'message', text: 'Next: use green', session, asked: '', fp: card.fp, connection: '', turn: '' }, EN, false, [], true)
   assert.equal(action.type, 'refuse')
+})
+
+test('an idle Codex Done row reads idle, and takes a peer message, when another Codex session shares its eight-character prefix (#2668)', () => {
+  const first = '00000000-0000-0000-0000-000000000001'
+  const second = '00000000-0000-0000-0000-000000000002'
+  const source = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, resume: first, dir: '/work/demo', title: 'Codex finished', steps: doneSteps })
+    + block({ project: 'other', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, resume: second, dir: '/work/other', title: 'Codex working', steps: ['- [x] Read', '- [ ] Count the lines'] })
+  let activeView = doneViewOf(source, []).view
+  assert.equal(sessionState(activeView, 'codex', first), 'idle')
+  assert.equal(sessionState(activeView, 'codex', second), 'working')
+
+  const dir = mkdtempSync(join(tmpdir(), 'board-2668-'))
+  const messaging = createMessaging(dir, false, { stateOfSession: (agent, one) => sessionState(activeView, agent, one), routes: RECEIVER_ROUTES })
+  try {
+    messaging.act('register', { agent: 'codex', session: first, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session' }, NOW)
+    messaging.act('register', { agent: 'codex', session: second, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session' }, NOW)
+
+    const queued = messaging.act('peer-send', { agent: 'codex', session: first, text: 'Next check', id: 'AB-2668-OK', from: 'claude:c2668001', crossProject: true }, NOW)
+    assert.equal(queued.status, 'queued')
+
+    assert.throws(
+      () => messaging.act('peer-send', { agent: 'codex', session: second, text: 'Busy check', id: 'AB-2668-BUSY', from: 'claude:c2668001', crossProject: true }, NOW),
+      error => error.message === 'NO_RECORDED_ROUTE',
+    )
+
+    // A block naming the session only by the eight-character short id still makes the Done row ambiguous.
+    const ambiguousSource = source + block({ project: 'short', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, title: 'Short id only', steps: ['- [x] Read', '- [ ] Count'] })
+    activeView = doneViewOf(ambiguousSource, []).view
+    assert.equal(sessionState(activeView, 'codex', first), undefined)
+    assert.throws(
+      () => messaging.act('peer-send', { agent: 'codex', session: first, text: 'Ambiguous check', id: 'AB-2668-SHORT', from: 'claude:c2668001', crossProject: true }, NOW),
+      error => error.message === 'NO_RECORDED_ROUTE' && error.decision?.reason === 'STATE_UNKNOWN',
+    )
+
+    // A short-id-only Done block beside a full-id block sharing that prefix also stays ambiguous.
+    const shortDoneSource = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, title: 'Short id done', steps: doneSteps })
+      + block({ project: 'other', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, resume: second, dir: '/work/other', title: 'Full id working', steps: ['- [x] Read', '- [ ] Count the lines'] })
+    activeView = doneViewOf(shortDoneSource, []).view
+    assert.equal(sessionState(activeView, 'codex', '00000000'), undefined)
+
+    // Two Done blocks sharing the exact same full resume id remain ambiguous.
+    const twinSource = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, resume: first, dir: '/work/demo', title: 'Twin one', steps: doneSteps })
+      + block({ project: 'twin', agent: 'codex', session: '00000000', state: 'waiting', ageMin: 1, resume: first, dir: '/work/demo', title: 'Twin two', steps: doneSteps })
+    activeView = doneViewOf(twinSource, []).view
+    assert.equal(sessionState(activeView, 'codex', first), undefined)
+    assert.throws(
+      () => messaging.act('peer-send', { agent: 'codex', session: first, text: 'Twin check', id: 'AB-2668-TWIN', from: 'claude:c2668001', crossProject: true }, NOW),
+      error => error.message === 'NO_RECORDED_ROUTE' && error.decision?.reason === 'STATE_UNKNOWN',
+    )
+  } finally {
+    messaging.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('a Done row whose full id is the block id of another session keeps its state unknown (#2668)', () => {
+  const alpha = { project: 'alpha', agent: 'openclaw', session: '11111111', resume: 'deadbeef', state: 'waiting', ageMin: 2, title: 'Alpha finished', steps: doneSteps }
+  const beta = { project: 'beta', agent: 'openclaw', session: 'deadbeef', resume: 'another-session', state: 'ended', ageMin: 1, title: 'Beta finished', steps: doneSteps }
+  for (const blocks of [[alpha, beta], [beta, alpha]]) {
+    const { view } = doneViewOf(blocks.map(block).join(''), [])
+    assert.equal(sessionState(view, 'openclaw', 'deadbeef'), undefined)
+  }
+  // Alone, Alpha is the only one with that id, also when its block id says the same.
+  for (const session of ['11111111', 'deadbeef']) assert.equal(sessionState(doneViewOf(block({ ...alpha, session }), []).view, 'openclaw', 'deadbeef'), 'idle')
+  // A block id longer than eight characters is a full id: one that is only its start names another session.
+  const long = { ...alpha, session: 'deadbeef-1', resume: undefined }, short = { ...beta, resume: undefined }
+  assert.equal(sessionState(doneViewOf(block(long) + block(short), []).view, 'openclaw', 'deadbeef-1'), 'idle')
+})
+
+test('pressing Send on an eligible Done row through the page server delivers to the live connection and refuses an ineligible Done row (#2669)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-2669-'))
+  const messages = mkdtempSync(join(dir, 'messages-'))
+  const nowBlock = (options) => {
+    const stamp = new Date(Date.now() - 2 * MIN).toISOString()
+    return block(options).replace(/updated=[^\s]+/, `updated=${stamp}`)
+  }
+  const source = nowBlock({ agent: 'claude', session: 'c2669001', state: 'waiting', title: 'Waiting work done', steps: doneSteps })
+    + nowBlock({ project: 'unreached', agent: 'claude', session: 'c2669002', state: 'waiting', title: 'No live connection', steps: doneSteps })
+    + nowBlock({ project: 'busy', agent: 'claude', session: 'c2669003', state: 'waiting', title: 'Shared with live work', steps: doneSteps })
+    + nowBlock({ project: 'busy-live', agent: 'claude', session: 'c2669003', state: 'working', title: 'Still working', steps: ['- [x] Read', '- [ ] Write'] })
+  let stopped
+  let call
+  const isStopped = new Promise(ok => { stopped = ok })
+  try {
+    const address = await new Promise((resolve, reject) => startServer({
+      port: 0,
+      messagesDirectory: messages,
+      routes: RECEIVER_ROUTES,
+      s: EN,
+      ping: {},
+      addressFile: join(messages, 'address.json'),
+      view: () => buildView(parseProgress(source), [], null, Date.now(), 0, {}, EN),
+      pending: () => [],
+      act: () => '',
+      tidy: () => '',
+      clean: () => '',
+      sweep: () => {},
+      sweepMs: 60_000,
+      paste: () => ({ isAdded: false, note: '' }),
+      failure: () => null,
+      idleMs: 0,
+      open: async () => true,
+      journal: () => undefined,
+      onReady: url => { resolve(url); return true },
+      onListenError: reject,
+      onStop: () => stopped(),
+    }))
+    const url = new URL(address)
+    call = async (path, body) => {
+      const response = await fetch(new URL(path, url.origin), {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          'x-board-token': url.searchParams.get('t'),
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      return { status: response.status, body: await response.json() }
+    }
+    const reg1 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669001', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    const reg3 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669003', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    assert.ok(reg1.id && reg3.id)
+
+    const board = (await call('/api/board?shelves=all')).body
+    const eligible = board.model.finished.find(card => card.title === 'Waiting work done')
+    const unconnected = board.model.finished.find(card => card.title === 'No live connection')
+    const shared = board.model.finished.find(card => card.title === 'Shared with live work')
+    assert.ok(eligible && unconnected && shared)
+    assert.equal(eligible.send, 'connected')
+    assert.equal(eligible.canSend, true)
+    assert.equal(unconnected.send, undefined)
+    assert.equal(shared.send, undefined)
+
+    const sent = await call('/api/act', {
+      key: eligible.key,
+      type: 'message',
+      id: 'AB-2669-SEND',
+      text: 'Run the smoke check',
+      session: eligible.session,
+      asked: '',
+      fp: eligible.fp,
+      connection: eligible.delivery.id,
+      turn: eligible.delivery.turn,
+    })
+    assert.equal(sent.status, 200)
+
+    const polled = await call('/api/messages/poll', { connection: reg1.id, secret: reg1.secret, turn: 'session', receive: true })
+    assert.equal(polled.status, 200)
+    assert.equal(polled.body.messages.length, 1)
+    assert.equal(polled.body.messages[0].id, 'AB-2669-SEND')
+    assert.equal(polled.body.messages[0].text, 'Run the smoke check')
+
+    const refusedUnconnected = await call('/api/act', {
+      key: unconnected.key,
+      type: 'message',
+      id: 'AB-2669-NO-CONN',
+      text: 'Should be refused',
+      session: 'c2669002',
+      asked: '',
+      fp: unconnected.fp,
+      connection: 'missing-connection',
+      turn: 'session',
+    })
+    assert.equal(refusedUnconnected.status, 409)
+
+    const refusedShared = await call('/api/act', {
+      key: shared.key,
+      type: 'message',
+      id: 'AB-2669-SHARED',
+      text: 'Should also be refused',
+      session: 'c2669003',
+      asked: '',
+      fp: shared.fp,
+      connection: reg3.id,
+      turn: 'session',
+    })
+    assert.equal(refusedShared.status, 409)
+
+    const after = (await call('/api/board')).body
+    assert.deepEqual(after.messaging.messages.map(one => one.id), ['AB-2669-SEND'])
+  } finally {
+    if (call !== undefined) {
+      const { status } = await call('/api/close', {}).catch(() => ({ status: 0 }))
+      if (status === 200) await isStopped
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
 })
