@@ -243,8 +243,9 @@ Object.defineProperty(performance, 'now', { configurable: true, value: () => now
 }
 // The fixture for hooks that never run out of their own time. An agy hook has three seconds, two of them for the board script; one that
 // needs longer on a slow runner queues its event for the next hook, as it should (#2858). Here the clocks of a hook and of the board
-// script it starts stand still at the one moment the hook began (its launch's own stamp, where it has one), and nothing ends the
-// script early. The test's own limit on the whole command stays. For a board nothing else holds, as above.
+// script it starts stand still at the one moment the hook began (its launch's own stamp, where it has one), and the limit the hook
+// gives the board script is taken off that one call. What stays is the test's own limit on the whole command, and the 2.7 s a hook
+// that has started waits for its input, which the test writes as it starts the command. For a board nothing else holds, as above.
 const noHookLimit = f => {
   const preload = join(f.home, 'no-hook-limit.cjs')
   f.save(preload, `const { performance } = require('node:perf_hooks')
@@ -255,7 +256,7 @@ process.env.TEST_HOOK_BEGAN = String(at)
 Date.now = () => at
 Object.defineProperty(performance, 'timeOrigin', { configurable: true, value: at })
 Object.defineProperty(performance, 'now', { configurable: true, value: () => 0 })
-child.spawnSync = (file, args, options) => spawnSync(file, args, { ...options, timeout: undefined })
+child.spawnSync = (file, args, options) => spawnSync(file, args, args.includes('--hook-deadline') && options.timeout > 0 ? { ...options, timeout: undefined } : options)
 `)
   return { ...f, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }
 }
