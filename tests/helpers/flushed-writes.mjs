@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 
 // Lines for a preload that has `fs` in hand: they write down each file that a program puts at its place, or writes there at
 // once, and whether its text had been flushed to the disk by then. A power cut cannot be made in a test; a file that was not
@@ -19,9 +19,11 @@ const placing = place => (from, to) => { place(from, to); log(to, flushed.has(St
 fs.renameSync = placing(renameSync)
 fs.linkSync = placing(linkSync)
 `
-// What such a run put in place under `home`: every file, and those of them that were not on the disk yet.
+// What such a run put in place under `home`: every file, and those of them that were not on the disk yet. A program may name a
+// file by the real path of `home` (on macOS the folder for temporary files is a link).
 export const placedIn = (log, home) => {
-  const all = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(([file]) => file.startsWith(home))
+  const real = realpathSync(home), named = file => file.startsWith(real) ? home + file.slice(real.length) : file
+  const all = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)).map(([file, isFlushed]) => [named(file), isFlushed]).filter(([file]) => file.startsWith(home))
   return { files: [...new Set(all.map(([file]) => file))], unflushed: [...new Set(all.filter(([, isFlushed]) => !isFlushed).map(([file]) => file))] }
 }
 
