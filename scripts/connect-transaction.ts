@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Lang, Strings } from '../hooks/i18n'
@@ -68,13 +68,32 @@ export const readMaybe = (file: string): string | null => {
   try { return readLocal(file) } catch { return null }
 }
 const fingerprint = (file: string): string | null => existsSync(file) ? hash(readLocal(file)) : null
-const atomic = (file: string, text: string): void => {
+// A new file, on the disk before anything counts on it: a hard stop of the computer then leaves no file of zeros (#2771).
+// What has its name already stays ('wx'), and a file that could not be written whole is taken away again.
+const writeNew = (file: string, text: string, mode: number): void => {
+  const fd = openSync(file, 'wx', mode)
+  try {
+    try { writeFileSync(fd, text); fsyncSync(fd) } finally { closeSync(fd) }
+  } catch (error) {
+    // What went wrong first is what the person is told, also when this file cannot be taken away. On Windows a link to a
+    // missing folder opens too, as that folder: the link is not ours to take away.
+    try { if (lstatSync(file).isFile()) unlinkSync(file) } catch { /* the first error is thrown below */ }
+    throw error
+  }
+}
+// `current` says whether the file is still the one this text was made from. It is asked last, right before the rename.
+const atomic = (file: string, text: string, current: () => boolean = () => true): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`
   const mode = existsSync(file) ? statSync(file).mode & 0o777 : 0o600
-  const fd = openSync(temporary, 'wx', mode)
-  try { writeFileSync(fd, text) } finally { closeSync(fd) }
-  try { renameSync(temporary, file) } finally { if (existsSync(temporary)) unlinkSync(temporary) }
+  writeNew(temporary, text, mode)
+  try {
+    if (!current()) throw new Error('INSTALL_CHANGED')
+    renameSync(temporary, file)
+  } catch (error) {
+    try { unlinkSync(temporary) } catch { /* the first error is thrown below */ }
+    throw error
+  }
 }
 
 export class ConnectTransaction {
@@ -191,7 +210,7 @@ export class ConnectTransaction {
     try {
       if (fingerprint(file) !== before) throw new Error('INSTALL_CHANGED')
       if (text === null) { if (existsSync(file)) unlinkSync(file) }
-      else atomic(file, text)
+      else atomic(file, text, () => fingerprint(file) === before)
       if (fingerprint(file) !== pending.step.after) throw new Error('RECOVERY_CONFLICT')
     } catch (error) {
       this.recoverStep()
@@ -475,7 +494,8 @@ export const legacyConnect = async (value: unknown, bundle: string): Promise<{ s
       transaction.save()
     } else if (!existsSync(transaction.file)) transaction.save()
     const authority = join(installControlRoot(request.home), 'legacy-connect-authority')
-    if (!existsSync(authority)) writeFileSync(authority, '1\n', { flag: 'wx', mode: 0o600 })
+    // One of zeros would stop every later connect (#2771).
+    if (!existsSync(authority)) writeNew(authority, '1\n', 0o600)
     if (request.mode === 'status') {
       const hasSetup = state.setup !== undefined || setup.problems.length > 0 || setup.agents.length > 0
       return { state: { ...state, ...(hasSetup ? { setup } : {}) }, result: null }

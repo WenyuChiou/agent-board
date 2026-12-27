@@ -439,8 +439,9 @@ const isYamlMapping = (text: string): boolean => {
 // and fails when the name is taken, and setup then stops as busy. Where a link is refused for any other reason, as on a
 // disk with no hard links, setup checks again before falling back to a rename. A file that lands between that check
 // and the rename can be written over, a stated limit.
-// `isFlushed` is for progress.md and its journal, which nothing can make again: the text reaches the disk before it takes
-// the old file's place, so a hard stop of the computer leaves the old board or the new one, never a file of zeros (#2771).
+// `isFlushed` is for progress.md and its journal, which nothing can make again, and for what setup writes, its programs and
+// the settings of the person's agents: the text reaches the disk before it takes the old file's place, so a hard stop of the
+// computer leaves the old file or the new one, never a file of zeros (#2771).
 const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false, isFlushed = false): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
@@ -874,7 +875,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // Last line of defence: whatever the plan, a path holding bytes that are not valid UTF-8 is not written over (#1607).
     if (now.bytes !== null && !isPlain(now.bytes)) throw new Error('INSTALL_CHANGED')
     if (isOurs(target, now, text)) return
-    atomic(target, text, () => unchanged(file, text), true, target.endsWith('.new') && (before.get(file) ?? NO_PATH).kind === 'none')
+    atomic(target, text, () => unchanged(file, text), true, target.endsWith('.new') && (before.get(file) ?? NO_PATH).kind === 'none', true)
     written(target, text)
     const real = realOf(target)
     if (real !== null) ours.add(real)
@@ -3035,7 +3036,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (!isHolding(take(list), pendingText)) return
       const kept = copies.filter(one => realName(one.beside) !== realName(file))
       if (!kept.length && initial(list) === null) unlinkSync(list)
-      else atomic(list, pendingWith(kept), () => { if (!isHolding(take(list), pendingText)) throw new Error('INSTALL_CHANGED') })
+      else atomic(list, pendingWith(kept), () => { if (!isHolding(take(list), pendingText)) throw new Error('INSTALL_CHANGED') }, false, false, true)
     }
     for (const change of changes) {
       if (change.file === manifestFile || removedDirs.has(change.file)) continue
