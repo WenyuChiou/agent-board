@@ -355,7 +355,7 @@ test('open rows of one project say which folder or pull request each is, and a p
         assert.equal(await long.locator('.row-btn').getAttribute('aria-expanded'), 'true', `${where} ${title}: open`)
         const names = await long.locator('.r-meta').evaluate(meta => ['.r-proj', '.r-place'].map(selector => {
           const name = meta.querySelector(selector), box = name.getBoundingClientRect(), range = document.createRange(); range.selectNodeContents(name)
-          return { isWhole: box.width > 0 && range.getBoundingClientRect().right <= box.right + 0.01, lines: new Set([...range.getClientRects()].map(one => Math.round(one.top))).size }
+          return { isWhole: name.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && box.width > 0 && range.getBoundingClientRect().right <= box.right + 0.01, lines: new Set([...range.getClientRects()].map(one => Math.round(one.top))).size }
         }))
         assert.ok(names.every(one => one.isWhole), `${where} ${title}: both names are there and whole, ${JSON.stringify(names)}`)
         assert.ok(names[0].lines === 1 && names[1].lines <= 2, `${where} ${title}: ${JSON.stringify(names)}`)
