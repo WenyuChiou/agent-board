@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
@@ -229,4 +230,19 @@ test('with a program that is not there every file is tried and the run fails (#1
     return result
   }, ''), 1)
   assert.deepEqual(results.sort(), files.map(file => [file, 'exit 1', true]))
+})
+
+test('when nobody reads the output any more, the files that did not start are named and the run fails (#1428)', async () => {
+  const files = 'abcdefgh'.split('').map(name => `tests/${name}.test.ts`)
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `import { main } from ${JSON.stringify(new URL('../scripts/plugin-tests.mjs', import.meta.url).href)}
+process.exitCode = await main(${JSON.stringify(files)}, async file => {
+  await new Promise(resolve => setTimeout(resolve, 200))
+  return { code: 0, output: 'claude-plugin-test-report ' + JSON.stringify({ file, results: [${JSON.stringify(pass)}] }) + '\\n' }
+}, '')`], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let said = ''
+  child.stderr.setEncoding('utf8').on('data', text => { said += text })
+  child.stdout.once('data', () => child.stdout.destroy())
+  assert.equal(await new Promise(resolve => child.on('close', resolve)), 1, said)
+  assert.match(said, /^plugin-tests: the output was closed \(\w+\), so these files did not run: .*tests\/h\.test\.ts$/m)
+  assert.doesNotMatch(said, /Unhandled/)
 })

@@ -87,12 +87,13 @@ export const listTestFiles = (root = '.', dir = '', unread) => {
   return found.sort()
 }
 
-// Runs `run(file)` for each file with at most `limit` in flight; `onDone(file, result)` fires as each finishes.
-export const runPool = async (files, run, { limit = AT_ONCE, onDone = () => {} } = {}) => {
+// Runs `run(file)` for each file with at most `limit` in flight; `onDone(file, result)` fires as each finishes. Once
+// `isStopped()` is true no further file starts.
+export const runPool = async (files, run, { limit = AT_ONCE, onDone = () => {}, isStopped = () => false } = {}) => {
   const results = []
   let next = 0
   const worker = async () => {
-    while (next < files.length) {
+    while (next < files.length && !isStopped()) {
       const file = files[next++]
       const result = await run(file)
       results.push({ file, ...result })
@@ -176,12 +177,23 @@ export const main = async (argv = process.argv.slice(2), run = runChild, part = 
     return 1
   }
   const started = Date.now()
+  // Nobody reads the output any more, so a file that starts now would pass or fail unseen (#1428).
+  let closed = null
+  const onClosed = error => { closed ??= error.code ?? error.message }
+  process.stdout.on('error', onClosed)
   const results = await runPool(files, run, {
+    isStopped: () => closed !== null,
     onDone: (file, result) => {
       const reason = failureReason(file, result)
       process.stdout.write(`${result.output.endsWith('\n') ? result.output : `${result.output}\n`}${reason ? `plugin-tests: FAILED ${file} (${reason})\n` : ''}`)
     },
   })
+  const ran = new Set(results.map(result => result.file))
+  if (closed !== null) {
+    console.error(`plugin-tests: the output was closed (${closed}), so these files did not run: ${files.filter(file => !ran.has(file)).join(', ') || 'none'}`)
+    return 1
+  }
+  process.stdout.off('error', onClosed)
   const failed = results.filter(result => failureReason(result.file, result) !== null)
   const label = parsedPart.total > 1 ? `plugin-tests (part ${parsedPart.index}/${parsedPart.total})` : 'plugin-tests'
   console.log(`${label}: ${results.length - failed.length}/${results.length} files passed, ${AT_ONCE} at a time, ${((Date.now() - started) / 1000).toFixed(1)} s${failed.length ? `; failed: ${failed.map(r => r.file).join(', ')}` : ''}`)
