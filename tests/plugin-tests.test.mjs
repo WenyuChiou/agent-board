@@ -232,17 +232,28 @@ test('with a program that is not there every file is tried and the run fails (#1
   assert.deepEqual(results.sort(), files.map(file => [file, 'exit 1', true]))
 })
 
-test('when nobody reads the output any more, the files that did not start are named and the run fails (#1428)', async () => {
-  const files = 'abcdefgh'.split('').map(name => `tests/${name}.test.ts`)
-  const child = spawn(process.execPath, ['--input-type=module', '-e', `import { main } from ${JSON.stringify(new URL('../scripts/plugin-tests.mjs', import.meta.url).href)}
+test('when nobody reads the output any more, the run fails there and names the files not started (#1428)', async () => {
+  // The first file ends at once, the others only after the reader is gone. With eight files the run is stopped on the way,
+  // with two at its last lines. A file named twice counts twice.
+  for (const [names, left] of [['abcdefga', 'fga'], ['ab', '']]) {
+    const files = [...names].map(name => `tests/${name}.test.ts`)
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `import { failWhenClosed, main } from ${JSON.stringify(new URL('../scripts/plugin-tests.mjs', import.meta.url).href)}
+let calls = 0
+const gone = new Promise(resolve => process.stdin.once('data', resolve))
+failWhenClosed()
 process.exitCode = await main(${JSON.stringify(files)}, async file => {
-  await new Promise(resolve => setTimeout(resolve, 200))
+  const call = ++calls
+  if (call > 1) await gone
+  if (call > 3) await new Promise(resolve => setTimeout(resolve, 20_000))
   return { code: 0, output: 'claude-plugin-test-report ' + JSON.stringify({ file, results: [${JSON.stringify(pass)}] }) + '\\n' }
-}, '')`], { stdio: ['ignore', 'pipe', 'pipe'] })
-  let said = ''
-  child.stderr.setEncoding('utf8').on('data', text => { said += text })
-  child.stdout.once('data', () => child.stdout.destroy())
-  assert.equal(await new Promise(resolve => child.on('close', resolve)), 1, said)
-  assert.match(said, /^plugin-tests: the output was closed \(\w+\), so these files did not run: .*tests\/h\.test\.ts$/m)
-  assert.doesNotMatch(said, /Unhandled/)
+}, '')
+process.stdin.destroy()`], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let said = ''
+    child.stderr.setEncoding('utf8').on('data', text => { said += text })
+    child.stdout.once('data', () => child.stdout.destroy())
+    child.stdout.once('close', () => child.stdin.write('gone\n'))
+    assert.equal(await new Promise(resolve => child.on('close', resolve)), 1, said)
+    const named = /^plugin-tests: the output was closed \(\w+\); files not started: (.*)$/m.exec(said)?.[1] ?? said
+    assert.ok(left === '' ? named === 'none' : named.endsWith([...left].map(name => `tests/${name}.test.ts`).join(', ')), said)
+  }
 })

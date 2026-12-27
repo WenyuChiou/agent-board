@@ -2,11 +2,11 @@
 // 4-vCPU runner four pane test files share the CPU. The suspected cause of the 5 s per-test limit tripping
 // (#697, #1079) is that pane tests run slower then; neither that slowdown nor contention versus a lighter tail of
 // tests is proven, and running two files at once is expected, not shown, to help. No test, limit or timeout is changed
-// here, and nothing is retried or skipped.
+// here, nothing is retried, and a file that did not run is never counted as passed: the run fails and says so.
 // Usage: node scripts/plugin-tests.mjs [test file ...]   (no arguments: every *.test.ts and *.test.tsx under the
 // current folder, as `claude plugin test --help` says the kit does; node_modules and .git are skipped)
 import { spawn } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { readdirSync, writeSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -87,13 +87,12 @@ export const listTestFiles = (root = '.', dir = '', unread) => {
   return found.sort()
 }
 
-// Runs `run(file)` for each file with at most `limit` in flight; `onDone(file, result)` fires as each finishes. Once
-// `isStopped()` is true no further file starts.
-export const runPool = async (files, run, { limit = AT_ONCE, onDone = () => {}, isStopped = () => false } = {}) => {
+// Runs `run(file)` for each file with at most `limit` in flight; `onDone(file, result)` fires as each finishes.
+export const runPool = async (files, run, { limit = AT_ONCE, onDone = () => {} } = {}) => {
   const results = []
   let next = 0
   const worker = async () => {
-    while (next < files.length && !isStopped()) {
+    while (next < files.length) {
       const file = files[next++]
       const result = await run(file)
       results.push({ file, ...result })
@@ -160,6 +159,16 @@ export const failureReason = (file, { code, output }) => {
   return null
 }
 
+// The files `main` has not started yet, in the order they start.
+let waiting = []
+
+// Once nobody reads the output any more, a file would pass or fail unseen (#1428). So the run ends as failed there and
+// then, also at its last line, and the files not started are named.
+export const failWhenClosed = () => process.stdout.on('error', error => {
+  try { writeSync(2, `plugin-tests: the output was closed (${error.code ?? error.message}); files not started: ${waiting.join(', ') || 'none'}\n`) } catch {}
+  process.exit(1)
+})
+
 export const main = async (argv = process.argv.slice(2), run = runChild, part = argv.length ? '' : (process.env.CI_TEST_PART ?? '')) => {
   let parsedPart
   try {
@@ -177,23 +186,13 @@ export const main = async (argv = process.argv.slice(2), run = runChild, part = 
     return 1
   }
   const started = Date.now()
-  // Nobody reads the output any more, so a file that starts now would pass or fail unseen (#1428).
-  let closed = null
-  const onClosed = error => { closed ??= error.code ?? error.message }
-  process.stdout.on('error', onClosed)
-  const results = await runPool(files, run, {
-    isStopped: () => closed !== null,
+  waiting = files
+  const results = await runPool(files, file => { waiting = waiting.slice(1); return run(file) }, {
     onDone: (file, result) => {
       const reason = failureReason(file, result)
       process.stdout.write(`${result.output.endsWith('\n') ? result.output : `${result.output}\n`}${reason ? `plugin-tests: FAILED ${file} (${reason})\n` : ''}`)
     },
   })
-  const ran = new Set(results.map(result => result.file))
-  if (closed !== null) {
-    console.error(`plugin-tests: the output was closed (${closed}), so these files did not run: ${files.filter(file => !ran.has(file)).join(', ') || 'none'}`)
-    return 1
-  }
-  process.stdout.off('error', onClosed)
   const failed = results.filter(result => failureReason(result.file, result) !== null)
   const label = parsedPart.total > 1 ? `plugin-tests (part ${parsedPart.index}/${parsedPart.total})` : 'plugin-tests'
   console.log(`${label}: ${results.length - failed.length}/${results.length} files passed, ${AT_ONCE} at a time, ${((Date.now() - started) / 1000).toFixed(1)} s${failed.length ? `; failed: ${failed.map(r => r.file).join(', ')}` : ''}`)
@@ -201,5 +200,6 @@ export const main = async (argv = process.argv.slice(2), run = runChild, part = 
 }
 
 if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1])) {
+  failWhenClosed()
   process.exitCode = await main()
 }
