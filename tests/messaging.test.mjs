@@ -12538,7 +12538,7 @@ test('a route recorded for one surface is not offered on another, and the matrix
   for (const surface of ['agy TUI', 'IDE', '2.0 Desktop App']) for (const row of rowsOf('Antigravity', surface)) assert.ok(!row.includes('2026-11-10-agy-live.md'), surface)
   assert.ok(rowOf('DeepSeek Harness', 'Web').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(!rowOf('DeepSeek Harness', 'TUI').includes('2026-11-08-deepseek-harness-live.md'))
-  assert.ok(rowOf('Codex', 'CLI').includes('2026-11-12-codex-cli-mailbox-live.md'))
+  assert.ok(rowOf('Codex', 'CLI').includes('2026-12-26-codex-cli-mailbox-live.md'))
   // Each Antigravity row cites the note that ran its own surface: the TUI's idle and working cells their own notes,
   // the app's cells the app note, and the editor, which has no run of its own, the route's note.
   const cells = row => row.split(' | ')
@@ -12571,7 +12571,7 @@ test('a working Codex CLI card sends at step end once its record names the live 
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'working').canSend, false)
   // The idle route keeps its own note, and the generated matrix names the new note in the Working cell.
   assert.deepEqual(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'idle', SURFACE_IDS.cli), { line: 'nextTurn', canSend: true })
-  assert.equal(routeRecord(mailbox.idle, SURFACE_IDS.cli), 'docs/validation/2026-11-12-codex-cli-mailbox-live.md')
+  assert.equal(routeRecord(mailbox.idle, SURFACE_IDS.cli), 'docs/validation/2026-12-26-codex-cli-mailbox-live.md')
   const { readReceiverRecords, renderMatrix } = await import('../scripts/messaging-matrix.mjs')
   const root = join(import.meta.dirname, '..')
   const row = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root).split('\n').find(one => one.startsWith('| Codex | CLI |'))

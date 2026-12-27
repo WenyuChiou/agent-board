@@ -2,6 +2,8 @@
 
 For #826 (Codex CLI). Run by a Claude Code subagent (Claude Sonnet) for the maintainer's PM session, on the owner's computer, in the kept test home (`docs/validation/PARITY-CHECKLIST.md`): Windows 11, Codex CLI 0.167.0, the interactive TUI (`codex`, `codex resume`), model GPT-6.1-Sol. Board and hooks from `main` at `54b0518b` (package 0.24.3), installed there by `scripts/setup-agent.mjs --agent codex --apply`; Codex's own hook check (`--codex-doctor`) said the hooks were trusted. Session ids, message ids, ACK codes, tokens and folder paths are left out. Times are US Eastern.
 
+The message ids of these runs were not kept (#1431). The idle route was run again on [2026-12-26](2026-12-26-codex-cli-mailbox-live.md), and that record names its message.
+
 ## The live-check switch
 
 Before this run the route had no record, so the card offered only Copy (#1354) and the run that would make its first record could not be made: run 1, earlier the same day, stopped there. For this run the board page alone was started with `AGENT_BOARD_ROUTES` naming a file that holds `main`'s routes with only Codex's mailbox idle and working routes opened (record "live check (not recorded yet)", surfaces CLI and TUI). Nothing else was changed, and the variable was not set for Codex, its hooks or the person's own environment.
