@@ -1,8 +1,9 @@
 import { codexHomes } from './helpers/codex-env.mjs'
+import { placedIn, refuseFlush, saveDuringFlush, watchPlaced } from './helpers/flushed-writes.mjs'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -3965,4 +3966,61 @@ test('a --serve whose page loses its board script before the page writes its add
       try { process.kill(JSON.parse(readFileSync(record, 'utf8')).pid) } catch {}
     }
   }
+}))
+
+// The environment of one connect whose node:fs is changed by `body` before the program loads it.
+const fsEnv = (f, name, body) => {
+  const preload = join(f.home, name)
+  writeFileSync(preload, `const fs = require('node:fs')\n${body}\nrequire('node:module').syncBuiltinESMExports()\n`)
+  return { env: { ...process.env, HERMES_HOME: join(f.home, '.hermes'), NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }
+}
+
+test('what the connect of the plugin writes is on the disk before it takes the place of the old file (#2771)', () => fixture(async f => {
+  const log = join(f.home, 'placed.log')
+  const connected = f.command(f.request('connect'), fsEnv(f, 'watch.cjs', watchPlaced(log)))
+  assert.equal(connected.status, 0, connected.stderr)
+  const placed = placedIn(log, f.home)
+  for (const file of [...ownPrograms(f), f.config, f.control, join(f.home, '.agent-board', 'legacy-connect-authority')]) assert.ok(placed.files.includes(file), `${file} in ${placed.files.join(', ')}`)
+  assert.deepEqual(placed.unflushed, [])
+}))
+
+test('a disk that refuses a program of the connect leaves no half file, and the next connect finishes (#2771)', () => fixture(async f => {
+  const folder = join(f.home, 'data-a'), board = join(folder, 'agent-board.mjs')
+  const refused = f.command(f.request('connect'), fsEnv(f, 'refuse.cjs', refuseFlush('agent-board.mjs.')))
+  assert.equal(refused.status, 0, refused.stderr)
+  assert.ok(JSON.parse(refused.stdout).state.setup.problems.some(problem => problem.key === `writeFailed:${board}`), refused.stdout)
+  assert.equal(existsSync(board), false)
+  assert.deepEqual(readdirSync(folder).filter(name => name.endsWith('.tmp')), [])
+  assert.deepEqual(preservedOf(f.run(f.request('connect'))), [])
+  assert.equal(existsSync(board), true)
+}))
+
+test('a settings file that the person saves while the connect flushes its own text keeps what they saved (#2771)', () => fixture(async f => {
+  const saved = JSON.stringify({ ...f.foreign, theirs: 'saved meanwhile' })
+  const result = f.command(f.request('connect'), fsEnv(f, 'save.cjs', saveDuringFlush(f.config, saved)))
+  assert.notEqual(result.status, 0)
+  assert.ok((result.stderr + result.stdout).includes('RECOVERY_CONFLICT'))
+  assert.equal(readFileSync(f.config, 'utf8'), saved)
+}))
+
+test('a disk that refuses the authority file of the connect leaves none, and the next connect writes it (#2771)', () => fixture(async f => {
+  const folder = join(f.home, '.agent-board'), authority = join(folder, 'legacy-connect-authority')
+  const refused = f.command(f.request('connect'), fsEnv(f, 'refuse.cjs', refuseFlush('legacy-connect-authority')))
+  assert.notEqual(refused.status, 0)
+  assert.match(refused.stderr + refused.stdout, /EIO/)
+  assert.deepEqual(readdirSync(folder).filter(name => name.startsWith('legacy-connect-authority')), [])
+  assert.deepEqual(preservedOf(f.run(f.request('connect'))), [])
+  assert.equal(readFileSync(authority, 'utf8'), '1\n')
+}))
+
+test('a connect leaves a link that already has the name of its authority file (#2771)', () => fixture(async f => {
+  const folder = join(f.home, '.agent-board'), authority = join(folder, 'legacy-connect-authority')
+  mkdirSync(folder, { recursive: true })
+  // A junction on Windows, where an ordinary link needs a right that most accounts do not have. It leads to nothing.
+  symlinkSync(join(f.home, 'gone'), authority, 'junction')
+  const result = f.command(f.request('connect'))
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr + result.stdout, /EEXIST|EISDIR/)
+  assert.equal(lstatSync(authority).isSymbolicLink(), true)
+  assert.deepEqual(readdirSync(folder).filter(name => name.endsWith('.tmp')), [])
 }))
