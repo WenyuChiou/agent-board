@@ -437,14 +437,17 @@ export const typedFrom = (lines: readonly string[], span: Pick<BlockSpan, 'start
   return span.start + 1 + from
 }
 
+// Typed lines with a comment or a code mark go with the block, as before: such a mark can change how the lines below it read, also
+// in a later write. The hidden day that the board itself puts at the end of a step that was checked off is no such mark.
+const hasMark = (typed: readonly string[]): boolean => typed.some(line => /<!--|-->|```|~~~/.test(withoutStamp(line)))
+
 // Whether a file may be written with the lines a person typed into a block still in it (#2865). `text` is the file before the
 // write, `kept` and `left` are the file after it with and without those lines. `kept` must say what `left` says (its projects,
-// every block with its lines, every task) and the typed tasks as they read in `text`, and nothing else. Typed lines with a
-// comment or a code mark go with the block, as before: such a mark can change how the lines below it read, also in a later write.
+// every block with its lines, every task) and the typed tasks as they read in `text`, and nothing else.
 // `isBytes`: the files are in bytes, where a heading with a wide space is none, so only their projects and blocks are compared.
 export const mayKeepTyped = (text: string, isTyped: (line: number) => boolean, left: string, kept: string, isBytes = false): boolean => {
   const typed = new Set(linesOf(text).filter((_, line) => isTyped(line)))
-  if ([...typed].some(line => /<!--|-->|```|~~~/.test(line))) return false
+  if (hasMark([...typed])) return false
   const blocks = (file: string): string => {
     const lines = linesOf(file)
     return JSON.stringify([parseProgress(file).map(project => project.name),
@@ -549,8 +552,9 @@ export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: str
   const lines = linesOf(text)
   const spans = scanBlocks(lines).filter(span => matchesSpan(span, target, agent, resume))
   if (spans.length === 0) return text
-  // A task that a person typed into the block stays at its place, without the markers (#2865).
+  // A task that a person typed into the block stays at its place, without the markers (#2865). Each block is asked on its own.
   const typed = spans.map(span => ({ span, from: typedFrom(lines, span) }))
+    .map(({ span, from }) => ({ span, from: from !== null && hasMark(lines.slice(from, span.end)) ? null : from }))
   const around = typed.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
   const isTyped = (line: number): boolean => typed.some(({ span, from }) => from !== null && line >= from && line < span.end)
   const left = removeSpans(text, spans)

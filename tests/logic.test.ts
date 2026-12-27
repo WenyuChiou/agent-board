@@ -112,11 +112,12 @@ test('the block lands under its project, is replaced in place, and comes out cle
 })
 
 test('a task a person typed inside the block of Claude Code stays when the block is written again or taken away (#2865)', () => {
-  const typed = ['### Call the reviewer', '- [ ] Ask about staging', '> Before Friday.'].join('\n')
+  // The hidden day at the end of a step is the board's own: a person checked that step off there.
+  const typed = ['### Call the reviewer', '- [x] Find the number <!-- done 2026-12-27 -->', '- [ ] Ask about staging', '> Before Friday.'].join('\n')
   const written = upsertAutoBlock('', sampleMirror())
   const before = written.replace('<!-- /auto', () => `\n${typed}\n<!-- /auto`)
   const personal = (text: string) => parseProgress(text).flatMap(project => project.tasks.filter(task => task.auto === null).map(task => [project.name, task.title, task.steps.map(step => step.text), task.notes]))
-  const mine = [['persona_framework', 'Call the reviewer', ['Ask about staging'], ['Before Friday.']]]
+  const mine = [['persona_framework', 'Call the reviewer', ['Find the number', 'Ask about staging'], ['Before Friday.']]]
   expect(personal(before)).toEqual(mine)
 
   // Only the lines of the session change: the typed ones keep their place and every character, the blank line above them included.
@@ -144,6 +145,8 @@ test('a removed block leaves a typed task only where every other line still read
   expect(left([cut, ...block('bbbb2222', [...agent, ...own])])).toEqual([])
   // Two blocks of one session go together, and the typed task of each stays.
   expect(left([...block('bbbb2222', [...agent, ...own]), ...block('bbbb2222', [...agent, '### Mine too'])])).toEqual([mine, ['Demo', 'Mine too', []]])
+  // An example in one of them goes with its own block, as before, and does not take the plain task of the other along.
+  expect(left([...block('bbbb2222', [...agent, ...own]), ...block('bbbb2222', [...agent, '### Example', '```', 'text', '```'])])).toEqual([mine])
   // Only the marker line of a cut-off block leaves, as before: the lines below it are kept beside the typed task.
   const mixed = ['## Empty', ...block('bbbb2222', agent), '## Demo', ...block('bbbb2222', [...agent, ...own]), '<!-- auto session=bbbb2222 agent=claude -->', '### Unfinished', '- [?] Ship?', ''].join('\n')
   expect(removeAutoBlock(mixed, 'bbbb2222')).toBe(['## Demo', ...own, '### Unfinished', '- [?] Ship?', ''].join('\n'))

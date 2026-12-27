@@ -23789,6 +23789,28 @@ test('a task typed inside the block of an agent stays in the file through its ne
   }
 }))
 
+test('a task typed inside the block of an agent keeps its open steps after one is checked off on the board (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  for (const eol of ['\n', '\r\n']) {
+    f.save(f.progress, '')
+    assert.equal(f.report().status, 0)
+    f.save(f.progress, readFileSync(f.progress, 'utf8').replaceAll('\n', eol))
+    typeInBlock(f, ['### Call the reviewer', '- [ ] Find the number', '- [ ] Ask about staging'])
+    const pressed = f.command(['--keys', 'down x'])
+    assert.equal(pressed.status, 0, pressed.stderr)
+    // The board puts a hidden day at the end of a step that a person checks off.
+    const lines = readFileSync(f.progress, 'utf8').split(eol), at = lines.indexOf('### Call the reviewer')
+    assert.match(lines[at + 1], /^- \[x\] Find the number <!-- done \d{4}-\d\d-\d\d -->$/)
+    const typed = lines.slice(at, at + 3)
+    assert.equal(f.report('working', ['- [x] Real task', '- [~] Next task']).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`- [~] Next task${eol}${eol}${typed.join(eol)}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
+    // The report that moves its block leaves the checked step where it is, too.
+    const moved = f.command(['--codex-report'], { title: 'Task', state: 'working', steps: ['- [~] Next task'], project: 'Elsewhere' })
+    assert.equal(moved.status, 0, moved.stderr)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(typed.join(eol)), readFileSync(f.progress, 'utf8'))
+  }
+}))
+
 test('a typed task with wide spaces is read by a report as the board reads it (#2865)', () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.report().status, 0)
