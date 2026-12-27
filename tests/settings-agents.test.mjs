@@ -340,8 +340,9 @@ test('Settings directs connector-managed agent removal back to Claude Code', { t
 })
 
 test('events of two AIs left in one queue show on both rows, and another board\'s event on none (#2684)', { timeout: 25_000 }, async () => {
-  const f = fixture()
-  for (const agent of ['cursor', 'muse', 'opencode', 'grok']) f.setup('--agent', agent, '--apply')
+  const f = fixture(true)
+  // Set up by the board's own file, as the page does: its hooks hold that file, which has the synthetic network address here.
+  for (const agent of ['cursor', 'muse', 'opencode', 'grok']) f.local('--codex-setup', '--agent', agent, '--apply')
   const pending = join(f.data, 'pending'), at = Date.now() - 10 * 60_000
   mkdirSync(pending)
   const queue = (index, entry, ending = '.json') => writeFileSync(join(pending, `${String(at + index).padStart(15, '0')}-synthetic-${index}${ending}`), JSON.stringify(entry))
@@ -358,9 +359,49 @@ test('events of two AIs left in one queue show on both rows, and another board\'
     const { rows } = (await board.call('GET', '/api/agents')).json()
     const kinds = Object.fromEntries(['cursor', 'muse', 'opencode', 'grok'].map(agent => [agent, rows.find(row => row.agent === agent).facts.reports.kind]))
     assert.deepEqual(kinds, { cursor: 'stopped', muse: 'stopped', opencode: 'notYet', grok: 'notYet' })
+    // The row says what the person does about it, on the network page too (#2685).
+    const notes = shown => ['cursor', 'muse', 'opencode', 'grok'].map(agent => shown.find(row => row.agent === agent).note)
+    const step = 'Send it a message: its next report brings its card up to date.'
+    assert.deepEqual(notes(rows), [step, step, undefined, undefined])
+    const phone = new URL((await board.call('POST', '/api/lan', { address: '192.168.42.2' })).json().url)
+    assert.deepEqual(notes((await transport(phone, 'GET', '/api/agents')).json().rows), [step, step, undefined, undefined])
   } finally { await board.close() }
   const { checks } = JSON.parse(spawnSync(process.execPath, [f.script, '--doctor', '--json', '--home', f.home, '--data-dir', f.data], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 }).stdout)
   assert.deepEqual(['cursor', 'muse', 'opencode', 'grok'].map(agent => checks.find(check => check.check === 'ai' && check.agent === agent).facts.reports.kind), ['stopped', 'stopped', 'notYet', 'notYet'], 'doctor says the same')
+})
+
+test('a row says to send a message only when the next report can be saved, on the network page too (#2685)', { timeout: 25_000 }, async () => {
+  const f = fixture(true)
+  for (const agent of ['cursor', 'muse']) f.local('--codex-setup', '--agent', agent, '--apply')
+  const at = new Date().toISOString()
+  writeFileSync(join(f.data, 'hook-errors.log'), `${at} muse REPORTER_FAILED LOCK_BUSY\n${at} cursor HOOK_WORKER_UNAVAILABLE\n`)
+  const board = await f.start()
+  try {
+    const phone = new URL((await board.call('POST', '/api/lan', { address: '192.168.42.2' })).json().url)
+    for (const { rows } of [(await board.call('GET', '/api/agents')).json(), (await transport(phone, 'GET', '/api/agents')).json()]) {
+      const [cursor, muse] = ['cursor', 'muse'].map(agent => rows.find(row => row.agent === agent))
+      assert.ok([cursor, muse].every(row => row.state.startsWith(EN.factStopped('just now'))), `${cursor.state}\n${muse.state}`)
+      assert.deepEqual([cursor.note, muse.note], [undefined, EN.factStoppedStep])
+    }
+  } finally { await board.close() }
+})
+
+test('a hook file that is gone is put back by the one button of its row, which then says so (#2685)', { timeout: 25_000 }, async () => {
+  const f = fixture()
+  for (const agent of ['cursor', 'muse']) f.setup('--agent', agent, '--apply')
+  const hooks = join(f.home, '.cursor', 'hooks.json'), kept = readFileSync(hooks, 'utf8')
+  renameSync(hooks, `${hooks}.moved`)
+  const board = await f.start()
+  try {
+    const row = async () => (await board.call('GET', '/api/agents')).json().rows.find(one => one.agent === 'cursor')
+    const gone = await row()
+    assert.deepEqual([gone.state, gone.button], [EN.factSetupAgain, 'setup'])
+    const pressed = await board.call('POST', '/api/agents/setup', { agent: 'cursor' })
+    assert.equal(pressed.status, 200, pressed.text)
+    assert.equal(readFileSync(hooks, 'utf8'), kept)
+    const back = await row()
+    assert.deepEqual([back.facts.reports.kind, back.button], ['notYet', 'remove'])
+  } finally { await board.close() }
 })
 
 test('an AI set up for another board, with others beside it, is not offered a setup that would refuse (#2684)', { timeout: 25_000 }, async () => {
@@ -436,9 +477,9 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(row(first, 'antigravity').state, EN.settingsAgentNotInstalled)
     assert.equal(row(first, 'cursor').state, EN.settingsAgentNotSetUp)
     assert.match(row(first, 'opencode').state, /^Last report /)
-    assert.match(row(first, 'muse').state, /^No report yet, open a new session to start · /)
+    assert.match(row(first, 'muse').state, /^No report on the board, try having it edit a file itself in a new session · /)
     assert.ok(row(first, 'codex').state.startsWith(EN.settingsAgentApproval + ' · '))
-    assert.match(row(first, 'claude').state, /^No report yet, open a new session to start · /)
+    assert.match(row(first, 'claude').state, /^No report on the board, try having it edit a file itself in a new session · /)
     const codexPreview = await board.call('GET', '/api/agents?agent=codex&action=setup')
     assert.equal(codexPreview.status, 200, codexPreview.text)
     assert.equal(codexPreview.json().note, EN.settingsAgentSetupConfirm('Codex', codexPreview.json().count, true))
@@ -460,7 +501,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     const approved = await setup
     assert.equal(approved.status, 200, approved.text)
     assert.ok(existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')))
-    assert.match(row(await getRows(), 'codex').state, /^No report yet, open a new session to start · /, 'the approval setup just recorded reads as given (#2611)')
+    assert.match(row(await getRows(), 'codex').state, /^No report on the board, try having it edit a file itself in a new session · /, 'the approval setup just recorded reads as given (#2611)')
     const hermes = await board.call('POST', '/api/agents/setup', { agent: 'hermes' })
     assert.equal(hermes.status, 200, hermes.text)
     assert.ok(JSON.parse(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8')).approvals.length > 0)
@@ -632,7 +673,7 @@ const settingsDom =(isLan, answer, words = EN) => {
   const nodes = new Map()
   let active = null
   class Element {
-    constructor(tag, id) { this.tag = tag; this.attributes = {}; this.children = []; this.events = {}; this.hidden = false; this.disabled = false; if (id) { this.id = id; nodes.set(id, this) } }
+    constructor(tag, id) { this.tag = tag; this.attributes = {}; this.children = []; this.events = {}; this.style = {}; this.hidden = false; this.disabled = false; if (id) { this.id = id; nodes.set(id, this) } }
     set textContent(value) { this.text = String(value); this.children = [] }
     get textContent() { return (this.text || '') + this.children.map(child => child.textContent).join('') }
     appendChild(child) { child.parentNode = this; this.children.push(child); return child }
@@ -720,7 +761,7 @@ test('Settings previews before confirming, restores keyboard focus, displays the
   await dom.settle()
   assert.equal(dom.node('settings-result').textContent, EN.settingsAgentSetupDone('Cursor'))
   assert.equal(dom.node('settings-result').className, '')
-  assert.match(dom.node('settings-agent-list').textContent, /No report yet/)
+  assert.match(dom.node('settings-agent-list').textContent, /No report on the board/)
   button = dom.node('settings-agent-list').querySelectorAll('button')[0]
   assert.equal(button.getAttribute('aria-label'), 'Remove Cursor')
   assert.equal(dom.active(), button)
@@ -779,12 +820,13 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
     assert.ok(html.includes(words.settingsAgents))
     const dom = settingsDom(true, () => ({ ok: true, rows: [
       { agent: 'cursor', name: 'Cursor', state: words.settingsAgentNotSetUp, button: 'setup' },
-      { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove' },
+      { agent: 'codex', name: 'Codex', state: words.factNotYet, button: 'remove', note: words.factStoppedStep },
     ] }), words)
     dom.node('settings-toggle').click()
     await dom.settle()
     assert.equal(dom.node('settings-agent-list').children.length, 2)
     assert.equal(dom.node('settings-agent-list').querySelectorAll('button').length, 0)
+    assert.deepEqual(dom.node('settings-agent-list').querySelectorAll('p').map(note => note.textContent), [words.factStoppedStep])
   }
   assert.match(settingsCss, /min-width:48px;min-height:48px;max-width:100%/)
   assert.match(settingsCss, /grid-template-columns:minmax\(0,1fr\) auto/)

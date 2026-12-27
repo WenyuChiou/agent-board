@@ -2,7 +2,7 @@
 // board's message hub, takes one message at a time when it is idle, starts one turn with it and
 // reports what happened. Pure: the module has no network or files, so register.tsx hands in what
 // it needs through ReceiverDeps. The hub's contract is docs/MESSAGING.md.
-import type { ReceiverPending, ReceiverState } from '../types'
+import type { ReceiverPending, ReceiverReceipt, ReceiverState } from '../types'
 import { sha256 } from './sha256'
 import { SURFACE_IDS } from './messaging'
 
@@ -15,6 +15,9 @@ const CONTEST_AGAIN_MS = 16_000
 // A prompt handed to the engine with no turn to show for it, in an idle session.
 const SUBMIT_GRACE_MS = 30_000
 const ACK_ROOM = 200
+// The hub's own refusals of a receipt, as in scripts/codex-receiver.mjs. Any other answer is about the connection, the page's key
+// or a write that failed, and the same receipt may still count later.
+const SETTLED = ['MESSAGE_EXPIRED', 'MESSAGE_DISMISSED', 'RECEIPT_CONFLICT', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'INVALID_RECEIPT', 'INVALID_TEXT', 'UNKNOWN_FIELD', 'ACK_REQUIRED']
 
 export const emptyReceiver = (): ReceiverState => ({ session: '', connection: '', secret: '', leaseUntil: 0, pending: null, isStopped: false })
 
@@ -110,23 +113,59 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   let isSubmitting = false
   let registerAfter = 0
   let contestAfter = 0
+  let isPaying = false
 
-  const state = async (): Promise<ReceiverState> => (held ??= (await deps.load().catch(() => undefined)) ?? emptyReceiver())
-  const set = async (change: Partial<ReceiverState>): Promise<void> => {
-    held = { ...(await state()), ...change }
+  // Two first reads can overlap after a reload: the later answer must not put the stored state back over a change made meanwhile.
+  const state = async (): Promise<ReceiverState> => {
+    if (held !== null) return held
+    const loaded = await deps.load().catch(() => undefined)
+    return (held ??= loaded ?? emptyReceiver())
+  }
+  // Reads and writes in one step after the load, so of two changes at once (a poll's lease, a turn's end) neither undoes the other.
+  const set = async (change: Partial<ReceiverState> | ((now: ReceiverState) => Partial<ReceiverState>)): Promise<void> => {
+    const loaded = await state()
+    const now = held ?? loaded
+    held = { ...now, ...(typeof change === 'function' ? change(now) : change) }
     await deps.save(held).catch(() => undefined)
   }
   const call = async (action: string, body: Record<string, unknown>): Promise<HubAnswer | null> => {
     if (address === null) return null
     return deps.call(address, action, body).catch(() => null)
   }
-  // Receipts past the boundary are never sent twice: one that does not arrive leaves the card on
-  // what it last said. 'unreached' says the hub may not have seen it; 'refused' that it answered no.
-  const receipt = async (pending: ReceiverPending, status: string, extra: { reply?: string; error?: string } = {}): Promise<'done' | 'refused' | 'unreached'> => {
+  // 'unreached' says the hub may not have seen it; 'settled' that it will never take this receipt; 'refused' any other no.
+  const receipt = async (one: ReceiverReceipt): Promise<'done' | 'settled' | 'refused' | 'unreached'> => {
     const { connection, secret } = await state()
-    const answer = await call('receipt', { connection, secret, id: pending.id, nonce: pending.nonce, status, ...extra })
+    const answer = await call('receipt', { connection, secret, ...one })
     if (answer === null || answer.status >= 500) return 'unreached'
-    return answer.status === 200 ? 'done' : 'refused'
+    if (answer.status === 200) return 'done'
+    const { error } = (answer.json ?? {}) as { error?: unknown }
+    return typeof error === 'string' && SETTLED.includes(error) ? 'settled' : 'refused'
+  }
+  // Each owed receipt once, in order, also one that a turn's end adds meanwhile. A late ACK that took the place of the one being
+  // sent, or a /clear that dropped it, stands.
+  const pay = async (): Promise<void> => {
+    if (isPaying) return
+    isPaying = true
+    try {
+      await state()
+      const tried: ReceiverReceipt[] = []
+      for (;;) {
+        const next = held?.owed?.find(one => !tried.includes(one))
+        if (next === undefined) return
+        tried.push(next)
+        const said = await receipt(next)
+        if (said === 'done' || said === 'settled') await set(now => ({ owed: (now.owed ?? []).filter(one => one !== next) }))
+      }
+    } finally { isPaying = false }
+  }
+  // Until the board has a delivery's last receipt, the message holds this session's next one. So the receipt is saved in the
+  // write that ends the delivery and sent at once, and after each good poll until the board settles it: a store that was busy, a
+  // page that was closed or a reload loses nothing (#2649). The board takes the same receipt twice; the prompt never goes again.
+  // Two can be owed at once: a message's own, and that of an earlier one whose turn came late.
+  const settle = async (one: ReceiverPending, said: Omit<ReceiverReceipt, 'id' | 'nonce'>, change: Partial<ReceiverState>): Promise<void> => {
+    const last: ReceiverReceipt = { id: one.id, nonce: one.nonce, ...said }
+    await set(now => ({ ...change, owed: [...(now.owed ?? []).filter(other => other.id !== one.id || other.nonce !== one.nonce), last] }))
+    await pay()
   }
 
   const register = async (session: string, now: number): Promise<void> => {
@@ -145,17 +184,15 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
       return
     }
     registerAfter = 0
-    await set({ session, connection: made.id, secret: made.secret, leaseUntil: now + (typeof made.leaseMs === 'number' ? made.leaseMs : LEASE_FALLBACK_MS) })
+    await set({ session, connection: made.id, secret: made.secret, leaseUntil: now + (typeof made.leaseMs === 'number' ? made.leaseMs : LEASE_FALLBACK_MS), ...(was === session ? {} : { owed: [] }) })
   }
-
-  const finish = async (change: Partial<ReceiverState> = {}): Promise<void> => set({ pending: null, ...change })
 
   const deliver = async (pending: ReceiverPending): Promise<void> => {
     // The boundary: past this receipt the message may have reached Claude. Refused (taken back),
     // it never reaches the engine. Unanswered, nothing has reached Claude yet, so it is asked again.
-    const accepted = await receipt(pending, 'accepted')
-    if (accepted === 'refused') return finish()
+    const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
     if (accepted === 'unreached') return
+    if (accepted !== 'done') return set({ pending: null })
     const submittedAt = await deps.now()
     // A /clear during that receipt ended this message's session: it stays out of the next one.
     if ((await state()).pending?.id !== pending.id) return
@@ -164,28 +201,27 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     deps.submit(pending.prompt).then(async entered => {
       isSubmitting = false
       if (entered.drop === undefined) return
-      await receipt(pending, 'rejected', { error: 'STOPPED' })
-      await finish({ isStopped: true })
+      await settle(pending, { status: 'rejected', error: 'STOPPED' }, { pending: null, isStopped: true })
     }, async () => {
       isSubmitting = false
-      await receipt(pending, 'uncertain', { error: 'DELIVERY_UNCERTAIN' })
-      await finish()
+      await settle(pending, { status: 'uncertain', error: 'DELIVERY_UNCERTAIN' }, { pending: null })
     }).catch(() => undefined)
   }
 
-  const poll = async (now: number): Promise<void> => {
-    const { connection, secret, pending, isStopped } = await state()
-    const canTake = pending === null && !isStopped && !deps.isBusy()
+  // True when the board answered and this connection is the session's own.
+  const poll = async (now: number): Promise<boolean> => {
+    const { connection, secret, pending, isStopped, owed } = await state()
+    const canTake = pending === null && (owed ?? []).length === 0 && !isStopped && !deps.isBusy()
     const answer = await call('poll', { connection, secret, turn: 'session', receive: canTake })
     if (answer === null || answer.status >= 500) {
       // The page may be back; a lease that ran out is registered again, with no message resent.
       if (now >= (await state()).leaseUntil) address = null
-      return
+      return false
     }
     if (answer.status !== 200) {
       address = null
       await set({ connection: '', secret: '', leaseUntil: 0 })
-      return
+      return false
     }
     const polled = answer.json as { messages?: unknown; leaseMs?: unknown; contested?: unknown }
     await set({ leaseUntil: now + (typeof polled.leaseMs === 'number' ? polled.leaseMs : LEASE_FALLBACK_MS) })
@@ -198,13 +234,13 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         registerAfter = 0
         await register((await state()).session, now)
       }
-      return
+      return false
     }
     const message = Array.isArray(polled.messages) ? polled.messages[0] : undefined
-    if (message === undefined) return
-    if (!isMessage(message)) return
+    if (!isMessage(message)) return true
     const answers = typeof message.answers === 'string' && message.answers !== '' ? { answers: message.answers } : {}
     await set({ pending: { id: message.id, nonce: message.nonce, prompt: message.prompt, ...answers, phase: 'claimed' } })
+    return true
   }
 
   return {
@@ -218,18 +254,17 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         // /clear and the like make this another session: the old address ends with it.
         if (before.session !== '' && before.session !== session && before.connection !== '') {
           if (address !== null) await call('disconnect', { connection: before.connection, secret: before.secret, turn: 'session' })
-          await set({ connection: '', secret: '', leaseUntil: 0, pending: null, isStopped: false })
+          await set({ connection: '', secret: '', leaseUntil: 0, pending: null, owed: [], isStopped: false })
         }
         if (address === null || (await state()).connection === '') await register(session, now)
         if (address === null || (await state()).connection === '') return
-        await poll(now)
+        if (await poll(now)) await pay()
         const { pending } = await state()
         if (pending === null) return
         if (pending.phase === 'claimed' && !deps.isBusy()) await deliver(pending)
         // Handed over and nothing came of it, as after a reload that lost the engine's answer.
         else if (pending.phase === 'submitted' && !isSubmitting && !deps.isBusy() && now - (pending.submittedAt ?? now) >= SUBMIT_GRACE_MS) {
-          await receipt(pending, 'uncertain', { error: 'DELIVERY_UNCERTAIN' })
-          await finish({ late: pending })
+          await settle(pending, { status: 'uncertain', error: 'DELIVERY_UNCERTAIN' }, { pending: null, late: pending })
         }
       } finally { isTicking = false }
     },
@@ -261,21 +296,19 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
       const { pending, late } = await state()
       if (late !== null && late !== undefined && late.turnId === turnId) {
         const line = isAborted ? null : late.ack ?? ackLine(answer, late.nonce)
-        if (line !== null) await receipt(late, 'acknowledged', { reply: line })
-        await set({ late: null })
+        if (line === null) await set({ late: null })
+        else await settle(late, { status: 'acknowledged', reply: line }, { late: null })
         return { isDelivery: true, answers: line === null ? null : late.answers ?? null }
       }
       if (pending === null || pending.phase !== 'running' || pending.turnId !== turnId) return NOT_DELIVERY
       const line = isAborted ? null : pending.ack ?? ackLine(answer, pending.nonce)
-      if (line !== null) await receipt(pending, 'acknowledged', { reply: line })
-      else await receipt(pending, 'uncertain', { error: isAborted ? 'TURN_ABORTED' : 'ACK_MISSING' })
-      await finish()
+      await settle(pending, line !== null ? { status: 'acknowledged', reply: line } : { status: 'uncertain', error: isAborted ? 'TURN_ABORTED' : 'ACK_MISSING' }, { pending: null })
       return { isDelivery: true, answers: line === null ? null : pending.answers ?? null }
     },
     end: async () => {
       const { connection, secret } = await state()
       if (connection !== '' && address !== null) await call('disconnect', { connection, secret, turn: 'session' })
-      await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, isStopped: false })
+      await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
       registerAfter = 0
     },
   }

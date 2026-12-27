@@ -4,7 +4,7 @@ import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
 import { HOOK_TIMEOUTS } from '../hooks/hook-safety'
-import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, settleDone, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
+import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, returnUnheld, ROUTE_LINES, sendDecision, settleDone, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
 import type { Connection, DoneReport, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
@@ -243,6 +243,27 @@ export const readQueuedMessaging = (directory: string, now: number) => {
   } catch { return undefined }
 }
 
+// A computer that stops in the middle of a save can leave the file full of zeros, empty or cut short (#2771). The next start of
+// the board puts such a file aside under this name and goes on with a new one: it says so for a day and keeps the copy for a week.
+// Whole JSON that breaks a rule of the store may come from a newer version: it stays in place and is refused.
+const TORN_STORE = /^messages\.json\.torn-(\d{1,15})-\d+$/
+const TORN_SAID_MS = 86400000
+const TORN_KEPT_MS = 7 * TORN_SAID_MS
+const isTornStore = (file: string): boolean => {
+  if (lstatSync(file, { throwIfNoEntry: false })?.isFile() !== true) return false
+  const text = readFileSync(file, 'utf8')
+  try { JSON.parse(text) } catch { return true }
+  return false
+}
+
+// After such a loss the store no longer knows which messages it had. While the damaged file is kept, an id that a sender names
+// and the store does not have may be a message that arrived, so sending it again could deliver it twice.
+export const isForgotten = (directory: string, id: string, now: number): boolean => {
+  const root = resolve(directory), file = join(root, 'messages.json')
+  if (!existsSync(root) || !readdirSync(root).some(name => now - Number(TORN_STORE.exec(name)?.[1] ?? Number.NaN) <= TORN_KEPT_MS)) return false
+  return !existsSync(file) || !parseStored(readFileSync(file, 'utf8'), now).messages.some(one => one.id === id)
+}
+
 // Any schema or field validation failure in parseMessageStore means a damaged store rather than bad caller input (#2124).
 const parseStored = (text: string, now: number): MessageState => {
   try { return parseMessageStore(text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
@@ -305,6 +326,11 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
     throw new Error('MESSAGE_STORE_IN_USE')
   }
+  // A pause stands beside the store too, so a store that a crash damaged does not lift it (#2771).
+  const paused = join(root, 'peer-messages.paused')
+  const markPause = (isPaused: boolean): void => {
+    if (isPaused !== existsSync(paused)) isPaused ? writeFileSync(paused, '', { mode: 0o600 }) : unlinkSync(paused)
+  }
   const release = (): void => { if (existsSync(lock) && readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock) }
   acquire()
   // An owner record belongs only to the lock it was written under.
@@ -315,6 +341,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
   }
   let state: MessageState = { messages: [] }
+  // When this folder's newest damaged message file was put aside (#2771).
+  let tornAt = Number.NEGATIVE_INFINITY
   const connections = new Map<string, Live>()
   const offered = (): Live[] => {
     const isOffered = gate?.offering?.()
@@ -442,6 +470,18 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // A hub killed between writing and renaming leaves its temp file; with the lock held, none is in use.
     for (const name of readdirSync(root)) {
       if (/^(?:messages\.json|server\.owner)\.\d+\.tmp$/.test(name)) try { unlinkSync(join(root, name)) } catch {}
+      const torn = TORN_STORE.exec(name)
+      if (torn === null) continue
+      const at = Number(torn[1]), age = Date.now() - at
+      if (age > TORN_KEPT_MS) try { unlinkSync(join(root, name)) } catch {}
+      // A name from the future (the clock was set back) says nothing about when.
+      if (age >= 0 && at > tornAt) tornAt = at
+    }
+    if (isTornStore(file)) {
+      claim.check(root)
+      const now = Date.now()
+      // One that cannot be moved is refused below, as any other unreadable store.
+      try { replaceFile(file, `${file}.torn-${now}-${process.pid}`); tornAt = now } catch {}
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
@@ -464,7 +504,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const next = state
       state = { messages: [] }
       save(next, Date.now())
-    }
+      // The board opens without it as well, and the next start or the next pause tries again.
+      try { markPause(state.pausePeerMessages === true) } catch {}
+    } else if (existsSync(paused)) save({ ...state, pausePeerMessages: true }, Date.now())
   } catch (error) {
     release()
     throw error
@@ -493,6 +535,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     return one
   }
   return {
+    // Whether a damaged message file was replaced within the last day, so a person who was away still reads it (#2771).
+    hasLostMessages: (now: number): boolean => now - tornAt < TORN_SAID_MS,
     recordOwner: (port: number, url: string): void => {
       requireOpen()
       const temp = `${owner}.${process.pid}.tmp`
@@ -590,6 +634,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       if (action === 'peer-pause') {
         messageFields(body, ['isPaused'])
         if (typeof body.isPaused !== 'boolean') throw new Error('INVALID_PAUSE')
+        // The file beside the store first: one that cannot go leaves the pause on.
+        markPause(body.isPaused)
         save({ ...state, pausePeerMessages: body.isPaused }, now)
         return { ok: true }
       }
@@ -679,14 +725,15 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // Its id goes on the list in this save, before the connection exists: a save that fails leaves no connection (#2634).
         if (one.keepsQueued === true) save(withReceiver(rebindMessages(state, one, id => connections.has(id)), one.id, true), now)
         connections.set(one.id, one)
-        return { ...one, leaseMs: LEASE_MS }
+        // holds: a poll may name the claims its receiver holds. A receiver sends that only to a board that says so (#2751).
+        return { ...one, leaseMs: LEASE_MS, holds: true }
       }
       if (action === 'send') {
         const { source, secret, hostTurn, ...input } = body
         if (source === undefined && secret !== undefined) throw new Error('UNKNOWN_FIELD')
         const sender = source === undefined ? undefined : authenticated(source, secret, now)
         const from = sender === undefined ? 'board' : address(sender.agent, sender.session)
-        messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
+        messageFields(input, ['id', 'target', 'turn', 'text', 'answers', 'question'])
         const isKnown = state.messages.some(one => one.id === input.id)
         if (isStopping && !isKnown) throw new Error('BOARD_STOPPING')
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
@@ -783,7 +830,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         save(next.state, now)
         return next.result
       }
-      messageFields(body, action === 'receipt' ? ['connection', 'secret', 'id', 'nonce', 'status', 'reply', 'error'] : action === 'poll' ? ['connection', 'secret', 'turn', 'receive', 'reason'] : action === 'disconnect' ? ['connection', 'secret', 'turn', 'ended'] : ['connection', 'secret', 'turn'])
+      messageFields(body, action === 'receipt' ? ['connection', 'secret', 'id', 'nonce', 'status', 'reply', 'error'] : action === 'poll' ? ['connection', 'secret', 'turn', 'receive', 'reason', 'holds'] : action === 'disconnect' ? ['connection', 'secret', 'turn', 'ended'] : ['connection', 'secret', 'turn'])
       const one = authenticated(body.connection, body.secret, now)
       if (action === 'receipt') {
         const { connection: _id, secret: _secret, ...receipt } = body
@@ -803,17 +850,21 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // A reason says why this poll claims nothing, so it comes only beside receive false (#1511). Each poll says it again: a poll
       // without one, or with receive true, leaves none on the connection.
       if (body.reason !== undefined && (body.receive !== false || !(HOLD_REASONS as readonly unknown[]).includes(body.reason))) throw new Error('INVALID_RECEIVE')
+      // The claims this receiver's deliveries hold, each `<message id> <ACK code>` (#2751).
+      const holds = body.holds as string[] | undefined
+      if (holds !== undefined && !(Array.isArray(holds) && holds.length <= 8 && holds.every(one => typeof one === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127} [0-9a-f]{6}$/.test(one)))) throw new Error('INVALID_RECEIVE')
       const { reason: _said, ...rest } = one
       const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
       const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
       // While a Codex app wait for this conversation can still take an answer (#1840), its app-quit receiver takes nothing: a
       // claim would hide the answer from the wait, and the Stop hook holds the app's turn, so a resume would only be refused.
       const isWaitedOn = one.agent === 'codex' && one.surface === SURFACE_IDS.codexApp && codexWait.isOpen(one.session)
-      const claimed = one.contested || body.receive === false || isWaitedOn ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
+      const swept = holds === undefined || one.marksStart !== true || one.contested ? renewed : returnUnheld(renewed, next, holds, now)
+      const claimed = one.contested || body.receive === false || isWaitedOn ? { state: swept, messages: [] } : claimMessages(swept, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
       connections.set(one.id, next)
-      return { messages: claimed.messages.map(message => ({ ...message, prompt: deliveryText(message) })), leaseMs: LEASE_MS, contested: one.contested === true }
+      return { messages: claimed.messages.map(message => ({ ...message, prompt: deliveryText(message) })), leaseMs: LEASE_MS, contested: one.contested === true, ...(swept === renewed ? {} : { putBack: true }) }
     },
   }
 }
@@ -883,7 +934,8 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
   // stops waiting when the file appears, not after the wait, and sends a `before` the board never reads as passed, so a test
   // that never writes it shows what the hook does with the board's answer however slow the runner is (#2551).
   const takeGate = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_TAKE_GATE || undefined : undefined
-  const call = async (action: string, body: Record<string, unknown>, now: number): Promise<Record<string, unknown>> => {
+  // isNamed: the sender gave the message's id itself, as one that asks again does.
+  const call = async (action: string, body: Record<string, unknown>, now: number, isNamed = false): Promise<Record<string, unknown>> => {
     hasDeferred = false
     lastError = null
     isAbsent = false
@@ -922,6 +974,8 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         let owner: { pid?: unknown; url?: unknown }
         try { owner = JSON.parse(ownerRaw) as { pid?: unknown; url?: unknown } } catch { throw new Error('INVALID_SERVER_OWNER') }
         if (!owner || typeof owner !== 'object' || owner.pid !== pid || typeof owner.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(owner.url)) throw new Error('INVALID_SERVER_OWNER')
+        // Looked at once a board runs: its start has put a damaged file aside by then, so nothing changes before the send (#2771).
+        if (isNamed && isForgotten(root, String(body.id), now)) throw new Error('MESSAGE_HISTORY_LOST')
         return await new Promise<Record<string, unknown>>((done, fail) => {
           const url = new URL(owner.url as string)
           // This call ends the request itself when its time is up or the answer is too long to read. The error that ending

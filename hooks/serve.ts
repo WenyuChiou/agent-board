@@ -128,7 +128,7 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
     if (held === undefined) bySession.set(id, [one])
     else held.push(one)
   }
-  // A Done row names its session in `doneOf`, not as a live row, and says `doneState: 'idle'` only when its block waits (or for Claude, finished its Task list as state=done, #2667), is alive and
+  // A Done row names its session in `doneOf`, not as a live row, and says `doneState: 'idle'` only when its block waits, is alive and
   // is the only block that names the session (#2504). So a session with live rows reads only them, as before, and a session with
   // none reads idle only when every Done row of it says so; any other Done row leaves it with no state.
   const doneIdle = new Map<string, boolean>()
@@ -411,7 +411,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
-export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string }
+export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string }; update?: { latest: string }; updateLine?: string; hasLostMessages?: boolean }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt; send?: SendMode; session?: string; where?: string; canSend?: boolean; lineText?: string; isSending?: boolean; held?: Held; delivery?: Delivery }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
@@ -456,6 +456,7 @@ export const worktreeRepoName = (dir: string, gitFile: string, commonDir: string
 
 export type ServeModel = {
   warning?: string
+  told?: string
   isSharedLockBlocked?: true
   canRepairSharedLock?: true
   details?: string
@@ -956,6 +957,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const model: ServeModel = {
     counts: { ...view.overview, waiting: view.overview.waiting + remainingInbox(view, pending).filter(turn => turn.isQuestion).length },
     warning: view.warning,
+    ...(view.told === undefined ? {} : { told: view.told }),
     ...(view.isSharedLockBlocked ? { isSharedLockBlocked: true, ...(!isLan ? { canRepairSharedLock: true } : {}) } : {}),
     ...(view.details === undefined ? {} : { details: view.details }),
     ...(view.pruned === undefined ? {} : { pruned: view.pruned }),
@@ -1010,7 +1012,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     const found = doneRow === undefined || doneOf === undefined ? undefined : reachable(item.agent, doneOf, doneRow.target, targets)
     const route = found === undefined ? undefined : decisionFor(found)
     const receiptOf = isLan || item.isOwn ? {} : rowReceipt(item.agent, sessionId, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, item.at)
-    const doneSend = found !== undefined && found.reason !== 'busy' && route?.canSend === true ? {
+    const doneSend = found !== undefined && route?.canSend === true ? {
       send: found.scope === 'mailbox' ? 'mailbox' as const : 'connected' as const,
       session: found.session,
       where: '',
@@ -1087,6 +1089,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     model.update = group.update
     if (group.updateLine !== undefined) model.health = [...(model.health ?? []), group.updateLine]
   }
+  // Nothing can be sent from the page on the network, so it is told nothing about messages (#2771).
+  if (group?.hasLostMessages === true && !isLan) model.health = [...(model.health ?? []), s.serveMessagesLost]
   // Repository names are computed locally before folder paths are removed for a phone.
   if (isLan) {
     for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.finished, ...model.recent]) delete item.dir
@@ -1314,7 +1318,7 @@ export type ServeAction =
   | { type: 'hide'; key: string; text: string }
   | { type: 'unhide'; key: string | null }
   | { type: 'send'; target: AgentTarget; text: string; title: string }
-  | { type: 'message'; connection: Delivery; text: string; title: string; answers?: string }
+  | { type: 'message'; connection: Delivery; text: string; title: string; answers?: string; question?: string }
   | { type: 'refuse'; note: string }
 
 const MAX_REPLY = 4000
@@ -1424,8 +1428,10 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
   if (!isLan && !connected && connections.some(one => one.scope !== 'mailbox' && one.agent === (agent || 'claude') && one.session === native)) return { type: 'refuse', note: s.messagesContested }
   if (request.type === 'message') {
     const question = item.type === 'ask' ? item.ask.text : item.row.question ?? ''
-    if (isLan || !connected || (item.type === 'row' && item.row.nativeSession === undefined && connected.reason === 'busy') || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
-    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
+    // The line as the board holds it: what the AI asks can stand after the dash, and a turn's summary can repeat it there.
+    const line = item.type === 'ask' && item.ask.note !== '' && item.ask.note !== question ? `${question} — ${item.ask.note}` : question
+    if (isLan || !connected || connected.id !== request.connection || connected.turn !== request.turn || connected.session !== request.session || (request.asked ?? '') !== question || !text) return { type: 'refuse', note: s.messagesFailed }
+    return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' ? { question: line, ...(item.ask.questionId === undefined ? {} : { answers: item.ask.questionId }) } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
   if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }
@@ -1511,7 +1517,7 @@ const PAGE_WORDS = [
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'codexWaitCountdown', 'codexWaitRelease',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
-  'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
+  'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'answeredWorking', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'archiveGone', 'archiveNoAnswer', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
   'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
@@ -3502,8 +3508,8 @@ const PAGE_SCRIPT = String.raw`
     if (entry.node) toggleClass(entry.node, 'selected', true);
     if (entry.trigger) entry.trigger.setAttribute('aria-expanded', 'true');
   }
-  // The first screen describes work, so diagnostic identifiers and logs stay out of its labels.
-  function clean(value, maxLen) {
+  // The words as the AI wrote them, or the text inside a reply that came as data.
+  function wholeWords(value) {
     var text = String(value || '').trim();
     if (/^[{[]/.test(text)) {
       try {
@@ -3511,6 +3517,11 @@ const PAGE_SCRIPT = String.raw`
         text = typeof data === 'string' ? data : ['text', 'message', 'summary', 'content', 'reply'].map(function (key) { return data && data[key]; }).find(function (one) { return typeof one === 'string'; }) || w('pgUnreadableReply');
       } catch (e) {}
     }
+    return text;
+  }
+  // The first screen describes work, so diagnostic identifiers and logs stay out of its labels.
+  function clean(value, maxLen) {
+    var text = wholeWords(value);
     var limit = typeof maxLen === 'number' && maxLen > 0 ? maxLen : 220;
     return Array.from(text.replace(/\{\s*"[^"\n]*"\s*:[\s\S]*/g, '…')
       .replace(/\b[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{0,12}/gi, '…')
@@ -3792,9 +3803,12 @@ const PAGE_SCRIPT = String.raw`
     var project = clean(ref.repo || ask.project, Infinity);
     var projectName = project ? el('span', 'c-project', project) : null;
     if (projectName) projectName.title = project;
-    var text = clean(isStuck ? ask.title : ask.text);
-    var question = el('p', 'q', text);
-    question.setAttribute('title', text);
+    // Folded, a card says its question in two lines without paths and ids. Once it is opened, here, in the panel or in the
+    // phone's sheet, the whole question stands there: a path or its last condition may be what the answer depends on (#521).
+    var text = clean(isStuck ? ask.title : ask.text, Infinity);
+    var whole = wholeWords(isStuck ? ask.title : ask.text);
+    var question = el('p', 'q', isOlder || isCardOpen ? whole : text);
+    question.setAttribute('title', whole);
     var qToggle = null;
     var cardFold = null;
     var detailBtn = null;
@@ -3806,7 +3820,7 @@ const PAGE_SCRIPT = String.raw`
       detailBtn.className = 'card-detail-btn';
       detailBtn.hidden = !isWideDetail();
       detailBtn.setAttribute('aria-expanded', String(isWideDetail() && selectedKey === ref.key));
-      detailBtn.setAttribute('aria-label', w('pgDetailRail') + ': ' + text);
+      detailBtn.setAttribute('aria-label', w('pgDetailRail') + ': ' + clipShort(text, 220));
       detailBtn.setAttribute('title', w('pgDetailRail'));
       var peekSvg = cloneIcon('rail-peek-icon');
       if (peekSvg) detailBtn.appendChild(peekSvg);
@@ -3815,6 +3829,7 @@ const PAGE_SCRIPT = String.raw`
     var setCardOpen = function (next) {
       if (isOlder) return;
       toggleClass(card, 'open', next);
+      if (whole !== text) question.textContent = next ? whole : text;
       if (cardFold) cardFold.inert = !next;
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
@@ -3862,14 +3877,13 @@ const PAGE_SCRIPT = String.raw`
     var openTop = isOlder ? null : add(el('div', 'open-top'), cardSurf, routePill);
     if (openTop && openTop.firstChild) add(detailIn, openTop);
     if (!isOlder) {
-      var rawAskTask = String(ask.task || '');
-      var askTitle = clean(rawAskTask, Infinity);
-      if (askTitle && askTitle !== text) {
+      var askTitle = wholeWords(ask.task);
+      if (askTitle && askTitle !== whole) {
         if (Array.from(askTitle).length > 90) add(detailHost, clipped(clipShort(askTitle, 90), askTitle, 'c-task', 'ctask:' + key));
         else add(detailHost, el('p', 'c-task', askTitle));
       }
     }
-    if (isStuck) add(detailHost, el('p', 'note', clean(ask.stuck && ask.stuck.reason)));
+    if (isStuck) add(detailHost, el('p', 'note', wholeWords(ask.stuck && ask.stuck.reason)));
     else {
       if (ask.note) add(detailHost, clipped(clean(ask.noteLine || ask.note), ask.note, 'note', 'note:' + key));
       var askTask = clean(String(ask.task || ''));
@@ -4079,7 +4093,7 @@ const PAGE_SCRIPT = String.raw`
       cardFold.inert = !isCardOpen;
       if (!isCardRailSelected) add(cardFold, detailIn);
       add(body, cardFold);
-      if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
+      if (qToggle) pg.mores.push({ box: card, toggle: qToggle, setOpen: setCardOpen });
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
     if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
@@ -4122,7 +4136,7 @@ const PAGE_SCRIPT = String.raw`
         ref: ref,
         node: card,
         trigger: railTriggerKind === 'q' ? qToggle : detailBtn,
-        title: text,
+        title: whole,
         meta: [project, ageOf(ref)].filter(Boolean).join(' · '),
         renderBody: function () { return detailIn; },
       };
@@ -4234,7 +4248,7 @@ const PAGE_SCRIPT = String.raw`
       if (row.sent) add(inner, sentShown(row.sent));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
-      (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', wholeWords(question))); });
       // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has, with the
       // same line on how it arrives (#2504).
       if (sends(row.send) && row.lineText) add(inner, el('p', 'context', row.lineText));
@@ -4263,14 +4277,17 @@ const PAGE_SCRIPT = String.raw`
     // A plan-tool block with no title takes its current step as the title; only omit the step line when that title says all of it.
     if (sameName(stepRaw, title)) { step = ''; stepRaw = ''; }
     var isAnsweredWaiting = row.status === w('answeredWaiting');
-    // The section already says whether the step is the last finished one or where the work stopped.
-    var isStepShown = !isAnsweredWaiting && (section === 'working' || section === 'stopped');
-    var rawDetail = section === 'others' && !isAnsweredWaiting ? lastFinishedRaw : isStepShown ? stepRaw : '';
-    var detail = section === 'others' && !isAnsweredWaiting ? lastFinished : isStepShown ? step : '';
+    var isAnswered = isAnsweredWaiting || row.status === w('answeredWorking');
+    // The section already says whether the step is the last finished one or where the work stopped. A task of the person's own
+    // says To do before its step, so there it is the next one: a finished step after To do read as still to do.
+    var isLastShown = !isAnswered && section === 'others' && !row.isOwn;
+    var isStepShown = !isAnswered && (section === 'working' || section === 'stopped' || section === 'others' && row.isOwn);
+    var rawDetail = isLastShown ? lastFinishedRaw : isStepShown ? stepRaw : '';
+    var detail = isLastShown ? lastFinished : isStepShown ? step : '';
     // The same guard the terminal uses: a row the collapse already reads as
     // ended keeps today's stopped wording, not the grey unsure label.
     var isUnsureRow = row.rowState === 'unsure' && row.auto !== 'ended';
-    var status = isAnsweredWaiting ? w('answeredWaiting') : isUnsureRow ? w('rowUnsure', row.when) : ref.kind === 'stuck' || row.stuck ? w('pgStuck') : row.isOwn && section !== 'done' && section !== 'stopped' ? w('pgTodo') : '';
+    var status = isAnswered ? row.status : isUnsureRow ? w('rowUnsure', row.when) : ref.kind === 'stuck' || row.stuck ? w('pgStuck') : row.isOwn && section !== 'done' && section !== 'stopped' ? w('pgTodo') : '';
     var sameTitle = (pg.titleCounts && pg.titleCounts[title] || 0) > 1 ? clean(row.contextLine || row.context) : '';
     var project = showProject ? clean(ref.repo || row.project) : '';
     if (sameName(project, title)) project = '';
@@ -5753,6 +5770,7 @@ const PAGE_SCRIPT = String.raw`
     var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
     if (lockBanner) parts.push(lockBanner);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
+    if (model.told) parts.push(el('p', 't-alert', String(model.told)));
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.cardList = null;
     var asked = approvalSection(latestApprovals);
@@ -6010,9 +6028,9 @@ const PAGE_SCRIPT = String.raw`
       heardFromBoard();
       if (data.barStyle) barStyleShown(data.barStyle);
       if (data.lang && !settingsLanguage.disabled) { languageKept = data.lang; settingsLanguage.value = data.lang; }
-      notifyWaiting(data.model);
       connections = data.messaging && data.messaging.connections || [];
       latestApprovals = data.approvals || null;
+      notifyWaiting(data.model);
       approvalsSwitchShown(latestApprovals);
       versionSwitchShown(data.versionCheck);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });
@@ -6199,10 +6217,14 @@ const PAGE_SCRIPT = String.raw`
       var isInside = false;
       for (var node = active; node; node = node.parentNode) if (node === one.box || node === one.toggle) isInside = true;
       if (!isInside && !isIdle) return;
-      toggleClass(one.box, 'open', false);
-      one.fold.inert = true;
-      one.toggle.setAttribute('aria-expanded', 'false');
-      opened[one.openKey || ('more:' + one.key)] = false;
+      // A question card folds by its own rule: its words change with it (#521).
+      if (one.setOpen) one.setOpen(false);
+      else {
+        toggleClass(one.box, 'open', false);
+        one.fold.inert = true;
+        one.toggle.setAttribute('aria-expanded', 'false');
+        opened[one.openKey || ('more:' + one.key)] = false;
+      }
       if (isInside && active !== one.toggle) one.toggle.focus();
     });
   });

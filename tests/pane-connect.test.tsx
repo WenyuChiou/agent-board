@@ -1020,6 +1020,23 @@ test('a changed hook of ours in Codex is still announced, since Codex asks to ap
   expect(seen.notified[0]).toContain('尚未確認目前 Codex hook 的核准狀態。請檢查 /hooks；已有的受管理回報指示會保留。')
 })
 
+test('hooks of ours that change in Codex a second time are announced with the approval they need again', { options: { autoConnect: true } }, async ($, on) => {
+  const earlier = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex turn || true", timeout: 1 }] }], SessionEnd: [{ hooks: [{ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex end || true", timeout: 3 }] }] } }, null, 2) + '\n'
+  const ours = '/home/me/.codex/hooks.json'
+  // An earlier start already told the person about the approval, and Codex was never seen to have it.
+  const told = JSON.stringify({ version: 1, revision: 1, disabled: false, owned: {}, notified: ['codex:approval'] })
+  const world: World = { files: new Map([[ours, earlier], [controlFile, told]]), mtime: 1, hasTasks: true, ran: [] }
+  engineBeneath(on, world)
+  const seen = outside(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  // The notice goes out before the pass is acknowledged, which ends the setup.
+  await world.setupDone
+  expect(JSON.parse(world.files.get(ours) ?? '{}').hooks.Stop[0].hooks[0].timeout).toBe(610)
+  expect(seen.notified).toHaveLength(1)
+  expect(seen.notified[0]).toContain('已自動接上：Codex。')
+  expect(seen.notified[0]).toContain('尚未確認目前 Codex hook 的核准狀態。請檢查 /hooks')
+})
+
 test('a first connection to a config holding only an empty hook list is still announced', { options: { autoConnect: true } }, async ($, on) => {
   // Taking our hooks out of this config would drop the empty list, though none of ours is in it.
   const world: World = { files: new Map([['/home/me/.codex/hooks.json', '{"hooks":{"PreToolUse":[]}}']]), mtime: 1, hasTasks: true, ran: [] }

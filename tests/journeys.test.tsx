@@ -78,7 +78,7 @@ describe('L1 first run', () => {
 
     expect(await ui.find({ type: 'Text', text: 'No work in progress right now.' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Once Claude starts on a Task list/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /npx @wenyuchiou\/agent-board setup/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /npx @wenyuchiou\/agent-board@\d+\.\d+\.\d+ setup/ })).toBeDefined()
     noMachineIds(visiblePaneText(await ui.drawn()), world)
 
     world.files.set(FILE, block())
@@ -284,7 +284,7 @@ describe('L3 across agents and sessions', () => {
     expect(page.counts.waiting).toBe(0)
     expect(page.counts.active).toBe(1)
     expect(page.groups).toHaveLength(1)
-    expect(page.groups[0]).toMatchObject({ project: 'api-gateway', rows: [{ title: 'Set the retry limit', done: 0, isAsking: false, status: EN.answeredWaiting, steps: [{ text: 'Retry limit', status: 'todo' }, { text: 'Apply the retry limit', status: 'todo' }] }] })
+    expect(page.groups[0]).toMatchObject({ project: 'api-gateway', rows: [{ title: 'Set the retry limit', done: 0, isAsking: false, status: EN.answeredWorking, steps: [{ text: 'Retry limit', status: 'todo' }, { text: 'Apply the retry limit', status: 'todo' }] }] })
     for (const visible of Object.values(surfaces)) {
       noMachineIds(visible, world)
       expect(visible).not.toContain('1 waiting')

@@ -229,6 +229,37 @@ Object.defineProperty(performance, 'now', { configurable: true, value: () => ${n
 `)
   return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
 }
+// The environment of a recovery pass whose own limit never comes: a slow runner can use up its 1.8 s before the pass has applied
+// its events, which then wait for the next pass, as they should (#2858). Both clocks the limit reads stand still, not one of the
+// two (#2653). For a board nothing else holds for long: a pass that finds the lock taken waits until it is free.
+const noPassLimit = f => {
+  const preload = join(f.home, 'no-pass-limit.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const at = Date.now(), now = performance.now()
+Date.now = () => at
+Object.defineProperty(performance, 'now', { configurable: true, value: () => now })
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
+// The fixture for hooks that never run out of their own time. An agy hook has three seconds, two of them for the board script; one that
+// needs longer on a slow runner queues its event for the next hook, as it should (#2858). Here the clocks of a hook and of the board
+// script it starts stand still at the one moment the hook began (its launch's own stamp, where it has one), and the limit the hook
+// gives the board script is taken off that one call. What stays is the test's own limit on the whole command, and the 2.7 s a hook
+// that has started waits for its input, which the test writes as it starts the command. For a board nothing else holds, as above.
+const noHookLimit = f => {
+  const preload = join(f.home, 'no-hook-limit.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const child = require('node:child_process')
+const stamp = process.argv.indexOf('--hook-started') + 1, { spawnSync } = child
+const at = Number(process.env.TEST_HOOK_BEGAN ?? (stamp > 0 ? process.argv[stamp] : Date.now()))
+process.env.TEST_HOOK_BEGAN = String(at)
+Date.now = () => at
+Object.defineProperty(performance, 'timeOrigin', { configurable: true, value: at })
+Object.defineProperty(performance, 'now', { configurable: true, value: () => 0 })
+child.spawnSync = (file, args, options) => spawnSync(file, args, args.includes('--hook-deadline') && args[1] !== '--mailbox' && Number.isInteger(options.timeout) && options.timeout > 0 ? { ...options, timeout: undefined } : options)
+`)
+  return { ...f, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }
+}
 const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
 
 const hookFailure = result => JSON.stringify({ status: result.status, signal: result.signal, error: result.error && { code: result.error.code, message: result.error.message }, termination: result.termination, stdout: result.stdout, stderr: result.stderr })
@@ -1407,7 +1438,7 @@ test('a replayed hook event never claims a mailbox message', async () => mailbox
   f.seed()
   const pending = join(f.root, 'pending', '000000000000001-replay.json')
   f.save(pending, JSON.stringify({ version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session, now: new Date().toISOString(), at: Date.now(), isPrompt: false, isBoardPrompt: false, payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'replay-turn' } }))
-  const result = spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--recover-hooks'], { cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  const result = spawnSync(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--recover-hooks'], { cwd: f.home, env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(result.status, 0, result.stderr)
   assert.equal(JSON.parse(result.stdout).processed, 1)
   assert.equal(f.state().messages[0].status, 'queued')
@@ -5080,7 +5111,7 @@ test('a late Codex worker queues an ISO event time and recovery preserves it', t
   assert.equal(queued.at, at)
   assert.equal(queued.now, now)
   assert.ok(Number.isFinite(Date.parse(queued.now)))
-  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
   const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
   const saved = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
   assert.equal(saved.turn, 'late-iso-turn')
@@ -5103,7 +5134,7 @@ test('recovery derives the original event time for legacy raw entries without no
     argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {},
     payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'legacy-raw-turn' },
   }))
-  assert.equal(f.command(['--recover-hooks']).status, 0)
+  assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
   const owner = createHash('sha256').update(`codex:${session}`).digest('hex')
   const saved = JSON.parse(readFileSync(join(f.root, 'sessions', `${owner}.json`), 'utf8'))
   assert.equal(saved.turn, 'legacy-raw-turn')
@@ -5485,7 +5516,8 @@ test('a raw entry with an unknown flag or environment variable is dropped, not a
   ].entries()) f.save(join(f.root, 'pending', `${index}.raw.json`), JSON.stringify(bad))
   const control = { ...entry, payload: { ...entry.payload, session_id: 'valid-raw-session' } }
   f.save(join(f.root, 'pending', 'valid.raw.json'), JSON.stringify(control))
-  assert.equal(f.event('UserPromptSubmit').status, 0)
+  // An explicit report goes through the whole queue; a hook stops at its own time limit and leaves the rest (#2852).
+  assert.equal(f.report().status, 0)
   assert.deepEqual(pendingFiles(f), [])
   const validOwner = createHash('sha256').update('codex:valid-raw-session').digest('hex')
   const record = JSON.parse(readFileSync(join(f.root, 'sessions', `${validOwner}.json`)))
@@ -5654,7 +5686,7 @@ test('a report stopped by the lock names agent-board doctor', () => fixture(f =>
   const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
   const direct = f.command(['--codex-report', '--lang', 'en'], report)
   assert.equal(direct.status, 1, direct.stderr)
-  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
+  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run npx @wenyuchiou\/agent-board doctor\./)
   const worker = join(f.root, 'agent-board-hook.mjs')
   const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
     env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
@@ -6437,6 +6469,21 @@ for (const isWindows of [false, true]) test(`the ${isWindows ? 'PowerShell' : 's
   const log = hookLog(f)
   assert.match(log, /REPORTER_FAILED/)
   assert.doesNotMatch(log, /SECRET-PROMPT-WORDS|REPORTER_TIMEOUT/)
+}))
+
+test('the PowerShell reporter logs only REPORTER_FAILED when it cannot build the metadata of a complete prompt (#2003)', { skip: process.platform !== 'win32' }, () => fixture(async f => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, 'progress-report.ps1'), preload = join(f.home, 'failing-classifier.cjs')
+  const anchor = '      $metadata = New-Object Collections.Specialized.OrderedDictionary', source = reporterPs1()
+  assert.equal(source.split(anchor).length, 2, 'metadata build anchor must be unique')
+  f.save(script, source.replace(anchor, () => "      throw 'SYNTHETIC_METADATA_FAILURE'\n" + anchor))
+  f.save(preload, 'process.exit(1)\n')
+  const out = await nativeProcess(powershellPath(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'],
+    { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }, JSON.stringify({ session_id: 'synthetic-no-metadata', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.error, undefined, hookFailure(out))
+  assert.equal(out.status, 0, hookFailure(out))
+  assert.deepEqual(readdirSync(inbox), [])
+  assert.deepEqual(hookLog(f).match(/REPORTER_\w+|INCOMPLETE_INPUT/g), ['REPORTER_FAILED'])
+  assert.doesNotMatch(hookLog(f), /SECRET-PROMPT-WORDS/)
 }))
 
 // The sh watchdog can fire as a failed classifier exits, or after it exited and before the move: either way one
@@ -8033,6 +8080,90 @@ test('removing Hermes leaves the shared skill Codex uses when Hermes\'s skills f
   assert.equal(removed.status, 0, removed.stderr + removed.stdout)
   assert.equal(readFileSync(f.skill, 'utf8'), wanted, "Codex's skill stays")
 }))
+test('removing one of two AIs whose skills folders are linked leaves the one skill for the other, in either order (#2849)', async () => {
+  for (const [first, second] of [['hermes', 'codex'], ['codex', 'hermes']]) await fixture(f => {
+    const alias = linkHermesSkills(f)
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const wanted = readFileSync(f.skill, 'utf8')
+    const removed = f.install('--remove', '--agent', first, '--json', '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.equal(existsSync(f.skill) && readFileSync(f.skill, 'utf8') === wanted, true, `${second} still has its skill after ${first} is removed`)
+    assert.deepEqual(JSON.parse(removed.stdout).keptShared.find(one => one.file === (first === 'hermes' ? alias : f.skill))?.usedBy, [second])
+    assert.equal(existsSync(join(f.root, `install-${first}.json`)), false)
+    assert.equal(f.install('--remove', '--agent', second, '--apply').status, 0)
+    assert.equal(existsSync(f.skill), false, 'the last removal takes it')
+  })
+})
+
+test('removing two AIs with linked skills folders in one run takes the one skill, and an own folder goes with its AI (#2849)', async () => {
+  await fixture(async f => {
+    linkHermesSkills(f)
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const removed = await startPublic(f, f.env, '--remove', '--agent', 'hermes,codex', '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.equal(existsSync(f.skill), false)
+  })
+  await fixture(f => {
+    for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const own = join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
+    assert.equal(existsSync(own), true)
+    assert.equal(f.install('--remove', '--agent', 'hermes', '--apply').status, 0)
+    assert.deepEqual([own, f.skill].map(file => existsSync(file)), [false, true])
+  })
+})
+
+test('a Hermes skill that is itself a link to the shared one goes with Hermes, and Codex keeps the shared one (#2849)', t => fixture(f => {
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  const own = join(f.home, '.hermes', 'skills', 'agent-board', 'SKILL.md')
+  rmSync(own)
+  try { symlinkSync(f.skill, own, 'file') } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) { t.skip('this account cannot make file links'); return }
+    throw error
+  }
+  assert.equal(f.install('--remove', '--agent', 'hermes', '--apply').status, 0)
+  assert.throws(() => lstatSync(own), { code: 'ENOENT' })
+  assert.equal(existsSync(f.skill), true)
+}))
+
+test('a shared skill that is itself a link leaves nothing behind once each AI is removed, also with linked skills folders (#2849)', t => fixture(f => {
+  linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex', 'antigravity']) assert.equal(f.install('--agent', agent, '--lang', 'en', '--apply').status, 0)
+  const target = join(f.home, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')
+  assert.equal(readFileSync(target, 'utf8'), readFileSync(f.skill, 'utf8'))
+  rmSync(f.skill)
+  try { symlinkSync(target, f.skill, 'file') } catch (error) {
+    if (['EPERM', 'EACCES'].includes(error.code)) { t.skip('this account cannot make file links'); return }
+    throw error
+  }
+  for (const agent of ['hermes', 'antigravity', 'codex']) assert.equal(f.install('--remove', '--agent', agent, '--apply').status, 0)
+  for (const file of [f.skill, target]) assert.throws(() => lstatSync(file), { code: 'ENOENT' })
+}))
+
+test('a linked skill that only the removed AI has in its record as it is now goes with that AI (#2849)', () => fixture(f => {
+  const skills = join(f.home, '.gemini', 'config', 'skills')
+  mkdirSync(skills, { recursive: true })
+  mkdirSync(join(f.home, '.hermes'), { recursive: true })
+  symlinkSync(skills, join(f.home, '.hermes', 'skills'), process.platform === 'win32' ? 'junction' : 'dir')
+  for (const agent of ['hermes', 'antigravity']) assert.equal(f.install('--agent', agent, '--lang', 'en', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--lang', 'zh-TW', '--apply').status, 0)
+  for (const agent of ['hermes', 'antigravity']) {
+    const removed = f.install('--remove', '--agent', agent, '--apply')
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+  }
+  assert.equal(existsSync(join(skills, 'agent-board', 'SKILL.md')), false, 'no skill is left without a record')
+}))
+
+test('a linked skill that disappears while a removal looks at it does not stop the removal (#2849)', () => fixture(f => {
+  const own = linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  // Another program deletes the file between setup's look at the entry and its read of the bytes.
+  const preload = join(f.home, 'gone-meanwhile.cjs')
+  f.save(preload, `const fs = require('node:fs')\nconst lstat = fs.lstatSync\nlet isGone = false\nfs.lstatSync = (file, ...rest) => {\n  const stat = lstat(file, ...rest)\n  if (!isGone && String(file) === ${JSON.stringify(own)}) { isGone = true; fs.unlinkSync(file) }\n  return stat\n}\nrequire('node:module').syncBuiltinESMExports()\n`)
+  f.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`
+  const preview = f.install('--remove', '--agent', 'hermes')
+  assert.equal(preview.status, 0, preview.stderr + preview.stdout)
+  assert.equal(existsSync(f.skill), false, 'the other program deleted it')
+}))
 const newNamesOf = (f, agent) => Object.keys(recordOf(f, agent).files).filter(file => file.endsWith('.new')).sort()
 // An environment in which setup stops the first time it looks at a path of this name, says so by writing `at`, and goes
 // on once `go` exists. It holds no lock while it waits, as setup takes the install lock only to apply.
@@ -8775,7 +8906,7 @@ test('an unreadable report step names its first sixty characters and the accepte
   const step = `Synthetic invalid step ${'z'.repeat(70)}`
   const result = f.command(['--report', '--lang', 'en'], { title: 'Invalid step', state: 'working', steps: [step] })
   assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /INVALID_STEP/)
+  assert.doesNotMatch(result.stderr, /INVALID_STEP|AGENT_BOARD_DETAIL/)
   assert.ok(result.stderr.includes(step.slice(0, 60)))
   assert.ok(!result.stderr.includes(step.slice(0, 61)))
   assert.ok(result.stderr.includes('- [ ] step'))
@@ -8783,16 +8914,55 @@ test('an unreadable report step names its first sixty characters and the accepte
   for (const bad of ['- [z] Unknown mark', '- [ ]', 'x'.repeat(501)]) {
     const rejected = f.command(['--report', '--lang', 'en'], { title: 'Invalid step', state: 'working', steps: [bad] })
     assert.notEqual(rejected.status, 0)
-    assert.match(rejected.stderr, /INVALID_STEP/)
+    assert.match(rejected.stderr, /^Cannot read the step .* up to 500 characters\.\r?\n$/)
     assert.ok(rejected.stderr.includes('- [ ] step'))
   }
-  for (const [bad, expected] of [['- [z]  Keep   spacing', '- [z]  Keep   spacing'], [{ toString: null }, '{\\"toString\\":null}']]) {
+  for (const [bad, expected] of [['- [z]  Keep   spacing', '- [z]  Keep   spacing'], [{ toString: null }, '{"toString":null}']]) {
     const rejected = f.command(['--report', '--lang', 'en'], { title: 'Invalid step', state: 'working', steps: [bad] })
     assert.notEqual(rejected.status, 0)
-    assert.match(rejected.stderr, /INVALID_STEP/)
+    assert.match(rejected.stderr, /^Cannot read the step /)
     assert.ok(rejected.stderr.includes(expected), rejected.stderr)
     assert.ok(rejected.stderr.includes('- [ ] step'))
   }
+}))
+
+test('a report refused for its own input says what is wrong in plain words, and a failed save keeps its code (#1274)', () => fixture(async f => {
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  assert.equal(f.install('--apply').status, 0)
+  const typed = (text, ...args) => spawnSync(process.execPath, [f.script, '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--report', ...args], { env: { ...f.env }, input: text, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  const good = { title: 'Synthetic report', state: 'working', steps: ['- [ ] First'] }
+  for (const lang of Object.keys(STRINGS)) {
+    const s = STRINGS[lang]
+    for (const [text, reason] of [
+      ['plain words', 'INVALID_JSON'], ['{"title":', 'INVALID_JSON'], ['', 'INVALID_JSON'], ['[]', 'INVALID_JSON_OBJECT'],
+      [JSON.stringify({ ...good, state: undefined }), 'INVALID_STATE'], [JSON.stringify({ ...good, steps: 'First' }), 'INVALID_STEPS'],
+      [JSON.stringify({ ...good, state: 'done' }), 'UNFINISHED_STEPS'], [JSON.stringify({ ...good, title: 'x'.repeat(501) }), 'INVALID_TEXT'],
+      [JSON.stringify({ ...good, context: 'x'.repeat(501) }), 'INVALID_TEXT'], [JSON.stringify(good), 'UNSUPPORTED_AGENT'],
+    ]) {
+      const refused = typed(text, '--lang', lang, ...(reason === 'UNSUPPORTED_AGENT' ? ['--agent', 'nobody'] : []))
+      assert.equal(refused.status, 1, `${lang} ${reason}`)
+      assert.notEqual(s.reporterBadInput(reason), '', `${lang} ${reason}`)
+      assert.equal(refused.stderr, `${s.reporterBadInput(reason)}\n`)
+      assert.doesNotMatch(refused.stderr, /[A-Z]{4,}_|UNKNOWN/)
+      assert.equal(readFileSync(f.progress, 'utf8'), '', `${lang} ${reason} wrote nothing`)
+    }
+  }
+  // A refused step is quoted on the one line of its message, also when it holds a line break of its own.
+  const broken = typed(JSON.stringify({ ...good, steps: ['First\nSecond'] }), '--lang', 'en')
+  assert.equal(broken.stderr, `${STRINGS.en.reporterInvalidStep('First Second')}\n`)
+  // The hook guard reads the code from the brackets, so a call with its deadline keeps it.
+  const guarded = typed('plain words', '--lang', 'en', '--hook-deadline', String(Date.now() + 10_000))
+  assert.equal(guarded.stderr, `${STRINGS.en.reporterFailed('INVALID_JSON')}\n`)
+  // A record the disk refuses to read is not the report's fault: a failed save keeps its words and its code.
+  assert.equal(typed(JSON.stringify(good)).status, 0)
+  const saved = readFileSync(f.progress, 'utf8')
+  const record = join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json')
+  rmSync(record)
+  mkdirSync(record)
+  const failed = typed(JSON.stringify(good), '--lang', 'en')
+  assert.equal(failed.status, 1)
+  assert.match(failed.stderr, /^The report could not be saved \(EISDIR\)/)
+  assert.equal(readFileSync(f.progress, 'utf8'), saved)
 }))
 
 test('done reports refuse unfinished steps even beyond the forty kept on the board', () => fixture(f => {
@@ -8800,7 +8970,7 @@ test('done reports refuse unfinished steps even beyond the forty kept on the boa
   const steps = Array.from({ length: 40 }, (_, index) => `- [X] Finished ${index + 1}`)
   const rejected = f.command(['--report'], { title: 'Not done', state: 'done', steps: [...steps, '* Pending'] })
   assert.notEqual(rejected.status, 0)
-  assert.match(rejected.stderr, /UNFINISHED_STEPS/)
+  assert.match(rejected.stderr, /can only have steps marked \[x\] or \[-\]/)
   assert.equal(readFileSync(f.progress, 'utf8'), '')
   const accepted = f.command(['--report'], { title: 'Done', state: 'done', steps: [...steps, '* [x] Finished 41'] })
   assert.equal(accepted.status, 0, accepted.stderr)
@@ -10091,7 +10261,7 @@ test('a future queued Codex prompt cannot move the clock past a real chat reply'
     at: original.appliedAt, now: new Date(future).toISOString(), isPrompt: false, isBoardPrompt: false,
     payload: { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'future-display-turn' },
   }))
-  const recovered = f.command(['--recover-hooks'])
+  const recovered = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(recovered.status, 0, recovered.stderr)
   assert.deepEqual(JSON.parse(recovered.stdout), { recoveryVersion: 1, processed: 2, pending: 0 })
   assert.deepEqual(sessionRecord(f, session), original)
@@ -12034,10 +12204,18 @@ test('OpenClaw progress_card derives omitted fields from steps and uses the host
 test('#2047 an OpenClaw turn that ends on a question shows that question, and nothing else of the reply reaches the board', () => fixture(async f => {
   assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
   // The installed plugin, with its report command wrapped by a recorder that logs every report the plugin
-  // sends (arguments and stdin) and then runs the real writer with the same input.
-  const installed = readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8')
-  const writer = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
-  assert.ok(writer, 'the report command in the installed plugin')
+  // sends (arguments and stdin) and then runs the real writer with the same input. A late report is queued or dropped on
+  // purpose. This test asks what a report says, not how fast it is, and the recorder starts one more process inside the
+  // plugin's two seconds: so its copies of the plugin and of the hook worker have a limit no computer reaches.
+  const patient = (text, limit, far) => {
+    assert.ok(text.includes(limit), limit)
+    return text.replaceAll(limit, far)
+  }
+  const installed = patient(patient(readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8'), 'Date.now() + 2000', 'Date.now() + 60000'), "Error('HOOK_TIMEOUT')), 2000)", "Error('HOOK_TIMEOUT')), 60000)")
+  const own = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
+  assert.ok(own, 'the report command in the installed plugin')
+  const patientWorker = join(f.root, 'agent-board-hook-without-limit.mjs'), writer = JSON.stringify(patientWorker)
+  writeFileSync(patientWorker, patient(readFileSync(JSON.parse(own), 'utf8'), '"openclaw":{"timeout":3000}', '"openclaw":{"timeout":61000}'))
   const sent = join(f.home, 'openclaw-reports.jsonl'), recorder = join(f.home, 'openclaw-recorder.mjs')
   writeFileSync(recorder, `import { appendFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -12049,7 +12227,7 @@ process.stderr.write(result.stderr ?? '')
 process.exit(result.status ?? 1)
 `)
   const wrapped = join(f.root, 'adapters', 'openclaw', 'agent-board-local-recorded.mjs')
-  writeFileSync(wrapped, installed.replace(`[${writer}`, `[${JSON.stringify(recorder)}`))
+  writeFileSync(wrapped, installed.replace(`[${own}`, `[${JSON.stringify(recorder)}`))
   const plugin = (await import(pathToFileURL(wrapped))).default
   const reports = () => existsSync(sent) ? readFileSync(sent, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
   const work = join(f.home, 'work')
@@ -12087,7 +12265,7 @@ process.exit(result.status ?? 1)
     for (const [index, text] of texts.entries()) await replies.handle({ stream: 'assistant', sessionId: id, runId: run, data: typeof text === 'string' ? { itemId: `${run}-item-${index}`, text, delta: text } : text })
     // While the run works, the assistant events send nothing and the card shows no question.
     assert.equal(reports().length, before, 'no report from an assistant event')
-    assert.equal(record(id).state, 'working')
+    assert.equal(record(id).state, 'working', `the start of ${run} reached its record\n${hookLog(f)}`)
     assert.equal(record(id).asked, undefined)
     await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase } })
     assert.equal(reports().length, before + 1, 'one report at the run end')
@@ -13954,7 +14132,7 @@ test('#2044 a Grok or Hermes event queued while the board was busy files under i
     assert.equal(raw.status, 0, raw.stderr)
   }
   assert.equal(pendingFiles(f).filter(name => name.endsWith('.raw.json')).length, 2)
-  const recovered = f.command(['--recover-hooks'])
+  const recovered = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(recovered.status, 0, recovered.stderr)
   assert.deepEqual(pendingFiles(f), [])
   const text = readFileSync(f.progress, 'utf8')
@@ -14470,7 +14648,7 @@ test('L5 locked file: the hook retries, exits 0, and the Stop event lands on the
   assert.ok(Number.isFinite(entry.at))
   assert.ok(files[0].startsWith(`${String(entry.at).padStart(15, '0')}-`))
   assert.equal(entry.progress, f.progress)
-  assert.deepEqual(entry.payload, { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1', has_response: true })
+  assert.deepEqual(entry.payload, { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-1', has_response: true, asks_nothing: true })
   unlinkSync(locked.marker)
   const nextSession = 'test-codex-session-456'
   const next = f.event('UserPromptSubmit', 'turn-2', { session_id: nextSession })
@@ -14690,7 +14868,7 @@ const r2622Record = (f, agent, id) => JSON.parse(readFileSync(join(f.root, 'sess
 const r2622Shape = record => ({ state: record.state, steps: record.steps, asked: record.asked, askedRevision: record.askedRevision, events: record.events })
 const r2622RawFiles = f => pendingFiles(f).filter(name => name.endsWith('.raw.json'))
 const r2622Drain = f => {
-  const result = f.command(['--recover-hooks'])
+  const result = f.command(['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), [])
 }
@@ -14923,7 +15101,7 @@ test('a second board on the same data root still queues and applies while the fi
   assert.equal(viaWorker.status, 0, hookFailure(viaWorker))
   assert.deepEqual(r2622Counts(f), { [f.progress]: 300, [resolve(other)]: 2 })
   unlinkSync(locked.marker)
-  const drained = r2622Board(f, other, ['--recover-hooks'])
+  const drained = r2622Board(f, other, ['--recover-hooks'], undefined, noPassLimit(f))
   assert.equal(drained.status, 0, drained.stderr)
   assert.deepEqual(r2622Counts(f), { [f.progress]: 300 })
   assert.deepEqual(Object.fromEntries(pendingFiles(f).map(name => [name, readFileSync(join(f.root, 'pending', name), 'utf8')])), first, 'the first board\'s copies are untouched')
@@ -16149,7 +16327,8 @@ test('Antigravity reports its own waiting question with the command bound by nat
     const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))[connector === 'connect' ? 'agent-board' : 'agent-board-local']
     const conversationId = 'synthetic-agy-question-session'
     const payload = { conversationId, session_id: 'synthetic-foreign-session', invocationNum: 0, transcriptPath: 'PRIVATE_TRANSCRIPT_DO_NOT_OPEN', prompt: 'PRIVATE_PROMPT', toolCall: { args: 'PRIVATE_TOOL' } }
-    const fire = event => fireCommand(f, hooks[event][0].command, JSON.stringify(payload))
+    const unlimited = noHookLimit(f)
+    const fire = event => fireCommand(unlimited, hooks[event][0].command, JSON.stringify(payload))
     const started = await fire('SessionStart')
     assert.equal(started.status, 0, hookFailure(started))
     const context = nativeReportContext(started, `${connector} ${lang}`, () => hookLog(f))
@@ -16166,7 +16345,7 @@ test('Antigravity reports its own waiting question with the command bound by nat
     const foreign = '<!-- auto session=abcdef12 agent=opencode state=waiting updated=2026-10-24T00:00:00Z -->\n### Foreign question\n- [?] Blue or green?\n<!-- /auto session=abcdef12 -->\n'
     f.save(progress, readFileSync(progress, 'utf8') + foreign)
     const steps = ['- [x] Synthetic first step', '- [x] Synthetic second step', '- [?] Blue or green?']
-    const report = await fireCommand(f, command, JSON.stringify({ title: 'Synthetic Antigravity question', project: 'Synthetic test', state: 'waiting', steps }))
+    const report = await fireCommand(unlimited, command, JSON.stringify({ title: 'Synthetic Antigravity question', project: 'Synthetic test', state: 'waiting', steps }))
     assert.equal(report.status, 0, hookFailure(report))
     const block = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex').slice(0, 8)
     assert.equal(JSON.parse(report.stdout).block, block)
@@ -16194,7 +16373,7 @@ test('antigravity: one synthetic agy turn reaches the board through the connecte
   const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))['agent-board']
   const conversationId = 'synthetic-agy-turn'
   for (const [event, [hook]] of Object.entries(hooks)) {
-    const result = await fireCommand(f, hook.command, JSON.stringify({ conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' }))
+    const result = await fireCommand(noHookLimit(f), hook.command, JSON.stringify({ conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' }))
     assert.equal(result.status, 0, `${event} ${hookFailure(result)}`)
     if (event === 'SessionStart') assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
     else assert.equal(result.stdout.trim(), '{}', event)
@@ -16269,7 +16448,7 @@ test('manual hook recovery drains a queued final Stop without waiting for stdin'
   assert.equal(source.payload.hook_event_name, 'Stop')
   unlinkSync(locked.marker)
   const isolated = ['--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes')]
-  const recovered = await nativeProcess(process.execPath, [f.script, ...isolated, '--recover-hooks'], f.env, '', callback => setTimeout(callback, 10000), stopNativeTree, { isInputOpen: true })
+  const recovered = await nativeProcess(process.execPath, [f.script, ...isolated, '--recover-hooks'], { ...f.env, ...noPassLimit(f) }, '', callback => setTimeout(callback, 10000), stopNativeTree, { isInputOpen: true })
   assert.equal(recovered.error, undefined, hookFailure(recovered))
   assert.equal(recovered.status, 0, hookFailure(recovered))
   assert.deepEqual(JSON.parse(recovered.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
@@ -16315,7 +16494,7 @@ test('manual hook recovery drops stale metadata and leaves other boards and mess
   const invoked = join(f.home, 'unexpected-model-send')
   const standIn = join(f.home, 'unexpected-model-send.cjs')
   f.save(standIn, `require('node:fs').writeFileSync(${JSON.stringify(invoked)}, 'invoked')\n`)
-  const result = f.command(['--recover-hooks', '--messages-dir', dirname(messages)], undefined, { AGENT_BOARD_CODEX: standIn })
+  const result = f.command(['--recover-hooks', '--messages-dir', dirname(messages)], undefined, { ...noPassLimit(f), AGENT_BOARD_CODEX: standIn })
   assert.equal(result.status, 0, result.stderr)
   // The result counts this selected board; a different board's queue remains below.
   assert.deepEqual(JSON.parse(result.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
@@ -16472,7 +16651,7 @@ const heldLockRecovery = async (f, slowStart) => {
     assert.equal(pendingFiles(f).length, 1)
     assert.equal(JSON.parse(readFileSync(recovery.record, 'utf8')).state, 'working')
     unlinkSync(locked.marker)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
     assert.deepEqual(pendingFiles(f), [])
@@ -16615,7 +16794,7 @@ test('automatic hook recovery keeps a young claim whose holder is alive, and a m
   // A pass that asks for the claim is told another holder has it.
   assert.equal(askRecoveryPass(f, { previous: 'a'.repeat(32), token: 'b'.repeat(32), created: Date.now() }).owned, false)
   assert.equal(readFileSync(recovery.lease, 'utf8'), claim)
-  const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+  const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
   assert.equal(manual.status, 0, manual.stderr)
   assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   assert.equal(readFileSync(recovery.lease, 'utf8'), claim, 'manual recovery does not take another live owner claim')
@@ -16714,7 +16893,7 @@ require('node:module').syncBuiltinESMExports()
     }
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED/)
     // Neither event was lost: a replay with a working helper applies both.
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 2, pending: 0 })
     assert.deepEqual(pendingFiles(f), [])
@@ -17219,7 +17398,7 @@ test('busy recovery passes wait longer before each retry, make at most three, an
     assert.equal(existsSync(recovery.lease), false)
     // Manual recovery stays possible.
     assert.equal(pendingFiles(f).length, 1)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   } finally { await stopRecoveryHelpers(probe) }
@@ -17252,7 +17431,7 @@ test('recovery passes that hold the board but replay nothing while an event is q
     assert.equal(existsSync(recovery.lease), false)
     assert.equal(pendingFiles(f).length, 1, 'the event stays queued')
     rmSync(locked.marker, { force: true })
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
   } finally { await stopRecoveryHelpers(probe) }
@@ -17348,7 +17527,7 @@ test('a recovery job makes at most three passes, also when its third pass replay
     assert.equal(probe.starts().length, 1, 'its hook met the claim and started nothing')
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED\r?\n$/)
     assert.equal(existsSync(recovery.lease), false)
-    const manual = f.command(['--recover-hooks', '--progress-file', f.progress])
+    const manual = f.command(['--recover-hooks', '--progress-file', f.progress], undefined, noPassLimit(f))
     assert.equal(manual.status, 0, manual.stderr)
     assert.deepEqual(JSON.parse(manual.stdout), { recoveryVersion: 1, processed: 1, pending: 0 })
     assert.ok(isRecoveryApplied(f, 'third-pass-late'))
@@ -18799,7 +18978,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} event st
   const deliver = () => delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   const unchanged = readFileSync(f.progress)
   const weak = deliver()
   assert.equal(weak.status, 0, weak.stderr)
@@ -18840,7 +19019,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} parentle
   const deliver = () => delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   const unchanged = readFileSync(f.progress, 'latin1')
   assert.equal(rollout(f, execSession, { source: 'exec' }), path)
   const proven = deliver()
@@ -18906,7 +19085,7 @@ test('a proof that names a parent keeps a line another writer adds while it with
       : delivery === 'direct'
         ? f.command(['--codex-event', '--hook-started', String(at)], payload, race)
         : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-          f.command(['--recover-hooks'], {}, race))
+          f.command(['--recover-hooks'], {}, { ...race, ...noPassLimit(f) }))
     assert.equal(proven.status, 0, `${delivery}: ${proven.stderr}`)
     // The other writer's line lands between the read and the replace; the withdrawal goes onto the fresh bytes (#2272).
     assert.ok(readFileSync(f.progress, 'utf8').endsWith(line), delivery)
@@ -18963,7 +19142,7 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} run proo
   const result = delivery === 'direct'
     ? f.command(['--codex-event', '--hook-started', String(at)], payload)
     : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
-      f.command(['--recover-hooks'], {}))
+      f.command(['--recover-hooks'], {}, noPassLimit(f)))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(sessionRecord(f, execSession), before)
   assert.deepEqual(readFileSync(f.progress), bytes)
@@ -21729,6 +21908,699 @@ test('a native progress write stops at its deadline under continuous interferenc
   assert.equal(readFileSync(recordPath, 'utf8'), beforeRecord)
 }))
 
+// A question the agent put in a report and the person answered in the agent's own window (#2680).
+const REPORTED = 'Ship it today or on Monday?'
+const askInReport = (f, steps = ['- [x] Read the log', `- [?] ${REPORTED}`]) => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  assert.equal(f.report('waiting', steps).status, 0)
+  assert.equal(f.event('Stop', 'turn-1', { last_assistant_message: 'I need your answer.' }).status, 0)
+}
+const typeAnswer = (f, extra = {}) => {
+  const sent = f.event('UserPromptSubmit', 'turn-2', { prompt: 'SYNTHETIC-ANSWER', ...extra })
+  assert.equal(sent.status, 0, sent.stderr)
+}
+const reportOn = (f, steps = ['- [~] Update the guide'], state = 'working') => {
+  const sent = f.report(state, steps)
+  assert.equal(sent.status, 0, sent.stderr)
+}
+const endTurn = (f, last_assistant_message = 'The guide is updated.', turn = 'turn-2') => {
+  const sent = f.event('Stop', turn, { last_assistant_message })
+  assert.equal(sent.status, 0, sent.stderr)
+}
+const taskLines = f => readFileSync(f.progress, 'utf8').split('\n').filter(one => one.startsWith('- ['))
+// The questions the board shows under Needs you.
+const needsYou = f => {
+  const board = f.command(['--json'])
+  assert.equal(board.status, 0, board.stderr)
+  return JSON.parse(board.stdout).needs.map(one => one.text)
+}
+// One pass of the question record, as the page and the terminal board make it, and the questions it still holds open.
+const openQuestions = f => {
+  assert.equal(f.command(['--keys', 'j']).status, 0)
+  return JSON.parse(readFileSync(f.progress.replace(/\.md$/, '-questions.json'), 'utf8')).records.filter(one => one.isUnresolved).map(one => one.words)
+}
+// An event that started a minute ago and reaches the board only now, as a slow hook's does. The clock itself stays right.
+const startedEarlier = () => ['--hook-started', String(Date.now() - 60_000)]
+
+test('a typed prompt after a reported question takes it out of Needs you and keeps its record open (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+  typeAnswer(f)
+  assert.deepEqual(taskLines(f), ['- [x] Read the log', `- [?] ${REPORTED}`])
+  assert.match(markerOf(f, session), / replied=\S+Z/)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], [REPORTED]])
+  assert.doesNotMatch(readFileSync(f.progress, 'utf8') + JSON.stringify(sessionRecord(f, session)), /SYNTHETIC-ANSWER/)
+}))
+
+test('the next report that leaves an answered reported question out keeps it as a done line (#2680)', () => fixture(f => {
+  askInReport(f)
+  openQuestions(f)
+  typeAnswer(f)
+  openQuestions(f)
+  reportOn(f)
+  assert.deepEqual(taskLines(f), ['- [~] Update the guide', `- [x] ${REPORTED}`])
+  assert.doesNotMatch(markerOf(f, session), / replied=/)
+  assert.deepEqual([needsYou(f), openQuestions(f), needsYou(f)], [[], [], []])
+}))
+
+test('a reported question answered and dropped between two passes is closed at the next pass (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  reportOn(f)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('the done line of an answered question stays through later reports (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  reportOn(f)
+  reportOn(f, ['- [x] Update the guide', '- [~] Send it'])
+  endTurn(f)
+  reportOn(f, ['- [x] Update the guide', '- [x] Send it'], 'done')
+  assert.deepEqual(taskLines(f), ['- [x] Update the guide', '- [x] Send it', `- [x] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('a report alone does not close a reported question nobody answered (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  reportOn(f)
+  assert.deepEqual(taskLines(f), ['- [~] Update the guide'])
+  assert.deepEqual([openQuestions(f), needsYou(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a board lookup, a delivery or an agent-started turn is no typed answer to a reported question (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  for (const extra of [{ prompt: '/agent-board' }, { delivery_request: true }, { prompt_submitted: false }]) {
+    typeAnswer(f, { turn_id: `turn-${JSON.stringify(extra).length}`, ...extra })
+    assert.doesNotMatch(markerOf(f, session), / replied=/, JSON.stringify(extra))
+    assert.deepEqual(needsYou(f), [REPORTED], JSON.stringify(extra))
+  }
+  reportOn(f)
+  assert.deepEqual(taskLines(f), ['- [~] Update the guide'])
+  assert.deepEqual([openQuestions(f), needsYou(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a prompt in a session started as a run proves nothing (#2680)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const run = { session_id: execSession, transcript_path: rollout(f, execSession, { originator: 'codex_exec', source: 'exec' }) }
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', run).status, 0)
+  assert.equal(f.command(['--codex-report', '--session', execSession], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run/)
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', run).status, 0)
+  assert.doesNotMatch(markerOf(f, execSession), / replied=/)
+  assert.equal(f.event('Stop', 'turn-2', { ...run, last_assistant_message: 'The guide is updated.' }).status, 0)
+  assert.deepEqual(taskLines(f), [`- [?] ${REPORTED}`])
+}))
+
+test('a prompt older than the reported question proves nothing (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  const late = f.command(['--codex-event', ...startedEarlier()], { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-2', prompt: 'SYNTHETIC-ANSWER' })
+  assert.equal(late.status, 0, late.stderr)
+  assert.doesNotMatch(markerOf(f, session), / replied=/)
+  reportOn(f)
+  assert.deepEqual([openQuestions(f), needsYou(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a report no newer than the typed prompt settles nothing and a repeated report changes nothing (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  const early = f.command(['--codex-report', ...startedEarlier()], { title: 'Task', state: 'working', steps: ['- [~] Update the guide'] })
+  assert.equal(early.status, 0, early.stderr)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  reportOn(f)
+  const lines = taskLines(f)
+  reportOn(f)
+  assert.deepEqual(taskLines(f), lines)
+}))
+
+test('a plan list does not close an answered question, and the end of the turn does (#2680)', () => fixture(f => {
+  askInReport(f)
+  typeAnswer(f)
+  const plan = f.command(['--plan-event'], planCall(session, 'update_plan', [{ step: 'Update the guide', status: 'in_progress' }]))
+  assert.equal(plan.status, 0, plan.stderr)
+  assert.deepEqual(taskLines(f), ['- [~] Update the guide', `- [?] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], [REPORTED]])
+  endTurn(f)
+  assert.deepEqual(taskLines(f), ['- [~] Update the guide', `- [x] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('the same words asked again in the next report stay one open question (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  reportOn(f, ['- [x] Read the log', `- [?] ${REPORTED}`], 'waiting')
+  assert.deepEqual(taskLines(f), ['- [x] Read the log', `- [?] ${REPORTED}`])
+  assert.doesNotMatch(markerOf(f, session), / replied=/)
+  endTurn(f, 'I still need your answer.')
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a reworded question after a typed answer leaves exactly one open question (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  reportOn(f, ['- [x] Read the log', '- [?] Monday morning or Monday evening?'], 'waiting')
+  assert.deepEqual([needsYou(f), openQuestions(f)], [['Monday morning or Monday evening?'], ['Monday morning or Monday evening?']])
+}))
+
+test('a question the report itself closes is not written twice (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  reportOn(f, [`- [x] ${REPORTED}`, '- [~] Update the guide'])
+  assert.deepEqual(taskLines(f), [`- [x] ${REPORTED}`, '- [~] Update the guide'])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('two reported questions and one typed prompt settle neither (#2680)', () => fixture(f => {
+  const both = [REPORTED, 'Who writes the release note?']
+  askInReport(f, both.map(one => `- [?] ${one}`))
+  assert.deepEqual(openQuestions(f), both)
+  typeAnswer(f)
+  endTurn(f)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [both, both])
+  reportOn(f)
+  assert.deepEqual(openQuestions(f), both)
+}))
+
+test('a reported question and its closing question in other words both close after one typed answer (#2680)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  reportOn(f, [`- [?] ${REPORTED}`], 'waiting')
+  endTurn(f, 'The change is ready. Shall I ship it on Monday?', 'turn-1')
+  assert.deepEqual(openQuestions(f), [REPORTED, 'Shall I ship it on Monday?'])
+  typeAnswer(f)
+  assert.deepEqual(needsYou(f), [])
+  endTurn(f)
+  assert.deepEqual(taskLines(f), [`- [x] ${REPORTED}`, '- [x] Shall I ship it on Monday?'])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('a finished turn after the typed prompt closes the reported question in place (#2680)', () => fixture(f => {
+  askInReport(f, [`- [?] ${REPORTED}`, '- [ ] Update the guide'])
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  endTurn(f)
+  assert.deepEqual(taskLines(f), [`- [x] ${REPORTED}`, '- [ ] Update the guide'])
+  assert.doesNotMatch(markerOf(f, session), / replied=/)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('a turn that ends on the same question keeps it open as one line (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  endTurn(f, `I looked again. ${REPORTED}`)
+  assert.deepEqual(taskLines(f), ['- [x] Read the log', `- [?] ${REPORTED}`])
+  assert.doesNotMatch(markerOf(f, session), / replied=/)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a session that ends before its next report leaves the reported question open (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  const ended = f.event('SessionEnd', null)
+  assert.equal(ended.status, 0, ended.stderr)
+  assert.deepEqual(taskLines(f), ['- [x] Read the log', `- [?] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], [REPORTED]])
+}))
+
+test('a report that also renames the task still closes the answered question (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  const renamed = f.command(['--codex-report'], { title: 'Another task', state: 'working', steps: ['- [~] Update the guide'] })
+  assert.equal(renamed.status, 0, renamed.stderr)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+  assert.equal(f.command(['--codex-report'], { title: 'A third task', state: 'working', steps: ['- [~] Start over'] }).status, 0)
+  assert.deepEqual(taskLines(f), ['- [~] Start over'])
+}))
+
+test('an approval keeps its own rule beside an answered reported question (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  assert.equal(f.event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'git status' } }).status, 0)
+  const asked = needsYou(f)
+  assert.equal(asked.length, 1, JSON.stringify(asked))
+  assert.match(asked[0], /git status/)
+  endTurn(f)
+  assert.ok(taskLines(f).every(one => one.startsWith('- [x] ')), taskLines(f).join('\n'))
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('a typed prompt and a turn end close a reported question only when the board read the reply (#2680)', () => fixture(f => {
+  const agents = {
+    gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'SessionStart' }, { hook_event_name: 'AfterAgent', prompt_response: 'The guide is updated.' }],
+    grok: [{ hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }, { hook_event_name: 'SessionStart', hookEventName: 'session_start' }, { hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', lastAssistantMessage: 'The guide is updated.' }],
+    opencode: [{ prompt_submitted: true }, null, { last_assistant_message: 'The guide is updated.' }],
+  }
+  for (const [agent, [typed, opened, ended]] of Object.entries(agents)) {
+    assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const id = `asked-${agent}-session-1`, question = `Ship ${agent} today or on Monday?`
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: id, ...payload }).status, 0, agent)
+    const report = (state, steps) => assert.equal(f.command(['--codex-report', '--agent', agent, '--session', id], { title: 'Task', state, steps }).status, 0, agent)
+    const mine = () => readFileSync(f.progress, 'utf8').split('<!-- auto ').find(one => one.includes(`resume=${id}`)).split('\n').filter(one => one.startsWith('- ['))
+    report('waiting', [`- [?] ${question}`])
+    status('working', {})
+    assert.deepEqual(needsYou(f), [question], `${agent}: a status alone is no answer`)
+    openQuestions(f)
+    status('working', { ...typed, delivery_request: true })
+    status('waiting', ended)
+    assert.deepEqual([mine(), needsYou(f)], [[`- [?] ${question}`], [question]], `${agent}: a message the board delivers is no typed answer`)
+    status('working', typed)
+    assert.deepEqual(needsYou(f), [], agent)
+    status('working', {})
+    assert.deepEqual([mine(), needsYou(f)], [[`- [?] ${question}`], []], agent)
+    // A session that opens again in the middle of that turn tells nothing about the answer.
+    if (opened !== null) {
+      status('waiting', opened)
+      assert.deepEqual([mine(), needsYou(f)], [[`- [?] ${question}`], [question]], `${agent}: a session that opens`)
+      status('working', typed)
+    }
+    status('waiting', ended)
+    // The adapter does not read the reply of Gemini, so the end of its turn gives the question back to the person.
+    const isRead = agent !== 'gemini'
+    assert.deepEqual([mine(), needsYou(f), openQuestions(f)], [[`- [${isRead ? 'x' : '?'}] ${question}`], isRead ? [] : [question], isRead ? [] : [question]], agent)
+    report('waiting', [`- [?] ${question}`])
+    assert.deepEqual(needsYou(f), [question], agent)
+    status('working', typed)
+    report('working', ['- [~] Update the guide'])
+    assert.deepEqual([mine(), needsYou(f), openQuestions(f)], [['- [~] Update the guide', `- [x] ${question}`], [], []], agent)
+  }
+}))
+
+test('a Cursor reply after the typed prompt closes the reported question (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'cursor', '--apply').status, 0)
+  const id = 'asked-cursor-session-1'
+  const send = (hook_event_name, generation_id, extra = {}) => assert.equal(f.command(['--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id, hook_event_name, ...extra }).status, 0)
+  send('beforeSubmitPrompt', 'gen-1', { prompt: 'SYNTHETIC-START' })
+  assert.equal(f.command(['--codex-report', '--agent', 'cursor', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  send('afterAgentResponse', 'gen-1', { text: 'I need your answer.' })
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  send('beforeSubmitPrompt', 'gen-2', { prompt: 'SYNTHETIC-ANSWER' })
+  assert.deepEqual(needsYou(f), [])
+  send('afterAgentResponse', 'gen-2', { text: 'The guide is updated.' })
+  assert.deepEqual(taskLines(f), [`- [x] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('an agent whose hooks do not tell that a person typed leaves its reported question open (#2680)', () => fixture(f => {
+  for (const [agent, working] of [['antigravity', 'PreInvocation'], ['hermes', 'pre_llm_call']]) {
+    assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const id = `asked-${agent}-session-1`, question = `Ship ${agent} today or on Monday?`
+    assert.equal(f.command(['--codex-report', '--agent', agent, '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${question}`] }).status, 0)
+    const args = state => ['--agent-status', '--agent', agent, '--state', state]
+    assert.equal(f.command(args('working'), { session_id: id, conversationId: id, hook_event_name: working }).status, 0, agent)
+    assert.equal(f.command(args('waiting'), { session_id: id, conversationId: id, hook_event_name: agent === 'hermes' ? 'post_llm_call' : 'Stop' }).status, 0, agent)
+    assert.ok(needsYou(f).includes(question), agent)
+    assert.ok(openQuestions(f).includes(question), agent)
+  }
+}))
+
+test('a question that a report and the end of the same turn both ask closes as one after a typed answer (#2680)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  for (const [round, folder] of ['', 'Which folder should I use?'].entries()) {
+    // The second round starts with an earlier closing question, whose line the next one takes over.
+    if (folder !== '') endTurn(f, `Done. ${folder}`, `turn-${round}-0`)
+    assert.equal(f.event('UserPromptSubmit', `turn-${round}-1`).status, 0)
+    reportOn(f, ['- [x] Read the log', `- [?] ${REPORTED}`], 'waiting')
+    assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+    endTurn(f, `It is ready. ${REPORTED}`, `turn-${round}-1`)
+    assert.deepEqual(taskLines(f).filter(one => one.startsWith('- [?]')), [`- [?] ${REPORTED}`])
+    assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+    typeAnswer(f, { turn_id: `turn-${round}-2` })
+    assert.deepEqual([needsYou(f), openQuestions(f)], [[], [REPORTED]])
+    reportOn(f)
+    assert.deepEqual([needsYou(f), openQuestions(f), needsYou(f)], [[], [], []])
+    assert.equal(f.event('UserPromptSubmit', `turn-${round + 1}-0`).status, 0)
+  }
+}))
+
+test('a question asked again after a report left it out is one question, and one answer closes it (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  for (const turn of ['turn-3', 'turn-4']) {
+    reportOn(f)
+    assert.deepEqual(openQuestions(f), [REPORTED])
+    reportOn(f, ['- [x] Read the log', `- [?] ${REPORTED}`], 'waiting')
+    assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+    typeAnswer(f, { turn_id: turn })
+    assert.deepEqual(needsYou(f), [])
+    reportOn(f, ['- [x] Read the log', `- [?] ${REPORTED}`], 'waiting')
+    assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+  }
+  typeAnswer(f, { turn_id: 'turn-5' })
+  reportOn(f)
+  assert.deepEqual([needsYou(f), openQuestions(f), needsYou(f)], [[], [], []])
+}))
+
+test('a Grok session that is closed or cancelled in the middle of the answered turn leaves its reported question open (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'asked-grok-session-1'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', state], { session_id: id, ...payload }).status, 0)
+  assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' })
+  for (const reason of ['cancelled', 'shutdown', 'channel_closed']) {
+    status('waiting', { hook_event_name: 'Stop', hookEventName: 'stop', reason })
+    assert.deepEqual([taskLines(f), needsYou(f), openQuestions(f)], [[`- [?] ${REPORTED}`], [REPORTED], [REPORTED]], reason)
+    status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' })
+  }
+}))
+
+test('a new question in a Grok turn that was stopped shows, although the reported one before it was answered (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  for (const reason of ['cancelled', 'shutdown', undefined]) {
+    const id = `stopped-grok-${reason}`
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', state], { session_id: id, ...payload }).status, 0)
+    assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: `Task ${reason}`, state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+    status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' })
+    assert.deepEqual(needsYou(f), [], reason)
+    status('waiting', { hook_event_name: 'Stop', hookEventName: 'stop', reason, last_assistant_message: 'Which folder should I use?' })
+    assert.ok(needsYou(f).includes('Which folder should I use?'), reason)
+    assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: `Task ${reason}`, state: 'done', steps: ['- [x] Update the guide'] }).status, 0)
+  }
+}))
+
+test('a full list of forty steps still takes a turn that ends on the reported question (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'asked-grok-session-2'
+  const status = (state, payload) => {
+    const sent = f.command(['--agent-status', '--agent', 'grok', '--state', state], { session_id: id, ...payload })
+    assert.equal(sent.status, 0, sent.stderr)
+  }
+  const typed = { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }
+  const ended = reply => ({ hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', last_assistant_message: reply })
+  assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  status('waiting', ended('Which folder should I use?'))
+  assert.deepEqual(taskLines(f), [`- [?] ${REPORTED}`, '- [?] Which folder should I use?'])
+  status('working', typed)
+  const plan = f.command(['--plan-event', '--agent', 'grok'], grokCall(id, Array.from({ length: 40 }, (_, i) => ({ content: `Part ${i + 1}`, priority: 'low', status: 'pending' }))))
+  assert.equal(plan.status, 0, plan.stderr)
+  // The list has no room for the reported question, so it goes with it, as on every list that leaves a step out.
+  assert.equal(taskLines(f).length, 41)
+  status('waiting', ended(REPORTED))
+  assert.deepEqual(taskLines(f).slice(40), [`- [?] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+  status('working', typed)
+  status('waiting', ended('The guide is updated.'))
+  assert.equal(taskLines(f).length, 41)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[], []])
+}))
+
+test('a Grok turn end that the queue holds in short form proves no answer, and one held whole does (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'asked-grok-session-3'
+  const status = (state, payload, env) => f.command(['--agent-status', '--agent', 'grok', '--state', state], { session_id: id, ...payload }, env)
+  const ended = { hook_event_name: 'Stop', hookEventName: 'stop', reason: 'end_turn', lastAssistantMessage: 'The guide is updated.' }
+  assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.equal(status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }).status, 0)
+  holdAutomaticRecovery(f)
+  // The hook that ran out of time keeps only the event's names, not why the turn stopped.
+  const raw = spawnSync(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-deadline', String(Date.now() - 1), '--agent-status', '--agent', 'grok', '--state', 'waiting', '--progress-file', f.progress],
+    { env: f.env, input: JSON.stringify({ session_id: id, ...ended }), encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  assert.equal(raw.status, 0, raw.stderr)
+  assert.equal(pendingFiles(f).length, 1)
+  assert.equal(status('working', {}).status, 0)
+  assert.deepEqual([pendingFiles(f), taskLines(f), needsYou(f)], [[], [`- [?] ${REPORTED}`], [REPORTED]])
+  assert.equal(status('working', { hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit' }).status, 0)
+  const locked = lockedProgress(f)
+  assert.equal(status('waiting', ended, locked.env).status, 0)
+  assert.equal(pendingFiles(f).length, 1)
+  unlinkSync(locked.marker)
+  assert.equal(status('working', {}).status, 0)
+  assert.deepEqual([pendingFiles(f), taskLines(f)], [[], [`- [x] ${REPORTED}`]])
+}))
+
+test('a report that started before the answer and asks something new still shows its question (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  const early = f.command(['--codex-report', ...startedEarlier()], { title: 'Task', state: 'waiting', steps: ['- [?] Who writes the release note?'] })
+  assert.equal(early.status, 0, early.stderr)
+  assert.ok(needsYou(f).includes('Who writes the release note?'), needsYou(f).join(' | '))
+  assert.equal(f.event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'git status' } }).status, 0)
+  assert.ok(needsYou(f).includes('Who writes the release note?'), needsYou(f).join(' | '))
+  endTurn(f)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [['Who writes the release note?'], ['Who writes the release note?']])
+}))
+
+test('the same words asked by two sessions stay two questions when one of them is answered (#2680)', () => fixture(f => {
+  askInReport(f)
+  const other = { session_id: secondSession }
+  assert.equal(f.event('UserPromptSubmit', 'other-1', other).status, 0)
+  assert.equal(f.command(['--codex-report', '--session', secondSession], { title: 'Other task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.deepEqual(openQuestions(f), [REPORTED, REPORTED])
+  assert.equal(f.event('Stop', 'other-1', { ...other, last_assistant_message: `It is ready. ${REPORTED}` }).status, 0)
+  assert.deepEqual(openQuestions(f), [REPORTED, REPORTED])
+  assert.equal(f.event('UserPromptSubmit', 'other-2', other).status, 0)
+  assert.equal(f.event('Stop', 'other-2', { ...other, last_assistant_message: 'The guide is updated.' }).status, 0)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+}))
+
+// A computer that stops hard (no power, a freeze) can leave a file it had just replaced at its full length with nothing but
+// zeros in it, or cut off, or empty. The record is the board's own copy of a conversation: what it held is on the board too.
+const brokenRecords = [
+  ['zeros', bytes => Buffer.alloc(bytes.length)],
+  ['cut off', bytes => bytes.subarray(0, Math.floor(bytes.length / 2))],
+  ['empty', () => Buffer.alloc(0)],
+  ['JSON of another form', () => Buffer.from('{}\n')],
+]
+// Breaks a record as that does: the file keeps the time of its last write, which here is the time of the event that wrote it.
+const breakRecord = (file, broken, whole = readFileSync(file)) => {
+  const written = new Date(JSON.parse(whole.toString('utf8')).appliedAt)
+  writeFileSync(file, broken(whole))
+  utimesSync(file, written, written)
+}
+// Start times two seconds apart, all in the past. A computer that crashed takes longer than a second to be back, and a
+// block says its time in whole seconds.
+const secondsApart = () => {
+  let at = Date.now() - 300_000
+  return () => ['--hook-started', String(at += 2000)]
+}
+const eventLater = (f, next) => (name, turn = 'turn-1', extra = {}) => f.command(['--codex-event', ...next()], { session_id: session, hook_event_name: name, turn_id: turn, ...extra })
+
+test('a report is saved when the record of its conversation cannot be read', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  for (const [name, broken] of brokenRecords) {
+    assert.equal(f.report('working', ['- [x] First', '- [~] Second']).status, 0)
+    breakRecord(record, broken)
+    const later = f.report('working', ['- [x] First', '- [x] Second', `- [~] Third after ${name}`])
+    assert.equal(later.status, 0, `${name}: ${later.stderr}`)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.equal(text.match(/<!-- auto session=/g).length, 1, name)
+    assert.ok(text.includes(`- [~] Third after ${name}`), name)
+    assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).steps, ['- [x] First', '- [x] Second', `- [~] Third after ${name}`], name)
+  }
+}))
+
+test('steps somebody wrote by hand stay when the record of their conversation cannot be read', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart()
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [x] First', '- [~] Second'] }).status, 0)
+  writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('- [x] First', '- [X] First\n  * [ ] By hand'))
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  assert.equal(eventLater(f, next)('UserPromptSubmit', 'turn-2').status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /\n- \[x\] First\n- \[ \] By hand\n- \[~\] Second\n/)
+}))
+
+test('a row that cannot be taken over line for line stays as it is after its record became unreadable, until the next report', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart(), event = eventLater(f, next)
+  const report = steps => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps }).status, 0)
+  const forty = Array.from({ length: 40 }, (_, index) => `- [ ] Step ${index + 1}`)
+  for (const [name, steps, change] of [
+    ['a step more than a report may hold', forty, text => text.replace('- [ ] Step 40', '- [ ] Step 40\n  * [ ] By hand')],
+    ['an example in a code fence', ['- [~] First'], text => text.replace(/(\n- \[\?\] [^\n]+)/, '$1\n```\n* [?] Example\n```')],
+    ['a step in a comment', ['- [~] First'], text => text.replace('- [~] First', '- [~] First\n<!--\n- [ ] Later\n-->')],
+  ]) {
+    assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
+    report(steps)
+    assert.equal(event('PermissionRequest', `${name} 1`, { tool_name: 'Bash', tool_input: { command: 'npm test' } }).status, 0, name)
+    const before = readFileSync(f.progress, 'utf8'), changed = change(before)
+    assert.notEqual(changed, before, name)
+    writeFileSync(f.progress, changed)
+    breakRecord(record, bytes => Buffer.alloc(bytes.length))
+    for (const hook of ['UserPromptSubmit', 'Stop']) {
+      assert.equal(event(hook, `${name} 2`).status, 1, `${name} ${hook}`)
+      assert.equal(readFileSync(f.progress, 'utf8'), changed, `${name} ${hook}`)
+    }
+    report(['- [~] Next'])
+    assert.equal(event('Stop', `${name} 2`).status, 0, name)
+    assert.match(readFileSync(f.progress, 'utf8'), /### Task\n- \[~\] Next\n/, name)
+  }
+}))
+
+test('a report that names another project moves a row that cannot be taken over after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart()
+  const report = more => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [~] First'], ...more }).status, 0)
+  // The heading that the one block of the board stands under.
+  const place = () => {
+    const board = readFileSync(f.progress, 'utf8')
+    assert.equal(board.split('<!-- auto ').length, 2, board)
+    return board.slice(0, board.indexOf('<!-- auto ')).match(/^## [^\r\n]+/gm).at(-1)
+  }
+  report({ project: 'alpha-web' })
+  // A report that names no project leaves the row where it is.
+  for (const [project, heading] of [[undefined, '## alpha-web'], ['alpha-web', '## alpha-web'], ['beta-web', '## beta-web']]) {
+    writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('- [~] First', '- [~] First\n```\n- [ ] Example\n```'))
+    breakRecord(record, bytes => Buffer.alloc(bytes.length))
+    report(project === undefined ? {} : { project })
+    assert.equal(place(), heading, `${project}`)
+    assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /Example/)
+  }
+}))
+
+test('a turn after the record of its conversation became unreadable leaves the board as a turn with the record does', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const plain = text => text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
+  // A task with a closing question, its reply, an approval and the end of the turn: what the board says after each.
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    const ok = result => assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+    const after = result => {
+      ok(result)
+      const text = readFileSync(f.progress, 'utf8')
+      breakRecord(record, broken)
+      return plain(text)
+    }
+    ok(event('UserPromptSubmit', 'turn-1'))
+    return [
+      after(f.command(['--codex-report', ...next()], { title: 'The task', project: 'Project of the test', context: 'Why it is done', state: 'working', steps: ['- [x] First', '- [~] Second <b>', '- [>] Third', '- [!] Fourth', '- [-] Fifth', '- [ ] Sixth: é 中文'] })),
+      after(event('Stop', 'turn-1', { last_assistant_message: 'Red or blue?' })),
+      after(event('UserPromptSubmit', 'turn-2')),
+      after(event('PermissionRequest', 'turn-2', { tool_name: 'Bash', tool_input: { command: 'npm test' } })),
+      after(event('Stop', 'turn-2', { last_assistant_message: 'All of it is in place.' })),
+      after(event('SessionEnd', null)),
+    ]
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected[1], /- \[\?\] Red or blue\?/)
+  assert.match(expected[2], / replied=TIME /)
+  assert.match(expected[3], /- \[\?\] .*npm test/)
+  assert.match(expected[4], /- \[x\] Red or blue\?/)
+  assert.match(expected[5], /state=ended/)
+  for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
+}))
+
+test('a finished task that waits for an approval is kept when the record of its conversation becomes unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    const ok = result => assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+    ok(event('UserPromptSubmit', 'turn-1'))
+    ok(f.command(['--codex-report', ...next()], { title: 'Task', state: 'done', steps: ['- [x] First', '- [x] Second'] }))
+    ok(event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: 'git push' } }))
+    assert.match(readFileSync(f.progress, 'utf8'), / state=done [^]*- \[\?\] .*git push/, name)
+    breakRecord(record, broken)
+    ok(event('Stop', 'turn-1', { last_assistant_message: 'It is pushed.' }))
+    return readFileSync(f.progress, 'utf8').replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected, / state=done [^]*- \[x\] First\r?\n[^]*- \[x\] .*git push/)
+  for (const [name, broken] of brokenRecords) assert.equal(walk(name, broken), expected, name)
+}))
+
+test('a conversation that was only guessed to be a run keeps its row up to date after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const next = secondsApart(), event = eventLater(f, next)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const own = rollout(f, execSession, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const walk = (shape, broken) => {
+    writeFileSync(f.progress, '')
+    rmSync(join(f.root, 'sessions'), { recursive: true, force: true })
+    const after = (name, turn, extra) => {
+      const result = event(name, turn, extra)
+      assert.equal(result.status, 0, `${shape}: ${result.stderr}`)
+      if (extra.session_id !== execSession) return
+      breakRecord(record, broken)
+      return markerOf(f, execSession).replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME')
+    }
+    after('UserPromptSubmit', 'turn-person', { session_id: session, cwd, transcript_path: person })
+    return [
+      after('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: null }),
+      after('Stop', 'turn-1', { session_id: execSession, cwd, transcript_path: null }),
+      after('UserPromptSubmit', 'turn-2', { session_id: execSession, cwd, transcript_path: own }),
+    ]
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected[0], new RegExp(` state=working .* origin=run parent=${session} `))
+  assert.match(expected[1], / state=waiting /)
+  assert.doesNotMatch(expected[2], /origin=/)
+  for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
+}))
+
+test('another AI keeps its task and its question when the record of its conversation cannot be read', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'test-grok-session-123'
+  const next = secondsApart()
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`)
+  const walk = (name, broken) => {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    const status = (state, extra = {}) => {
+      const result = f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next()], { sessionId: id, ...extra })
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`)
+      const text = readFileSync(f.progress, 'utf8')
+      breakRecord(record, broken)
+      return text.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'TIME').replace(/(question=[a-f0-9]{64}):\d+/g, '$1:N')
+    }
+    status('working')
+    const reported = f.command(['--report', '--agent', 'grok', '--session', id, ...next()], { title: 'Its task', project: 'Its project', state: 'working', steps: ['- [x] One', '- [~] Two'] })
+    assert.equal(reported.status, 0, reported.stderr)
+    breakRecord(record, broken)
+    return [status('waiting', { lastAssistantMessage: 'All is ready.\n\nWhich one?' }), status('working'), status('ended')]
+  }
+  const expected = walk('intact', bytes => bytes)
+  assert.match(expected[0], /- \[~\] Two\n- \[\?\] Which one\?/)
+  for (const [name, broken] of brokenRecords) assert.deepEqual(walk(name, broken), expected, name)
+}))
+
+test('a queued event of a conversation whose record cannot be read is applied, and so is one of another conversation', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const recordOf = id => join(f.root, 'sessions', `${createHash('sha256').update(`codex:${id}`).digest('hex')}.json`)
+  const other = 'test-codex-session-456'
+  assert.equal(f.command(['--codex-event'], { session_id: other, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' }).status, 0)
+  assert.equal(f.command(['--codex-report', '--hook-started', String(Date.now() - 5000)], { title: 'Task', state: 'working', steps: ['- [~] Mine'] }).status, 0)
+  breakRecord(recordOf(session), bytes => Buffer.alloc(bytes.length))
+  mkdirSync(join(f.root, 'pending'), { recursive: true })
+  const at = Date.now()
+  for (const [index, id] of [session, other].entries()) {
+    writeFileSync(join(f.root, 'pending', `${String(at + index).padStart(15, '0')}-queued.json`), `${JSON.stringify({
+      version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session: id, now: new Date(at).toISOString(), at,
+      isPrompt: false, isBoardPrompt: false, payload: { session_id: id, hook_event_name: 'Stop', turn_id: 'turn-1', has_response: true },
+    })}\n`)
+  }
+  const third = f.command(['--codex-event'], { session_id: 'test-codex-session-789', hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' })
+  assert.equal(third.status, 0, third.stderr)
+  assert.deepEqual(readdirSync(join(f.root, 'pending')), [])
+  for (const id of [session, other]) assert.equal(JSON.parse(readFileSync(recordOf(id), 'utf8')).state, 'waiting', id)
+  assert.ok(readFileSync(f.progress, 'utf8').includes('- [~] Mine'))
+}))
+
 test('three questions of one report keep their order after the turn ends on the last one', async () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('SessionStart').status, 0)
@@ -21749,4 +22621,1123 @@ test('three questions of one report keep their order after the turn ends on the 
   const after = needs()
   assert.deepEqual(after.map(one => one.text), asked)
   assert.ok(Date.parse(after[2].askedAt) > Date.parse(after[0].askedAt), 'the end of the turn asked the last question again')
+}))
+
+test('a closing question that repeats one of two reported questions lets a typed answer settle only itself (#2680)', () => fixture(f => {
+  const other = 'Who writes the release note?'
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  assert.equal(f.report('waiting', [`- [?] ${other}`, `- [?] ${REPORTED}`]).status, 0)
+  endTurn(f, `It is ready. ${REPORTED}`, 'turn-1')
+  typeAnswer(f)
+  endTurn(f)
+  assert.deepEqual(taskLines(f), [`- [?] ${other}`, `- [x] ${REPORTED}`])
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[other], [other]])
+}))
+
+test('two reported lines of the same words count as two questions after the turn ends on them (#2680)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  assert.equal(f.report('waiting', [`- [?] ${REPORTED}`, `- [?] ${REPORTED}`]).status, 0)
+  endTurn(f, `It is ready. ${REPORTED}`, 'turn-1')
+  typeAnswer(f)
+  endTurn(f)
+  assert.equal(taskLines(f).filter(one => one === `- [?] ${REPORTED}`).length, 1, taskLines(f).join('\n'))
+}))
+
+test('a turn that ends on the question of a forty step report keeps it open (#2680)', () => fixture(f => {
+  const steps = [...Array.from({ length: 39 }, (_, i) => `- [x] Part ${i + 1}`), `- [?] ${REPORTED}`]
+  askInReport(f, steps)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  endTurn(f, `I looked again. ${REPORTED}`)
+  assert.deepEqual(taskLines(f), steps)
+  assert.deepEqual([needsYou(f), openQuestions(f)], [[REPORTED], [REPORTED]])
+}))
+
+test('a question of a forty step report that OpenCode repeats is not closed by a late busy status (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-session-1'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  const steps = [...Array.from({ length: 39 }, (_, i) => `- [x] Part ${i + 1}`), `- [?] ${REPORTED}`]
+  assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state: 'waiting', steps }).status, 0)
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: `I looked again. ${REPORTED}` })
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  // Nobody typed again: a status whose lookup ended late comes after the idle one.
+  status('working', {})
+  assert.deepEqual([taskLines(f), openQuestions(f)], [steps, [REPORTED]])
+}))
+
+test('a question that an idle status repeats keeps its line for the question after it (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-session-2'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  const report = (state, steps) => assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state, steps }).status, 0)
+  report('waiting', [`- [?] ${REPORTED}`])
+  status('working', { prompt_submitted: true })
+  const plan = f.command(['--plan-event', '--agent', 'opencode'], { session_id: id, tool_name: 'write_todos', tool_input: { todos: [{ description: 'Part 1', status: 'in_progress' }] } })
+  assert.equal(plan.status, 0, plan.stderr)
+  // The message lookup of the first idle status timed out; the next one brings the reply, and changes no line.
+  status('waiting', {})
+  status('waiting', { last_assistant_message: REPORTED })
+  status('working', { prompt_submitted: true })
+  report('waiting', [...Array.from({ length: 39 }, (_, i) => `- [x] Part ${i + 1}`), '- [?] Which branch?'])
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'Which folder should I use?' })
+  assert.equal(needsYou(f).includes('Which folder should I use?'), true, taskLines(f).join('\n'))
+}))
+
+test('a busy status that comes after the idle one leaves a repeated question open (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const statusOf = id => (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  const report = id => assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  // Nobody typed an answer in either session: the busy status's own lookup only took longer than the idle one's.
+  const first = statusOf('asked-opencode-session-3')
+  first('working', { prompt_submitted: true })
+  report('asked-opencode-session-3')
+  first('waiting', { last_assistant_message: REPORTED })
+  first('working', {})
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  // The same after an earlier question that a typed message has answered.
+  const second = statusOf('asked-opencode-session-4')
+  second('working', { prompt_submitted: true })
+  second('waiting', { last_assistant_message: 'Which branch should I use?' })
+  second('working', { prompt_submitted: true })
+  report('asked-opencode-session-4')
+  second('waiting', { last_assistant_message: REPORTED })
+  second('working', {})
+  assert.deepEqual(openQuestions(f), [REPORTED, REPORTED])
+}))
+
+test('an answer typed after a kept question was asked again closes it (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-session-5'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state], { session_id: id, ...payload }).status, 0)
+  status('working', { prompt_submitted: true })
+  assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  status('waiting', { last_assistant_message: 'Which branch should I use?' })
+  status('working', { prompt_submitted: true })
+  // The agent's own list holds neither question, and the turn ends on the reported one again.
+  assert.equal(f.command(['--plan-event', '--agent', 'opencode'], { session_id: id, tool_name: 'write_todos', tool_input: { todos: [{ description: 'Update the guide', status: 'in_progress' }] } }).status, 0)
+  status('waiting', { last_assistant_message: REPORTED })
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'The guide is updated.' })
+  assert.equal(taskLines(f).some(line => line.includes('[?]') && line.includes(REPORTED)), false, taskLines(f).join('\n'))
+}))
+
+test('a turn end whose reply the board did not read proves no answer (#2680)', () => fixture(f => {
+  const agents = {
+    gemini: [{ hook_event_name: 'BeforeAgent' }, { hook_event_name: 'AfterAgent', prompt_response: `I looked again. ${REPORTED}` }],
+    // The message lookup of OpenCode timed out, so its idle event came without the reply.
+    opencode: [{ prompt_submitted: true }, {}],
+    muse: [{ hook_event_name: 'UserPromptSubmit' }, { hook_event_name: 'Stop', last_assistant_message: `I looked again. ${REPORTED}` }],
+  }
+  for (const [agent, [typed, ended]] of Object.entries(agents)) {
+    assert.equal(f.install('--agent', agent, '--apply').status, 0)
+    const id = `unread-${agent}-session-1`
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: id, ...payload }).status, 0, agent)
+    const mine = () => readFileSync(f.progress, 'utf8').split('<!-- auto ').find(one => one.includes(`resume=${id}`)).split('\n').filter(one => one.startsWith('- ['))
+    assert.equal(f.command(['--codex-report', '--agent', agent, '--session', id], { title: `Task ${agent}`, state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+    status('working', typed)
+    status('waiting', ended)
+    assert.deepEqual(mine(), [`- [?] ${REPORTED}`], agent)
+    assert.deepEqual(needsYou(f), [REPORTED], agent)
+    assert.equal(f.command(['--codex-report', '--agent', agent, '--session', id], { title: `Task ${agent}`, state: 'done', steps: ['- [x] Update the guide'] }).status, 0)
+  }
+}))
+
+test('an answered reported question is back in Needs you when the turn does not show that the answer was used (#2680)', () => fixture(f => {
+  askInReport(f)
+  const isBack = (why, more = []) => assert.deepEqual([taskLines(f)[1], needsYou(f), openQuestions(f)], [`- [?] ${REPORTED}`, [REPORTED, ...more], [REPORTED, ...more]], why)
+  const again = turn => {
+    assert.equal(f.event('UserPromptSubmit', turn, { prompt: 'SYNTHETIC-ANSWER' }).status, 0)
+    assert.deepEqual(needsYou(f), [], turn)
+  }
+  openQuestions(f)
+  typeAnswer(f)
+  endTurn(f, 'The guide is updated: https://example.com/guide?page=2 has it.')
+  isBack('a reply with a question mark that the board cannot place')
+  again('turn-3')
+  assert.equal(f.event('Interrupt', 'turn-3').status, 0)
+  isBack('a turn that was stopped')
+  again('turn-4')
+  assert.equal(f.event('UserPromptSubmit', 'turn-5', { prompt: 'SYNTHETIC-TURN', delivery_request: true }).status, 0)
+  isBack('a next turn that nobody typed')
+  again('turn-6')
+  endTurn(f, 'Which folder should I use?', 'turn-6')
+  isBack('a turn that ends on another question', ['Which folder should I use?'])
+}))
+
+test('a Cursor stop before the reply of the same turn shows the question again, and the reply closes it (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'cursor', '--apply').status, 0)
+  const id = 'asked-cursor-session-2'
+  const send = (hook_event_name, generation_id, extra = {}) => assert.equal(f.command(['--codex-event', '--agent', 'cursor'], { conversation_id: id, generation_id, hook_event_name, ...extra }).status, 0)
+  send('beforeSubmitPrompt', 'gen-1', { prompt: 'SYNTHETIC-START' })
+  assert.equal(f.command(['--codex-report', '--agent', 'cursor', '--session', id], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  send('beforeSubmitPrompt', 'gen-2', { prompt: 'SYNTHETIC-ANSWER' })
+  send('stop', 'gen-2', { status: 'completed' })
+  assert.deepEqual([taskLines(f), needsYou(f)], [[`- [?] ${REPORTED}`], [REPORTED]])
+  send('afterAgentResponse', 'gen-2', { text: 'The guide is updated.' })
+  assert.deepEqual([taskLines(f), needsYou(f), openQuestions(f)], [[`- [x] ${REPORTED}`], [], []])
+}))
+
+test('a done report that started before the typed answer does not close the question as answered (#2680)', () => fixture(f => {
+  askInReport(f)
+  assert.deepEqual(openQuestions(f), [REPORTED])
+  typeAnswer(f)
+  const early = f.command(['--codex-report', ...startedEarlier()], { title: 'Task', state: 'done', steps: ['- [x] Update the guide'] })
+  assert.equal(early.status, 0, early.stderr)
+  assert.deepEqual(taskLines(f), ['- [x] Update the guide'])
+  assert.deepEqual(openQuestions(f), [REPORTED])
+}))
+
+test('a prompt that shows its session is a run does not answer the reported question (#2680)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const at = { session_id: execSession }
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', at).status, 0)
+  assert.equal(f.command(['--codex-report', '--session', execSession], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`] }).status, 0)
+  assert.doesNotMatch(markerOf(f, execSession), / origin=run/)
+  const run = { ...at, transcript_path: rollout(f, execSession, { originator: 'codex_exec', source: 'exec' }) }
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', run).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run/)
+  assert.equal(f.event('Stop', 'turn-2', { ...run, last_assistant_message: 'The guide is updated.' }).status, 0)
+  assert.deepEqual(taskLines(f), [`- [?] ${REPORTED}`])
+}))
+
+test('a list of forty steps after the answer still takes a turn end that proves nothing (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'gemini', '--apply').status, 0)
+  const id = 'asked-gemini-session-1'
+  const hook = (state, event) => {
+    const sent = f.command(['--agent-status', '--agent', 'gemini', '--state', state, '--event', event], { session_id: id, hook_event_name: event })
+    assert.equal(sent.status, 0, `${event}: ${sent.stderr}`)
+  }
+  const report = (state, steps) => f.command(['--codex-report', '--agent', 'gemini', '--session', id], { title: 'Task', state, steps })
+  hook('working', 'BeforeAgent')
+  assert.equal(report('waiting', [`- [?] ${REPORTED}`]).status, 0)
+  hook('waiting', 'AfterAgent')
+  hook('working', 'BeforeAgent')
+  const todos = Array.from({ length: 40 }, (_, i) => ({ description: `Part ${i + 1}`, status: 'pending' }))
+  const plan = f.command(['--plan-event', '--agent', 'gemini'], { session_id: id, hook_event_name: 'AfterTool', tool_name: 'write_todos', tool_input: { todos }, tool_response: { llmContent: 'ok' } })
+  assert.equal(plan.status, 0, plan.stderr)
+  assert.equal(taskLines(f).length, 40)
+  hook('waiting', 'AfterAgent')
+  assert.equal(taskLines(f).length, 40)
+}))
+
+test('a turn that ends on a new question after a long list left the answered one out shows the new one (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 39 }, (_, i) => `- [~] Part ${i + 1}`)
+  askInReport(f, [...parts, `- [?] ${REPORTED}`])
+  endTurn(f, REPORTED, 'turn-1')
+  typeAnswer(f)
+  const plan = f.command(['--plan-event'], planCall(session, 'update_plan', parts.map(one => ({ step: one.slice(6), status: 'in_progress' }))))
+  assert.equal(plan.status, 0, plan.stderr)
+  endTurn(f, 'Which folder should I use?')
+  assert.equal(needsYou(f).includes('Which folder should I use?'), true)
+}))
+
+test('a question that the turn asked again after a long list gives its line to the next one (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 40 }, (_, i) => `- [~] Part ${i + 1}`)
+  const plan = count => {
+    const sent = f.command(['--plan-event'], planCall(session, 'update_plan', parts.slice(0, count).map(one => ({ step: one.slice(6), status: 'in_progress' }))))
+    assert.equal(sent.status, 0, sent.stderr)
+  }
+  askInReport(f, [...parts.slice(0, 39), `- [?] ${REPORTED}`])
+  typeAnswer(f)
+  plan(39)
+  endTurn(f, REPORTED)
+  assert.deepEqual(needsYou(f), [REPORTED])
+  assert.equal(f.event('UserPromptSubmit', 'turn-3', { prompt: 'SYNTHETIC-ANSWER' }).status, 0)
+  plan(40)
+  endTurn(f, 'Which folder should I use?', 'turn-3')
+  assert.deepEqual(needsYou(f), ['Which folder should I use?'])
+}))
+
+test('a turn that ends on a new question after a report of thirty-nine steps shows it (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 39 }, (_, i) => `- [~] Part ${i + 1}`)
+  askInReport(f)
+  typeAnswer(f)
+  reportOn(f, parts)
+  assert.deepEqual(taskLines(f).slice(39), [`- [x] ${REPORTED}`])
+  endTurn(f, 'Which folder should I use?')
+  assert.deepEqual(needsYou(f), ['Which folder should I use?'])
+}))
+
+test('a report with --json that names no conversation is refused in plain words and changes no row', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo'), other = 'test-codex-session-456'
+  mkdirSync(cwd, { recursive: true })
+  for (const id of [session, other]) assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: id, cwd }).status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const whole = readFileSync(record), before = readFileSync(f.progress, 'utf8')
+  // Also with one conversation left that can be read: which of the two the report is for is not known.
+  for (const [name, broken] of [['intact', bytes => bytes], ...brokenRecords]) {
+    breakRecord(record, broken, whole)
+    const guessed = folderReport(f, cwd, { title: 'Of the first one', state: 'working', steps: ['- [~] Its step'] }, ['--json', '--lang', 'en'])
+    assert.equal(guessed.status, 1, `${name}: ${guessed.stdout}`)
+    assert.match(guessed.stderr, /This report is not bound to a session/, name)
+    assert.equal(readFileSync(f.progress, 'utf8'), before, name)
+  }
+}))
+
+test('an unreadable record of another AI or project does not stop a report that its folder names', () => fixture(f => {
+  for (const agent of ['codex', 'grok']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  const cwd = join(f.home, 'demo'), id = 'test-grok-session-123'
+  mkdirSync(cwd, { recursive: true })
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { cwd }).status, 0)
+  assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: id }).status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`)
+  const whole = readFileSync(record)
+  for (const [name, broken] of brokenRecords) {
+    breakRecord(record, broken, whole)
+    const taken = folderReport(f, cwd, { title: `Reported after ${name}`, state: 'working', steps: ['- [~] Its step'] })
+    assert.equal(taken.status, 0, `${name}: ${taken.stderr}`)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`### Reported after ${name}\n- [~] Its step`), name)
+  }
+}))
+
+test('an old marked Antigravity report does not replace a newer report after the record became unreadable', { skip: noDeny1384 }, () => fixture(async f => {
+  for (const [name, broken] of brokenRecords) {
+    const a = agy1384(f)
+    const old = await a.refused(a.plan('Synthetic older'))
+    const direct = a.report(a.plan('Synthetic direct'))
+    assert.equal(direct.status, 0, direct.stderr)
+    breakRecord(a.recordFile, broken)
+    a.output(old.stdout)
+    // A computer that crashed takes longer than the second that a block names to be back.
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    const hooked = a.hook()
+    assert.equal(hooked.status, 0, hooked.stderr)
+    assert.match(a.text(), /Synthetic direct step/, name)
+    assert.doesNotMatch(a.text(), /Synthetic older step/, name)
+    // A marked report made after that is still kept and brought in, also while the record is broken.
+    breakRecord(a.recordFile, broken)
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    a.output((await a.refused(a.plan('Synthetic later'))).stdout)
+    assert.equal(a.hook().status, 0)
+    assert.match(a.text(), /Synthetic later step/, name)
+    rmSync(a.offsetFile, { force: true })
+  }
+}))
+
+test('a late end of an earlier turn does not close a newer approval after the record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  // Both in one second, which is all that the block says of its time.
+  const second = Math.floor(Date.now() / 1000) * 1000 - 5000
+  const at = (ms, name, turn, extra = {}) => f.command(['--codex-event', '--hook-started', String(second + ms)], { session_id: session, hook_event_name: name, turn_id: turn, ...extra })
+  for (const [name, broken] of brokenRecords) {
+    writeFileSync(f.progress, '')
+    if (existsSync(record)) rmSync(record)
+    assert.equal(at(0, 'UserPromptSubmit', 'turn-b').status, 0)
+    assert.equal(at(800, 'PermissionRequest', 'turn-b', { tool_name: 'Bash', tool_input: { command: 'npm test' } }).status, 0)
+    const asked = readFileSync(f.progress, 'utf8')
+    assert.match(asked, /- \[\?\] .*npm test/)
+    breakRecord(record, broken)
+    const late = at(100, 'Stop', 'turn-a', { last_assistant_message: 'The earlier turn is over.' })
+    assert.equal(late.status, 0, late.stderr)
+    assert.equal(readFileSync(f.progress, 'utf8'), asked, name)
+    const own = at(1500, 'Stop', 'turn-b', { last_assistant_message: 'It passed.' })
+    assert.equal(own.status, 0, own.stderr)
+    assert.match(readFileSync(f.progress, 'utf8'), /- \[x\] .*npm test/, name)
+  }
+}))
+
+test('a run that its host said has no parent gets none after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const own = rollout(f, execSession, { originator: 'codex_exec', source: 'exec' })
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  assert.equal(f.event('UserPromptSubmit', 'turn-person', { session_id: session, cwd, transcript_path: person }).status, 0)
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: own }).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  const whole = readFileSync(record)
+  const report = () => f.command(['--codex-report', '--session', execSession], { title: 'The run', state: 'working', steps: ['- [~] Its step'] })
+  for (const [name, broken] of brokenRecords) {
+    breakRecord(record, broken, whole)
+    for (const again of ['first', 'second']) {
+      const result = report()
+      assert.equal(result.status, 0, `${name} ${again}: ${result.stderr}`)
+      assert.match(markerOf(f, execSession), / origin=run -->$/, `${name} ${again}`)
+    }
+  }
+}))
+
+test('a conversation on two boards keeps what each board says after its one record became unreadable', { skip: noDeny1384 }, () => fixture(async f => {
+  for (const [name, broken] of brokenRecords) {
+    const a = agy1384(f), second = join(f.home, 'boards', 'second-board', 'progress.md')
+    f.save(second, '## Synthetic second board\n')
+    const old = await a.refused(a.plan('Synthetic older'))
+    // Each block says its time in whole seconds: the report to the second board is a second newer than the first board's row.
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    const toSecond = f.command(['--codex-report', '--agent', 'antigravity', '--session', a.conv, '--progress-file', second], a.plan('Synthetic newer'))
+    assert.equal(toSecond.status, 0, toSecond.stderr)
+    breakRecord(a.recordFile, broken)
+    a.output(old.stdout)
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    assert.equal(a.hook().status, 0, name)
+    // The first board does not take the report that is older than the one which the second board got.
+    assert.doesNotMatch(a.text(), /Synthetic older step/, name)
+    const later = f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', second], { conversationId: a.conv, transcriptPath: a.transcript })
+    assert.equal(later.status, 0, later.stderr)
+    assert.match(readFileSync(second, 'utf8'), /- \[~\] Synthetic newer step/, name)
+    assert.doesNotMatch(readFileSync(second, 'utf8'), /Synthetic older step/, name)
+    rmSync(a.offsetFile, { force: true })
+  }
+}))
+
+test('a run guesses no parent at a later event after its record became unreadable', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo'), next = secondsApart(), event = eventLater(f, next)
+  const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const own = rollout(f, execSession, { originator: 'codex_exec', source: 'exec' })
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  assert.equal(event('UserPromptSubmit', 'turn-person', { cwd, transcript_path: person }).status, 0)
+  assert.equal(event('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: own }).status, 0)
+  for (const [name, broken] of brokenRecords) {
+    breakRecord(record, broken)
+    for (const [hook, turn] of [['Stop', 'turn-1'], ['UserPromptSubmit', 'turn-2']]) {
+      const result = event(hook, turn, { session_id: execSession, cwd })
+      assert.equal(result.status, 0, `${name} ${hook}: ${result.stderr}`)
+      assert.match(markerOf(f, execSession), / origin=run -->$/, `${name} ${hook}`)
+    }
+  }
+}))
+
+test('a refused step is quoted without the control characters in it', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const refused = f.command(['--report', '--lang', 'en'], { title: 'Task', state: 'working', steps: ['\u001b[2J\u001b]0;Synthetic title\u0007Red\u009b31m \u202eword'] })
+  assert.equal(refused.status, 1)
+  assert.match(refused.stderr, /^Cannot read the step .*Synthetic title.*word/)
+  assert.doesNotMatch(refused.stderr.trimEnd(), /[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/)
+}))
+
+test('an event that waited in the queue since before the crash starts no row on a board that holds nothing of its conversation', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo'), next = secondsApart(), event = eventLater(f, next), second = join(f.home, 'boards', 'second-board', 'progress.md')
+  const own = rollout(f, execSession, { originator: 'codex_exec', source: 'exec' })
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${execSession}`).digest('hex')}.json`)
+  f.save(second, '## Synthetic second board\n')
+  // The run's first event waits for the second board, whose file is busy; a later one reaches the first board.
+  const lock = `${second}.agent-board-lock`
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'synthetic', at: Date.now() }))
+  f.command(['--codex-event', ...next(), '--progress-file', second], { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1', cwd, transcript_path: null })
+  rmSync(lock, { force: true })
+  assert.equal(pendingFiles(f).length, 1)
+  assert.equal(event('UserPromptSubmit', 'turn-1', { session_id: execSession, cwd, transcript_path: own }).status, 0)
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  // Another conversation's event brings the queue in.
+  const other = f.command(['--codex-event', ...next(), '--progress-file', second], { session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-person', cwd })
+  assert.equal(other.status, 0, other.stderr)
+  assert.equal(pendingFiles(f).length, 0)
+  assert.doesNotMatch(readFileSync(second, 'utf8'), new RegExp(`session=${createHash('sha256').update(`codex:${execSession}`).digest('hex').slice(0, 8)}`))
+}))
+
+test('a conversation that goes on with another board takes its task there, with a whole record and with a rebuilt one', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  for (const isBroken of [false, true]) {
+    const id = `synthetic-two-boards-${isBroken}`, next = secondsApart(), second = join(f.home, 'boards', `second-${isBroken}`, 'progress.md')
+    f.save(second, '## Synthetic second board\n')
+    const status = (state, ...more) => f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next(), ...more], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' })
+    assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...next()], { title: 'Synthetic task', state: 'waiting', steps: ['- [?] Which folder?'] }).status, 0)
+    if (isBroken) breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+    assert.equal(status('working').status, 0)
+    assert.equal(status('waiting', '--progress-file', second).status, 0)
+    assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[\?\] Which folder\?/, String(isBroken))
+  }
+}))
+
+test('an older block on one board does not come back over a newer report that another board got after a record was rebuilt', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  for (const isBroken of [false, true]) {
+    const id = `synthetic-report-elsewhere-${isBroken}`, next = secondsApart(), second = join(f.home, 'boards', `report-${isBroken}`, 'progress.md')
+    f.save(second, '## Synthetic second board\n')
+    const send = (kind, payload, more) => {
+      const sent = f.command([...kind, '--agent', 'grok', ...next(), ...more], payload)
+      assert.equal(sent.status, 0, sent.stderr)
+    }
+    const report = (state, step, ...more) => send(['--codex-report', '--session', id], { title: 'Synthetic task', state, steps: [step] }, more)
+    const status = (state, ...more) => send(['--agent-status', '--state', state], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' }, more)
+    report('waiting', '- [?] Which folder?', '--progress-file', second)
+    if (isBroken) breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+    status('working', '--progress-file', second)
+    report('working', '- [x] Blue folder selected')
+    status('waiting', '--progress-file', second)
+    assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n- \[x\] Blue folder selected\n/, String(isBroken))
+    // The answered question may stay as a done line, never as an open one (#2680).
+    assert.doesNotMatch(readFileSync(second, 'utf8'), /- \[[^x]\] Which folder/, String(isBroken))
+  }
+}))
+
+test('of two boards with a block of the same second, the one a record was not rebuilt from keeps its report until the next one', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'synthetic-same-second', next = secondsApart(), second = join(f.home, 'boards', 'same-second', 'progress.md')
+  f.save(second, '## Synthetic second board\n')
+  const report = (steps, ...more) => assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...more], { title: 'Synthetic task', state: 'working', steps, context: `Of ${steps.length} steps` }).status, 0)
+  const status = (state, ...more) => f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next(), ...more], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' })
+  const time = next()
+  report(['- [~] First step'], ...time)
+  // Only the context and a step in the words of a hook's own line tell it from the first one.
+  report(['- [~] First step', '- [ ] Waiting for the next instruction'], ...time, '--progress-file', second)
+  const row = readFileSync(second, 'utf8')
+  const updated = text => Date.parse(/ updated=(\S+)/.exec(text)[1])
+  assert.equal(updated(row), updated(readFileSync(f.progress, 'utf8')))
+  breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+  assert.equal(status('working').status, 0)
+  for (const state of ['waiting', 'working']) {
+    assert.equal(status(state, '--progress-file', second).status, 1, state)
+    assert.equal(readFileSync(second, 'utf8'), row, state)
+  }
+  report(['- [~] Third step'], ...next(), '--progress-file', second)
+  assert.equal(status('waiting', '--progress-file', second).status, 0)
+  assert.match(readFileSync(second, 'utf8'), /### Synthetic task\n[^\n]+\n- \[~\] Third step\n/)
+  assert.equal(status('working').status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /### Synthetic task\n[^\n]+\n- \[~\] Third step\n/)
+}))
+
+test('a record rebuilt from the older of two boards takes the newer one from the other board, and keeps it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'synthetic-older-board', next = secondsApart(), second = join(f.home, 'boards', 'newer', 'progress.md')
+  f.save(second, '## Synthetic second board\n')
+  const report = (step, ...more) => assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...next(), ...more], { title: 'Synthetic task', state: 'working', steps: [step] }).status, 0)
+  const status = (state, ...more) => assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', state, ...next(), ...more], { session_id: id, hook_event_name: state === 'working' ? 'UserPromptSubmit' : 'Stop' }).status, 0)
+  report('- [~] Older step')
+  report('- [~] Newer step', '--progress-file', second)
+  breakRecord(join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`), bytes => Buffer.alloc(bytes.length))
+  status('working')
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[~\] Older step/)
+  status('working', '--progress-file', second)
+  assert.match(readFileSync(second, 'utf8'), /- \[~\] Newer step/)
+  status('waiting')
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[~\] Newer step/)
+  assert.doesNotMatch(readFileSync(f.progress, 'utf8'), /Older step/)
+}))
+
+test('a crash that took the board and the record of a conversation leaves its task as the copy has it (#2771)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart()
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps: ['- [x] Build', '- [~] Test', '- [ ] Ship'] }).status, 0)
+  assert.ok(readFileSync(`${f.progress}.last-good`, 'utf8').includes('- [~] Test'))
+  writeFileSync(f.progress, Buffer.alloc(readFileSync(f.progress).length))
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  assert.equal(eventLater(f, next)('UserPromptSubmit', 'turn-2').status, 0)
+  const text = readFileSync(f.progress, 'utf8')
+  assert.match(text, /### Release\n- \[x\] Build\n- \[~\] Test\n- \[ \] Ship\n/)
+  assert.equal(text.match(/<!-- auto session=/g).length, 1, text)
+}))
+
+test('a hook after a crash that cut a block and took its record keeps all the text that is left of the block (#2771)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart(), report = () => f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps: ['- [~] Test', '- [ ] Ship'] })
+  assert.equal(report().status, 0)
+  const whole = readFileSync(f.progress, 'utf8')
+  for (const kept of [whole.slice(0, whole.indexOf('- [~] Test')), whole.slice(0, whole.indexOf('- [ ] Ship')).replace('- [~] Test', '> Check staging first\n- [~] Test')]) {
+    writeFileSync(`${f.progress}.last-good`, whole)
+    writeFileSync(f.progress, `${kept}${'\0'.repeat(4096)}`)
+    breakRecord(record, bytes => Buffer.alloc(bytes.length))
+    const ran = eventLater(f, next)('UserPromptSubmit', 'turn-2')
+    assert.equal(ran.status, 0, ran.stderr)
+    const lines = readFileSync(f.progress, 'utf8').split('\n')
+    for (const line of kept.split('\n').filter(one => one !== '' && !one.startsWith('<!--'))) assert.ok(lines.includes(line), line)
+    assert.equal(report().status, 0)
+  }
+}))
+
+test('a board put back from its copy keeps the newer question it has, also after an event that rebuilt the record from another board (#2771)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+  const next = secondsApart(), second = join(f.home, 'boards', 'second', 'progress.md')
+  const event = (name, ...more) => assert.equal(f.command(['--codex-event', ...next(), ...more], { session_id: session, hook_event_name: name, turn_id: 'turn-1' }).status, 0, name)
+  f.save(second, '## Synthetic second board\n')
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Release', state: 'working', steps: ['- [~] Test'] }).status, 0)
+  assert.equal(f.command(['--codex-report', ...next(), '--progress-file', second], { title: 'Release', state: 'waiting', steps: ['- [?] Ship today?'] }).status, 0)
+  assert.ok(readFileSync(`${second}.last-good`, 'utf8').includes('Ship today?'))
+  writeFileSync(second, Buffer.alloc(readFileSync(second).length))
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  event('UserPromptSubmit')
+  event('SessionEnd', '--progress-file', second)
+  assert.match(readFileSync(second, 'utf8'), /- \[\?\] Ship today\?/)
+}))
+
+test('an event that puts a board back leaves a question that another board gave the record in the same moment (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  const id = 'synthetic-same-moment', next = secondsApart(), second = join(f.home, 'boards', 'second', 'progress.md')
+  const record = join(f.root, 'sessions', `${createHash('sha256').update(`grok:${id}`).digest('hex')}.json`)
+  const report = (state, ...more) => assert.equal(f.command(['--codex-report', '--agent', 'grok', '--session', id, ...next(), ...more], { title: 'Release', state, steps: ['- [~] Test'] }).status, 0)
+  const event = (state, name, at, extra, ...more) => assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', state, ...at, ...more], { session_id: id, hook_event_name: name, ...extra }).status, 0, name)
+  f.save(second, '## Synthetic second board\n')
+  report('working')
+  report('waiting', '--progress-file', second)
+  writeFileSync(second, Buffer.alloc(readFileSync(second).length))
+  breakRecord(record, bytes => Buffer.alloc(bytes.length))
+  const moment = next()
+  event('waiting', 'Stop', moment, { last_assistant_message: 'Ship today?' })
+  event('waiting', 'Stop', moment, {}, '--progress-file', second)
+  assert.match(readFileSync(second, 'utf8'), /### Release\n- \[~\] Test\n/)
+  event('ended', 'SessionEnd', next(), {})
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Ship today\?/)
+}))
+
+test('taking the block of a background run off a board that a crash damaged keeps the copy, and puts a zero-filled board back (#2771)', async () => {
+  for (const isTextLeft of [true, false]) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' }).status, 0)
+    const close = `<!-- /auto session=${createHash('sha256').update(`codex:${execSession}`).digest('hex').slice(0, 8)} -->`
+    const kept = '### Synthetic hand-kept follow-up\n- [ ] Synthetic kept step\n'
+    const whole = readFileSync(f.progress, 'utf8').replace(close, kept + close)
+    const copy = `${f.progress}.last-good`
+    f.save(copy, whole)
+    f.save(f.progress, isTextLeft ? whole.replace(kept, '\0'.repeat(512)) : '\0'.repeat(whole.length))
+    // The next event proves that this conversation is a run of another one, so its block goes.
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    const proven = f.event('UserPromptSubmit', 'turn-r2', { session_id: execSession, cwd, transcript_path: path })
+    assert.equal(proven.status, 0, proven.stderr)
+    assertNoBlock(f, execSession)
+    const torn = readdirSync(dirname(f.progress)).filter(name => name.includes('.torn-')).map(name => readFileSync(join(dirname(f.progress), name), 'utf8'))
+    assert.deepEqual([torn, readFileSync(copy, 'utf8')], [isTextLeft ? [whole] : [], whole])
+    if (!isTextLeft) assert.ok(readFileSync(f.progress, 'utf8').includes(kept))
+  })
+  // The run was all that stood beside the zeros. White space as the board is read, in UTF-8, counts as nothing.
+  for (const [beside, left] of [['\u00a0', false], [Buffer.from([0xa0]), true]]) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    f.save(f.progress, '')
+    assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' }).status, 0)
+    const whole = readFileSync(f.progress)
+    f.save(`${f.progress}.last-good`, whole)
+    writeFileSync(f.progress, Buffer.concat([Buffer.alloc(512), Buffer.from(beside), Buffer.from('\n\n'), whole]))
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    assert.equal(f.event('UserPromptSubmit', 'turn-r2', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.deepEqual([readFileSync(f.progress).length > 0, readFileSync(f.progress).includes(0xa0)], [left, left])
+    assert.doesNotMatch(f.command(['--print', '--all']).stdout, /Synthetic scripted work/)
+  })
+})
+
+// The block keeps the lines of a conversation, but not which of them the board itself holds. A record that a crash took is read
+// back from it (#2771), and must not close or lose a question for want of that (#2680).
+const recordFileOf = (f, agent, id) => join(f.root, 'sessions', `${createHash('sha256').update(`${agent}:${id}`).digest('hex')}.json`)
+const zeroRecord = (f, agent = 'codex', id = session) => breakRecord(recordFileOf(f, agent, id), bytes => Buffer.alloc(bytes.length))
+
+test('a repeated question whose record a crash took is not closed by a busy status, nor the other one by its answer (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const id = 'asked-opencode-crash-1', next = secondsApart(), other = 'Who writes the release note?'
+  const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state, ...next()], { session_id: id, ...payload }).status, 0)
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'Which branch should I use?' })
+  status('working', { prompt_submitted: true })
+  assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id, ...next()], { title: 'Task', state: 'waiting', steps: [`- [?] ${REPORTED}`, `- [?] ${other}`] }).status, 0)
+  status('waiting', { last_assistant_message: REPORTED })
+  zeroRecord(f, 'opencode', id)
+  status('working', {})
+  const lines = () => taskLines(f).filter(one => one.includes(REPORTED) || one.includes(other))
+  assert.deepEqual(lines(), [`- [?] ${REPORTED}`, `- [?] ${other}`])
+  status('working', { prompt_submitted: true })
+  status('waiting', { last_assistant_message: 'The guide is updated.' })
+  assert.deepEqual(lines(), [`- [x] ${REPORTED}`, `- [?] ${other}`])
+}))
+
+test('a reported question that OpenCode repeats stays open at a late busy status, also after a crash took the record of a full list (#2680)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  for (const [id, count, isLost] of [['asked-opencode-joined-1', 1, false], ['asked-opencode-joined-2', 39, true]]) {
+    const next = secondsApart(), steps = [...Array.from({ length: count }, (_, i) => `- [x] Part ${i + 1}`), `- [?] ${REPORTED}`]
+    const status = (state, payload) => assert.equal(f.command(['--agent-status', '--agent', 'opencode', '--state', state, ...next()], { session_id: id, ...payload }).status, 0)
+    assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id, ...next()], { title: 'Task', state: 'waiting', steps }).status, 0)
+    if (isLost) zeroRecord(f, 'opencode', id)
+    status('working', { prompt_submitted: true })
+    status('waiting', { last_assistant_message: `I looked again. ${REPORTED}` })
+    // Nobody typed again: a status whose lookup ended late comes after the idle one.
+    status('working', {})
+    assert.deepEqual([taskLines(f), needsYou(f)], [steps, [REPORTED]], id)
+    // The answer closes it.
+    status('working', { prompt_submitted: true })
+    assert.deepEqual(needsYou(f), [], id)
+    assert.equal(f.command(['--codex-report', '--agent', 'opencode', '--session', id, ...next()], { title: 'Task', state: 'done', steps: ['- [x] Part 1'] }).status, 0)
+    f.save(f.progress, '# Progress\n')
+  }
+}))
+
+test('a turn that ends on a new question shows it when a crash took the record of a long list with an answered one (#2680)', () => fixture(f => {
+  const parts = Array.from({ length: 40 }, (_, i) => `- [~] Part ${i + 1}`)
+  const next = secondsApart(), event = eventLater(f, next)
+  const sent = (name, turn, extra) => { const ran = event(name, turn, extra); assert.equal(ran.status, 0, ran.stderr) }
+  const report = steps => assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps }).status, 0)
+  assert.equal(f.install('--apply').status, 0)
+  for (const [round, count] of [[1, 40], [2, 39]]) {
+    sent('UserPromptSubmit', `ask-${round}`)
+    report(['- [x] Read the log', `- [?] ${REPORTED}`])
+    sent('Stop', `ask-${round}`, { last_assistant_message: 'I need your answer.' })
+    sent('UserPromptSubmit', `answer-${round}`, { prompt: 'SYNTHETIC-ANSWER' })
+    report(parts.slice(0, count))
+    const held = [`- [x] ${REPORTED}`]
+    assert.deepEqual(taskLines(f).slice(count), held)
+    zeroRecord(f)
+    sent('UserPromptSubmit', `next-${round}`, { prompt: 'Go on' })
+    assert.deepEqual(taskLines(f).slice(count), held)
+    if (count === 40) continue
+    sent('Stop', `next-${round}`, { last_assistant_message: 'Which folder should I use?' })
+    assert.deepEqual(needsYou(f), ['Which folder should I use?'])
+    sent('UserPromptSubmit', `after-${round}`, { prompt: 'SYNTHETIC-ANSWER' })
+    sent('Stop', `after-${round}`, { last_assistant_message: 'The guide is updated.' })
+    assert.deepEqual(needsYou(f), [])
+  }
+}))
+
+// A hard stop of the computer can leave a file just written full of zeros, at its old length.
+const zeroed = (f, ...files) => { for (const file of files) f.save(file, '\0'.repeat(readFileSync(file).length)) }
+
+test('setup writes an installed file again that a computer crash left full of zeros (#2771)', () => fixture(f => {
+  const state = olderCodex(f), skill = readFileSync(f.skill, 'utf8')
+  zeroed(f, f.script, state.worker, f.skill)
+  const preview = JSON.parse(f.install('--agent', 'codex').stdout)
+  assert.deepEqual(preview.changes.filter(one => one.action === 'update').map(one => one.file).filter(file => [f.script, state.worker, f.skill].includes(file)).sort(), [f.script, state.worker, f.skill].sort())
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  const plan = JSON.parse(applied.stdout)
+  assert.deepEqual(plan.conflicts, [])
+  for (const list of ['keptCode', 'keptText', 'keptHeld']) assert.equal(plan[list], undefined, list)
+  assert.equal(readFileSync(f.script, 'utf8'), state.wanted.script)
+  assert.equal(readFileSync(state.worker, 'utf8'), state.wanted.worker)
+  assert.equal(readFileSync(f.skill, 'utf8'), skill)
+  assert.equal(readFileSync(f.hooks, 'utf8'), state.wanted.hooks, 'the hook lines that waited for the script move with it')
+  assert.equal(existsSync(`${f.skill}.new`), false)
+  assert.deepEqual(JSON.parse(f.install('--agent', 'codex', '--apply').stdout).changes, [], 'a second run has nothing to do')
+}))
+
+test('setup of another AI writes the shared files again that a computer crash left full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs'), shared = [f.script, worker, f.skill], wanted = shared.map(file => readFileSync(file, 'utf8'))
+  zeroed(f, ...shared)
+  const applied = f.install('--agent', 'grok', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual(shared.map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('setup keeps the language of the installed files when a computer crash left the board script full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--lang', 'zh-TW', '--apply').status, 0)
+  const wanted = [f.script, f.skill].map(file => readFileSync(file, 'utf8'))
+  zeroed(f, f.script)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual([f.script, f.skill].map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('a removal stops as before on an installed file full of zeros and removes nothing (#2771)', () => fixture(f => {
+  const alias = linkHermesSkills(f)
+  for (const agent of ['hermes', 'codex']) assert.equal(f.install('--agent', agent, '--apply').status, 0)
+  zeroed(f, f.skill)
+  const removed = f.install('--remove', '--agent', 'hermes', '--json', '--apply')
+  assert.notEqual(removed.status, 0, removed.stdout)
+  assert.deepEqual(JSON.parse(removed.stdout).conflicts, [alias], removed.stdout)
+  assert.equal(existsSync(f.skill), true, 'Codex still uses it')
+}))
+
+test('setup reads the language of an older skill too when a computer crash left the board script full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--lang', 'zh-TW', '--apply').status, 0)
+  const wanted = readFileSync(f.script, 'utf8')
+  const older = readFileSync(f.skill, 'utf8').replace(/^description: .*$/m, 'description: "開啟本機互動看板，追蹤 Codex、Cursor 或 OpenCode 目前 session 的實際任務進度。"')
+  const record = recordOf(f, 'codex')
+  record.files[f.skill] = digest(older)
+  saveRecord(f, 'codex', record)
+  f.save(f.skill, older)
+  zeroed(f, f.script)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(f.script, 'utf8'), wanted)
+}))
+
+test('setup writes a plugin of its own again that a computer crash left full of zeros (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const plugin = Object.keys(recordOf(f, 'opencode').files).find(file => /plugins?[\\/]/.test(file)), wanted = readFileSync(plugin, 'utf8')
+  zeroed(f, plugin)
+  const applied = f.install('--agent', 'opencode', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(plugin, 'utf8'), wanted)
+  assert.deepEqual(JSON.parse(applied.stdout).keptCode ?? [], [])
+}))
+
+test('a blank file beside a board script the person edited stays, and so does its .new copy (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs'), beside = `${f.skill}.new`
+  f.save(f.script, '// synthetic edited board script\n')
+  f.save(f.skill, 'Synthetic edited skill\n')
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const copy = readFileSync(beside, 'utf8')
+  zeroed(f, f.skill, worker)
+  const applied = f.install('--agent', 'codex', '--apply'), plan = JSON.parse(applied.stdout)
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.equal(readFileSync(beside, 'utf8'), copy)
+  assert.deepEqual([plan.keptCode, plan.keptHeld ?? []], [[f.script, worker], []], 'the blank worker is not said to work with the edited script')
+}))
+
+test('a blank board script beside a hook worker the person edited stays (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  f.save(worker, `${readFileSync(worker, 'utf8')}// synthetic edit\n`)
+  zeroed(f, f.script)
+  const files = [f.script, worker, f.skill], wanted = files.map(file => readFileSync(file, 'utf8'))
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.deepEqual(JSON.parse(applied.stdout).keptCode, [f.script, worker], applied.stderr + applied.stdout)
+  assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), wanted)
+}))
+
+test('a blank skill with a blank .new copy next to it stays, and setup names the copy (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const beside = `${f.skill}.new`
+  f.save(f.skill, 'Synthetic edited skill\n')
+  assert.equal(f.install('--agent', 'codex', '--lang', 'zh-TW', '--apply').status, 0)
+  zeroed(f, f.skill, beside)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.notEqual(applied.status, 0, applied.stdout)
+  assert.deepEqual(JSON.parse(applied.stdout).conflicts, [beside], applied.stdout)
+}))
+
+test('a blank board script with a .new file next to it keeps the blank worker too, and the skill gets its .new copy (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const worker = join(f.root, 'agent-board-hook.mjs'), skill = readFileSync(f.skill, 'utf8')
+  f.save(`${f.script}.new`, 'Synthetic file\n')
+  zeroed(f, f.script, worker, f.skill)
+  const applied = f.install('--agent', 'codex', '--apply'), plan = JSON.parse(applied.stdout)
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual([plan.keptCode, plan.keptHeld ?? []], [[f.script, worker], []])
+  assert.equal(readFileSync(`${f.skill}.new`, 'utf8'), skill)
+}))
+
+test('a skill of the person that holds zeros between white space stays, with the new one beside it (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const wanted = readFileSync(f.skill, 'utf8'), own = Buffer.from([0x09, 0x09, 0x20, 0x09, 0x0a, 0x00])
+  writeFileSync(f.skill, own)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual([readFileSync(f.skill), readFileSync(`${f.skill}.new`, 'utf8')], [own, wanted])
+}))
+
+test('a folder at the .new path of a blank plugin does not stop setup (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'opencode', '--apply').status, 0)
+  const plugin = Object.keys(recordOf(f, 'opencode').files).find(file => /plugins?[\\/]/.test(file))
+  mkdirSync(`${plugin}.new`)
+  zeroed(f, plugin)
+  const applied = f.install('--agent', 'opencode', '--apply')
+  assert.equal(applied.status, 0, applied.stderr + applied.stdout)
+  assert.deepEqual(JSON.parse(applied.stdout).keptCode, [plugin])
+}))
+
+test('a setup that a page still runs does not write a blank board script as a new one (#2771)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'codex', '--apply').status, 0)
+  const running = join(f.home, 'running.mjs'), start = join(f.home, 'start.mjs')
+  f.save(running, readFileSync(f.script, 'utf8'))
+  f.save(start, `process.argv[1] = ${JSON.stringify(f.script)}\nawait import(${JSON.stringify(pathToFileURL(running).href)})\n`)
+  zeroed(f, f.script)
+  const blank = readFileSync(f.script, 'utf8')
+  const applied = spawnSync(process.execPath, [start, '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--codex-setup', '--agent', 'grok', '--apply', '--json'], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+  assert.notEqual(applied.status, 0, applied.stdout)
+  assert.ok(JSON.parse(applied.stdout).conflicts.includes(f.script), applied.stdout + applied.stderr)
+  assert.equal(readFileSync(f.script, 'utf8'), blank)
+  assert.equal(existsSync(join(f.root, 'install-grok.json')), false)
+}))
+
+test('a file of zeros that setup never wrote stops setup as before (#2771)', () => fixture(f => {
+  const zeros = '\0'.repeat(400)
+  f.save(f.script, zeros)
+  const applied = f.install('--agent', 'codex', '--apply')
+  assert.notEqual(applied.status, 0, applied.stdout)
+  assert.ok(JSON.parse(applied.stdout).conflicts.includes(f.script), applied.stdout)
+  assert.equal(readFileSync(f.script, 'utf8'), zeros)
+}))
+
+// #2465: a Codex Stop carries the reply that acknowledges a board message. Its own write can fail for good: the disk refuses
+// it, or the lock stays busy and the event queue is full. Codex fires that Stop once, so its acknowledgement is kept all the same,
+// for the next Stop to settle. `recordRefused` makes every save of the session's record fail as a full disk does, runs `after`
+// after any other rename, and with `isReadOnly` refuses every change in the claims' own folder too; every row asks for the write's
+// own failure.
+const recordRefused = (f, after = '', isReadOnly = false) => {
+  const preload = join(f.home, 'record-refused.cjs')
+  f.save(preload, `const fs = require('node:fs')
+const rename = fs.renameSync
+fs.renameSync = (from, to) => {
+  if (/[\\\\/]sessions[\\\\/][^\\\\/]+[.]json$/.test(String(to))) throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC', syscall: 'rename' })
+  const result = rename(from, to)
+  ${after}
+  return result
+}
+if (${isReadOnly}) for (const method of ['openSync', 'writeFileSync', 'renameSync', 'linkSync', 'unlinkSync']) {
+  const original = fs[method]
+  fs[method] = (path, ...args) => {
+    if (/[\\\\/]codex-acks[\\\\/]/.test(String(path)) && !(method === 'openSync' && args[0] === 'r')) throw Object.assign(new Error('EACCES: permission denied, ' + method), { code: 'EACCES' })
+    return original(path, ...args)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
+const stopWith = (f, extra, { flags = [], env = {} } = {}) => f.call('codex', 'Stop', { stop_hook_active: true, ...extra }, ['--hook-deadline', String(Date.now() + 6000), ...flags], env)
+const onlyFailure = (result, code) => {
+  assert.equal(result.status, 1, result.stderr + result.stdout)
+  assert.equal(result.stdout, '')
+  assert.equal(result.stderr.trim().split(/\r?\n/).length, 1, result.stderr)
+  assert.match(result.stderr, code)
+}
+const seedQueue = (f, count) => {
+  const entry = JSON.stringify({ version: 1, progress: f.progress, mode: '--codex-event', agent: 'codex', session, now: new Date().toISOString(), isBoardPrompt: false, isPrompt: false, payload: { session_id: session, hook_event_name: 'Stop', turn_id: 'turn-other' } })
+  for (let index = 0; index < count; index++) f.save(join(f.root, 'pending', `${String(index).padStart(3, '0')}.json`), entry)
+}
+const claimsOf = f => stopClaimFiles(f).flatMap(file => JSON.parse(readFileSync(file, 'utf8')).claims)
+// The failed Stop left the message as it was and its claim marked; the next Stop, once the trouble is over, settles it.
+const settledAtNextStop = async (f, nonce) => {
+  assert.deepEqual(claimsOf(f).map(one => [one.nonce, one.matched]), [[nonce, true]])
+  await acknowledgedAtNextStop(f, nonce)
+}
+const acknowledgedAtNextStop = async (f, nonce) => {
+  assert.equal(stopMessage(f).status, 'accepted')
+  rmSync(`${f.progress}.agent-board-lock`, { force: true })
+  rmSync(join(f.root, 'pending'), { recursive: true, force: true })
+  await hookOrDeferred(() => stopWith(f, { last_assistant_message: 'A later reply with no code.' }), () => stopMessage(f).status === 'acknowledged')
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}
+
+test('a Codex Stop whose write is refused keeps the acknowledgement in its reply, and the next Stop settles it (#2465)', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f), before = readFileSync(f.progress)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce} done\nSynthetic reply.` }, { env: recordRefused(f) }), /ENOSPC/)
+  assert.deepEqual(readFileSync(f.progress), before)
+  assert.deepEqual(pendingFiles(f), [])
+  await settledAtNextStop(f, nonce)
+}))
+
+test('a Codex Stop whose write is refused keeps the acknowledgement when the folder of the claims takes no change either (#2465)', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f), first = claimsOf(f)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}` }, { env: recordRefused(f, '', true) }), /ENOSPC/)
+  // The first copy stays where it cannot be changed; the marked one lies beside the message store.
+  assert.deepEqual(claimsOf(f), [...first, { id: first[0].id, nonce, matched: true }])
+  await acknowledgedAtNextStop(f, nonce)
+}))
+
+test('a Codex Stop that finds the lock busy and the queue full keeps the acknowledgement in its reply (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  seedQueue(f, 300)
+  f.save(`${f.progress}.agent-board-lock`, 'held by another process')
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}` }), /QUEUE_FULL/)
+  assert.equal(pendingFiles(f).length, 300)
+  await settledAtNextStop(f, nonce)
+}))
+
+test('a Codex Stop that ends on a question behind 64 queued events keeps the acknowledgement in its reply (#2465)', { timeout: 60000 }, async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  seedQueue(f, 64)
+  f.save(`${f.progress}.agent-board-lock`, 'held by another process')
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}\nBoth ways work.\n\nTeal or orange?` }), /LOCK_BUSY|EBUSY/)
+  assert.equal(pendingFiles(f).length, 64)
+  await settledAtNextStop(f, nonce)
+}))
+
+test('a Codex Stop queued at its first try and refused at its second leaves one queued copy and keeps the acknowledgement (#2465)', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f), lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  // The other process lets the board go as soon as the event is queued.
+  const env = recordRefused(f, `if (/[\\\\/]pending[\\\\/][^\\\\/]+[.]json$/.test(String(to))) try { fs.unlinkSync(${JSON.stringify(lock)}) } catch {}`)
+  onlyFailure(stopWith(f, { last_assistant_message: `ACK ${nonce}` }, { env, flags: ['--hook-recovery-parent', String(process.pid)] }), /ENOSPC/)
+  assert.equal(pendingFiles(f).length, 1)
+  await settledAtNextStop(f, nonce)
+}))
+
+test('a Codex Stop whose write is refused marks only the claim its reply names, and a second one changes nothing (#2465)', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { id, nonce } = stopMessage(f), [file] = stopClaimFiles(f), env = recordRefused(f)
+  const other = { id: 'another-hand-over', nonce: nonce === 'abcdef' ? 'fedcba' : 'abcdef', turn: 'mailbox-turn' }
+  f.save(file, JSON.stringify({ version: 1, claims: [other, ...claimsOf(f)] }) + '\n')
+  for (const last_assistant_message of [`ACK ${nonce}`, 'A later reply with no code.']) {
+    onlyFailure(stopWith(f, { last_assistant_message }, { env }), /ENOSPC/)
+    assert.deepEqual(claimsOf(f), [other, { id, nonce, matched: true }])
+    assert.equal(stopMessage(f).status, 'accepted')
+  }
+}))
+
+test('a Codex Stop that cannot be written leaves a hand-over its reply does not name as it was, also a late Stop of an earlier turn (#2465)', async () => mailboxFixture(async f => {
+  const transcript_path = terminalTranscript(f)
+  for (const turn_id of ['mailbox-turn', 'next-turn']) assert.equal(f.call('codex', 'UserPromptSubmit', { turn_id, transcript_path }).status, 0)
+  f.seed()
+  assert.ok(handedOver(await stepEndOrDeferred(f, { turn_id: 'next-turn', transcript_path })))
+  const { nonce } = stopMessage(f), claims = claimsOf(f)
+  assert.deepEqual(claims.map(one => one.nonce), [nonce])
+  onlyFailure(stopWith(f, { last_assistant_message: 'The late reply of the earlier turn.' }), /STALE_TURN/)
+  onlyFailure(stopWith(f, { turn_id: 'next-turn', last_assistant_message: 'No acknowledgement code in this reply.' }, { env: recordRefused(f) }), /ENOSPC/)
+  assert.deepEqual(claimsOf(f), claims)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('a Codex hook whose write is refused hands no message over, at a Stop or at a prompt (#2465)', async () => stopFixture(async f => {
+  const env = recordRefused(f)
+  for (const [event, extra] of [['Stop', { stop_hook_active: false, last_assistant_message: 'Synthetic reply.' }], ['UserPromptSubmit', { turn_id: 'next-turn' }]]) {
+    onlyFailure(f.call('codex', event, { transcript_path: f.transcript, ...extra }, ['--hook-deadline', String(Date.now() + 6000)], env), /ENOSPC/)
+    assert.equal(stopMessage(f).status, 'queued', event)
+  }
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+}))
+
+test('the installed Codex Stop hook keeps the acknowledgement and logs only why the write failed (#2465)', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  recordRefused(f)
+  const result = workerHook(f, 'codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, { preload: `if (isScript) require(${JSON.stringify(join(f.home, 'record-refused.cjs'))})` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(hookLog(f), /REPORTER_FAILED ENOSPC/)
+  assert.doesNotMatch(hookLog(f), /MAILBOX/)
+  await settledAtNextStop(f, nonce)
+}))
+
+// Every path in the home with its bytes or the target of its link, so a run that writes anything at all shows.
+const everything = f => readdirSync(f.home, { recursive: true }).sort().map(name => {
+  const path = join(f.home, name), stat = lstatSync(path)
+  return [name, stat.isSymbolicLink() ? readlinkSync(path) : stat.isFile() ? readFileSync(path, 'utf8') : 'folder']
+})
+
+test('setup names a progress file that is a link to nothing and writes nothing (#1712)', () => fixture(f => {
+  const notes = join(f.home, 'synthetic notes'), board = join(notes, 'progress.md'), gone = join(f.home, 'synthetic gone')
+  mkdirSync(notes)
+  symlinkSync(gone, board, process.platform === 'win32' ? 'junction' : 'file')
+  const before = everything(f)
+  // A second run is told the same: the way out is the file it names, not another try.
+  for (let run = 0; run < 2; run++) {
+    const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
+    assert.notEqual(result.status, 0, result.stdout)
+    assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
+    const plan = JSON.parse(result.stdout)
+    assert.deepEqual(plan.conflicts, [board], result.stdout + result.stderr)
+    // The file it cannot make is not among the files it says it would write.
+    assert.deepEqual(plan.changes.filter(change => change.file === board), [])
+    assert.deepEqual(everything(f), before)
+  }
+  // With the link out of the way, the same command sets up and makes the file.
+  unlinkSync(board)
+  const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(lstatSync(board).isFile(), true)
+}))
+
+// A link to a path that is not there. Windows lets every account make a junction, a file link only some.
+const linkToNothing = (f, board, target = join(f.home, 'synthetic gone')) => symlinkSync(target, board, process.platform === 'win32' ? 'junction' : 'file')
+const planned = (f, board) => {
+  const result = f.install('--agent', 'codex', '--progress-file', board)
+  assert.equal(result.status, 0, result.stderr)
+  return JSON.parse(result.stdout).conflicts
+}
+
+test('a report that makes the progress file while setup plans never makes setup fail with an error of its own (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), text = '# Synthetic board\n', name = JSON.stringify(board)
+  mkdirSync(f.root, { recursive: true })
+  linkToNothing(f, board)
+  assert.deepEqual(planned(f, board), [board])
+  unlinkSync(board)
+  const make = `fs.writeFileSync(${name}, ${JSON.stringify(text)})`, drop = `fs.unlinkSync(${name})`
+  // Between setup's failed read of the file and its look at the path, or between that look and whatever comes next.
+  const afterRead = step => `const read = fs.readFileSync
+let done = false
+fs.readFileSync = (file, ...rest) => {
+  try { return read(file, ...rest) } catch (error) {
+    if (!done && file === ${name}) { done = true; ${step} }
+    throw error
+  }
+}`
+  const afterLook = step => `const look = fs.lstatSync
+let done = false
+fs.lstatSync = (file, ...rest) => {
+  const seen = look(file, ...rest)
+  if (!done && file === ${name} && seen.isSymbolicLink()) { done = true; ${step} }
+  return seen
+}`
+  // What the preview names, how an apply ends, and what is at the path afterwards. The one that sets up comes last.
+  const own = ['report-between.cjs', 'synthetic progress.md'], others = () => everything(f).filter(([path]) => !own.includes(path))
+  for (const [isLinked, body, conflicts, end, left] of [
+    [false, afterRead(make), [], 'busy', text],
+    [true, afterRead(`${drop}; ${make}`), [], 'busy', text],
+    [true, afterLook(`${drop}; ${make}`), [board], 'busy', text],
+    [true, afterLook(drop), [board], 'named', null],
+    [true, afterRead(drop), [], 'sets up', null],
+  ]) for (const isApply of [false, true]) {
+    if (isLinked) linkToNothing(f, board)
+    const before = others()
+    const result = withFs(f, own[0], body, () => f.install('--agent', 'codex', '--progress-file', board, ...isApply ? ['--apply'] : []))
+    const said = `${end} ${body} ${result.stderr}${result.stdout}`
+    if (!isApply) assert.equal(result.status, 0, said)
+    else if (end === 'busy') assert.ok(isBusy(result), said)
+    else assert.equal(result.status !== 0, end === 'named', said)
+    if (!isApply || end !== 'busy') assert.deepEqual(JSON.parse(result.stdout).conflicts, conflicts, said)
+    if (!isApply || end !== 'sets up') assert.deepEqual(others(), before, said)
+    const now = existsSync(board) ? readFileSync(board, 'utf8') : null
+    if (isApply && end === 'sets up') assert.notEqual(now, null, said)
+    else assert.equal(now, left, said)
+    if (now !== null) unlinkSync(board)
+  }
+}))
+
+test('a named progress link whose place a file takes before the check stops setup as busy (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), text = '# Synthetic board\n'
+  mkdirSync(f.root, { recursive: true })
+  linkToNothing(f, board)
+  assert.deepEqual(planned(f, board), [board])
+  const apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  let before
+  // The check before a conflict is reported takes the install lock: a report comes in just then.
+  const result = withFs(f, 'report-at-check.cjs', `const open = fs.openSync
+let done = false
+fs.openSync = (file, ...rest) => {
+  if (!done && String(file).endsWith('install.lock')) { done = true; fs.unlinkSync(${JSON.stringify(board)}); fs.writeFileSync(${JSON.stringify(board)}, ${JSON.stringify(text)}) }
+  return open(file, ...rest)
+}`, () => {
+    before = everything(f).map(one => one[0] === 'synthetic progress.md' ? [one[0], text] : one)
+    return apply()
+  })
+  assert.ok(isBusy(result), result.stderr + result.stdout)
+  assert.deepEqual(everything(f), before)
+  assert.equal(apply().status, 0)
+  assert.equal(readFileSync(board, 'utf8'), text)
+}))
+
+test('a progress link is named only once no other setup holds the lock (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), lock = join(f.root, 'install.lock')
+  linkToNothing(f, board)
+  const apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  // A live setup's lock, held for longer than this run waits.
+  f.save(lock, JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'synthetic-held-lock' }))
+  const before = everything(f)
+  assert.ok(isBusy(apply()))
+  assert.deepEqual(everything(f), before)
+  unlinkSync(lock)
+  const freed = everything(f)
+  const free = apply()
+  assert.notEqual(free.status, 0)
+  assert.deepEqual(JSON.parse(free.stdout).conflicts, [board], free.stderr)
+  assert.deepEqual(everything(f), freed)
+}))
+
+test('a progress link to the install lock is named as a conflict and leaves no lock behind (#1712)', t => fixture(f => {
+  // The check takes the lock itself, so the link reads for that moment. It needs a file link, which Windows gives only some accounts.
+  const board = join(f.home, 'synthetic progress.md'), lock = join(f.root, 'install.lock')
+  mkdirSync(f.root, { recursive: true })
+  try { symlinkSync(lock, board, 'file') } catch (error) {
+    if (error.code !== 'EPERM') throw error
+    t.skip('this account cannot make a file link')
+    return
+  }
+  const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  assert.notEqual(result.status, 0, result.stdout)
+  assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
+  assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stderr)
+  assert.equal(existsSync(lock), false)
+  assert.equal(readlinkSync(board), lock)
 }))

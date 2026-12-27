@@ -158,7 +158,8 @@ export const startCodexAppReceiver = ({
   }
   const isKept = (id: string): boolean => !isClosed && (running.has(id) || isSending(id)) || isWanted(id)
   // A store that stays busy is reported once, not on every ask. The asks happen inside the delivery, so the conversation
-  // takes nothing else meanwhile; once they run out, the claim is left to the board's limit, as any claim with no receipt.
+  // takes nothing else meanwhile; once they run out, the next poll puts back a claim nobody said `starting` for (#2751), and any
+  // other is left to the board's limit.
   const giveBack = async (send: () => Promise<unknown>): Promise<undefined> => {
     for (let ask = 1; ; ask += 1) {
       try { await send(); return undefined } catch (error) {

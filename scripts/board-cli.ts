@@ -34,9 +34,10 @@ import { addNotes, archivedNotesOf, archivedNotesPath, dropNotes, sameBlock, und
 import type { NoteKey } from '../hooks/archived-block'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject, ProgressTask } from '../types'
-import { boardVersion, sealLink, startServer, updateLineFor } from './board-serve'
+import { boardVersion } from '../hooks/board-version'
+import { sealLink, startServer, updateLineFor } from './board-serve'
 import { isNewerVersion, pendingUpdate, versionCheckOffAt } from './version-check'
-import { flushFile, moveLockAside, readQueuedMessaging } from './board-messaging'
+import { flushFile, isForgotten, moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readRegularFile, readSettings, settingsLockName, updateSettings } from './settings-file'
@@ -100,6 +101,8 @@ import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { isZeros, keepCopy, keepCopyLater, lostLines, mendedBoard, noteRestored, saveUnused } from './last-good'
+import type { MendedBoard } from './last-good'
 import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
 import type { AgentFacts } from '../hooks/agent-facts'
@@ -205,7 +208,8 @@ const parsedCli = parseCliArgs(args)
 const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
 const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
 const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
-const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
+// A report prints JSON of its own, so --json beside it asks for nothing else: read as a board, the report was dropped with exit 0.
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--report', '--codex-report'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
   if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
@@ -291,9 +295,18 @@ const storageNote = (error: BoardFileError, isLan = false): string =>
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
 
+// progress.md as a hard stop of the computer left it, full of zeros, reads as the board it will be put back to (#2771).
+// Reading writes nothing: the next press here, or a reporter's next write (scripts/codex-local.ts), puts it back.
+// `lostRead` is what the last read of it found.
+let lostRead: MendedBoard | null = null
 const readFresh = (file: string): string => {
+  if (file === path) lostRead = null
   try {
-    return readFileSync(file, 'utf8')
+    const text = readFileSync(file, 'utf8')
+    if (file !== path || !text.includes('\0')) return text
+    const bytes = readFileSync(file)
+    lostRead = mendedBoard(path, bytes)
+    return (lostRead?.bytes ?? bytes).toString('utf8')
   } catch (error) {
     if ((error as { code?: string } | null)?.code === 'ENOENT') return ''
     throw fileError(file, error, true)
@@ -813,12 +826,15 @@ const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; dispos
 // A file that cannot be written stays queued and is named on stderr: the
 // record may no longer be in the ledger (a stale replay can drop it while its
 // capture is still pending), so dropping it here would lose the only remaining
-// evidence (#921 dot P1). The empty-copy cache is cleared so the next view
-// looks again instead of trusting the earlier empty decision.
+// evidence (#921 dot P1). It goes behind the others, so files that can never
+// be written do not use up every tick of those that can (#2642). The
+// empty-copy cache is cleared so the next view looks again instead of trusting
+// the earlier empty decision.
 const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let attempted = 0
   let landed = 0
   let hitLockBusy = false
+  const refused: [string, QuestionCapture][] = []
   const bounds = isBackground ? { waitMs: 0 } : {}
   // The queue is walked in place: a blocked tick reads its first entry and stops, so it never copies a queue of hundreds (#2625).
   for (const [key, capture] of pendingQuestionCaptures) {
@@ -837,10 +853,16 @@ const flushQuestionCaptures = (budget: number, isBackground = true): void => {
         hitLockBusy = true
         break
       }
+      refused.push([key, capture])
       continue
     }
     pendingQuestionCaptures.delete(key)
     landed += 1
+  }
+  // After the walk: an entry put back during it would be met again.
+  for (const [key, capture] of refused) {
+    pendingQuestionCaptures.delete(key)
+    pendingQuestionCaptures.set(key, capture)
   }
   if (landed > 0 || pendingQuestionCaptures.size === 0) questionCaptureRetryMs = QUESTION_CAPTURE_LOCK_RETRY_MS
   if (pendingQuestionCaptures.size === 0) {
@@ -1132,6 +1154,7 @@ const readBoardView = (source: string, now: number) => {
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
   if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
+  const told = lostLines(path, read, lostRead, now, s)
   const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : []), ...(droppedDone.size > 0 ? [s.journalDropped([...droppedDone.values()].reduce((sum, one) => sum + one.lines.length, 0), [...droppedDone.values()].some(one => one.isMore))] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
@@ -1143,7 +1166,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(isUnsaved ? { isUnsaved: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(isUnsaved ? { isUnsaved: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(told.length === 0 ? {} : { told: told.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
@@ -1327,7 +1350,9 @@ let isWriting = false
 const rewrite = (file: string, change: (text: string, isLast: boolean) => string | null | typeof AGAIN, onReplaced?: () => void): string | null => {
   // Only progress and its journal share the reporters' lock; polling the independent
   // ledgers keeps their existing optimistic writes. Nested journal writes retain it.
-  const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
+  const stem = path.replace(/\.md$/i, '')
+  const isSharedFile = file === path || file.startsWith(`${stem}-journal-`)
+  const isArchive = file.startsWith(`${stem}-archive-`)
   if (!isWriting && isSharedFile) {
     if (isSharedLockBlocked && stuckLock !== null && stuckLock === sharedLockMark()) throw new BoardFileError(file, 'LOCK_BUSY')
     try {
@@ -1356,6 +1381,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   let isFreshRead = !isKept()
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
     const before = isFreshRead ? readFresh(file) : read(file)
+    const lost = file === path ? lostRead : null
     const isLedger = file === questionsPath(path)
     if (isLedger && tornQuestions(before)) {
       if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
@@ -1374,6 +1400,8 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     } finally { isKeptChange = wasKeptChange }
     if (after === AGAIN) continue
     if (after === null) return null
+    // The last task went from beside some zeros: left alone, they would bring its copy back.
+    if (file === path && isZeros(after)) after = ''
     if (after === before) return after
     if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
     const temp = `${file}.${process.pid}.${Date.now().toString(36)}.board-tmp`
@@ -1391,12 +1419,13 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       isOwned = true
       closeSync(fd)
       writeFileSync(temp, after)
-      // The ledger is flushed before it is placed, so a power loss cannot leave an empty or partial file under its name;
-      // a flush that fails leaves the old ledger as it is (#2628). progress.md is not flushed. It comes before the
-      // chmod, since a read-only mode would refuse the flush's own open. Not in the page server (`--serve-child`, the
-      // only process that runs startServer): it answers every message on this event loop, and a flush there would hold
-      // them all while the disk answers; its ledger write stays as main's until #2628 flushes it off the loop.
-      if (isLedger && !args.includes('--serve-child')) flushFile(temp)
+      // The ledger (#2628), progress.md, its journal and its archive (#2771) are flushed before they are placed, so a
+      // power loss cannot leave an empty, zero-filled or partial file under their names; a flush that fails leaves the old
+      // file as it is. It comes before the chmod, since a read-only mode would refuse the flush's own open. Not in the page
+      // server (`--serve-child`, the only process that runs startServer): it answers every message on this event loop, and a
+      // flush there would hold them all while the disk answers, so what it writes stays unflushed, as on main.
+      if ((isLedger || isSharedFile || isArchive) && !args.includes('--serve-child')) flushFile(temp)
+      if (lost !== null) saveUnused(path, lost)
       if (mode !== undefined) chmodSync(temp, mode)
       if (wasMissing) {
         if (!placeOwnedQuestionFile(temp, file)) {
@@ -1464,10 +1493,14 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     }
     writes += 1
     // The file is replaced now, even if reading it back fails below.
+    if (lost !== null) noteRestored(path, lost, Date.now())
     onReplaced?.()
     const stamp = isViewQuestionRead && file !== path ? ownWriteStamp(file) : null
     if (readFresh(file) === after) {
       rememberOwnWrite(file, stamp)
+      // A press is not undone by a copy from before it (#2771). A copy that the board did not take stays, for the write that
+      // takes the damage away: the next one makes it again.
+      if (file === path && !lost?.unused) (args.includes('--serve-child') ? keepCopyLater : keepCopy)(path, Buffer.from(after))
       return after
     }
     failure = { code: 'EAGAIN' }
@@ -2833,14 +2866,14 @@ const built = (): string => {
 // `linkKey` seals the link a newer board hands this one's open tab (#2146); a board from before that writes none.
 type Running = { pid: number; port: number; url: string; path: string; built: string; linkKey?: string | undefined }
 
-const parseRunning = (text: string): Running | null => {
+const parseRunning = (text: string, progress = path): Running | null => {
   try {
     const found = JSON.parse(text) as Partial<Running> | null
     if (found === null || typeof found !== 'object') return null
     // A private file can still have been renamed from another board's old shared folder.
     // Its token authorizes requests only after it is bound to the requested progress file.
     return typeof found.pid === 'number' && typeof found.port === 'number' && typeof found.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(found.url)
-      && typeof found.path === 'string' && board(found.path) === board(path)
+      && typeof found.path === 'string' && board(found.path) === board(progress)
       ? { pid: found.pid, port: found.port, url: found.url, path: found.path, built: String(found.built ?? ''), ...(typeof found.linkKey === 'string' && /^[\w-]{43}$/.test(found.linkKey) ? { linkKey: found.linkKey } : {}) }
       : null
   } catch { return null }
@@ -2850,12 +2883,12 @@ const isOwnAddressFile = (file: string): boolean => {
   const own = lstatSync(file)
   return !own.isSymbolicLink() && (process.getuid === undefined || own.uid === process.getuid())
 }
-const readRunning = (file = serveFile()): Running | null => {
+const readRunning = (file = serveFile(), progress = path): Running | null => {
   try {
     // Only a file of this account's own, never a link to one somewhere else.
     if (!isOwnAddressFile(file)) return null
     const source = process.platform === 'win32' ? readPrivateRuntimeFile(file)?.text : read(file)
-    return source === undefined ? null : parseRunning(source)
+    return source === undefined ? null : parseRunning(source, progress)
   } catch {
     return null
   }
@@ -3047,9 +3080,15 @@ const appCodexHome = (): string | null => {
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.codex') : null
 }
+// The board as the receivers read it: a file that is missing or cannot be read throws, and one that a hard stop filled with
+// zeros reads as the board it will be put back to, so no conversation on it is let go meanwhile (#2771).
+const savedBoard = (path: string): string => {
+  const bytes = readFileSync(path)
+  return (mendedBoard(path, bytes)?.bytes ?? bytes).toString('utf8')
+}
 const codexSessions = (path: string): ReturnType<typeof createCodexSessions> | undefined => {
   const home = appCodexHome()
-  return home === null ? undefined : createCodexSessions({ home, read: () => readFileSync(path, 'utf8') })
+  return home === null ? undefined : createCodexSessions({ home, read: () => savedBoard(path) })
 }
 // The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
 // anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
@@ -3073,7 +3112,7 @@ const openclawHome = (): string | null => {
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
 }
 // The OpenClaw sessions the board has not read as ended, as the plugin's reports list them.
-const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(readFileSync(path, 'utf8'))
+const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(savedBoard(path))
 const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
   const home = openclawHome()
   if (home === null) return undefined
@@ -3146,7 +3185,7 @@ const serveChild = (): void => {
       codex: {
         // Read now, not the page's cache: a tick has no page poll behind it, so a cache would keep an ended session attached and miss a new one.
         // A file that is missing or cannot be read throws, so the tick keeps every thread: only a row read as ended or gone ends one.
-        threads: () => parseProgress(readFileSync(path, 'utf8')).flatMap(project => project.tasks.flatMap(task => task.auto?.agent === 'codex' && task.auto.state !== 'ended' ? [task.auto.resume ?? task.auto.session] : [])),
+        threads: () => parseProgress(savedBoard(path)).flatMap(project => project.tasks.flatMap(task => task.auto?.agent === 'codex' && task.auto.state !== 'ended' ? [task.auto.resume ?? task.auto.session] : [])),
         executable: codexReceiverExecutable(),
         // The daemon's own unload delay and a margin, which the receiver knows, unless a test process started this page and
         // names a shorter wait for its stand-in daemon (`testUnloadMs`).
@@ -3258,6 +3297,9 @@ const serveChild = (): void => {
       onStop: () => {
         // The file goes only while it is still this server's: a newer one may have taken it over.
         unlinkIf(file, () => readRunning(file)?.pid === process.pid)
+        // Node can wait for good inside its own exit, for a compile thread that waits for it (nodejs/node#54918, #1478). Nobody reads
+        // the exit code of a page the launcher started, so that one ends itself outright, after every other exit listener.
+        if (hasFlag('--version-check')) process.once('exit', () => { process.kill(process.pid, 'SIGKILL') })
         process.exit(0)
       },
       onListenError: (error) => {
@@ -3917,7 +3959,7 @@ const bringForward = async (address: string): Promise<void> => {
   })
 }
 
-const sshHintOf = (url: string): string => s.serveSshHint(pagePortOf(url), sshTargetOf(process.env), url)
+const sshHintOf = (url: string): string => s.serveSshHint(pagePortOf(url), sshTargetOf(process.env, s.serveSshYours), url)
 
 // The note beside a link: over SSH how to forward the port, else what happened to the window.
 const linkNote = (url: string, hint: LinkHint): string =>
@@ -4004,23 +4046,55 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
-// `--stop-removed-page`: the page of the board a connector remove just took away, asked to close as `agent-board stop`
-// asks (#2146). A child of the remove runs it after the remove has replied: on Windows its read of the address record checks
-// the account and the access list, which can take longer than the plugin gives the remove. It only reads: no folder is made,
-// and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left alone.
-// The token goes only to 127.0.0.1 at the record's port, never through a redirect: the close is letGo's, without following
-// one, since the board that wrote the record is gone. A page that agrees has its record removed here too if it left it, as
-// letGo does; one that says no (409 while it sends a reply) keeps running, as every page did before this.
-const stopRemovedPage = async (): Promise<void> => {
+// The page of the board a remove takes away, asked to close as `agent-board stop` asks (#2146). It only reads: no folder is
+// made, and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left
+// alone. The token goes only to 127.0.0.1 at the record's port, never through a redirect: the close is letGo's, without
+// following one, since the board that wrote the record may be gone. A page that agrees has its record removed by `forget` if it
+// left it, as letGo does.
+// 'stays': a page that says no (409 while it sends a reply) or takes the request and says nothing. 'none': no page of ours
+// there, as `stays` judges it: a number a restarted computer gave to another program holds nothing back.
+// The wait is longer than the two seconds some Windows computers take to refuse a closed port, which would read as silence.
+// `data`: the folder a removal clears. Only a page that says it runs this board from that folder is asked: another program can
+// have the port after a restart, and a second installation can serve the same progress file from a folder of its own. A page
+// of 0.25.1 or older does not name its folder, so it stays open. A page that takes the question and says nothing stays too.
+const askPageToClose = async (progress: string, data?: string): Promise<{ state: 'none' | 'stays' } | { state: 'agreed'; pid: number; forget: () => void }> => {
   try {
-    const file = join(runtimeAddressFolder(), addressFileName(board(path)))
+    const file = join(runtimeAddressFolder(), addressFileName(board(progress)))
     const found = lstatSync(file)
-    if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return
-    const running = readRunning(file)
-    if (running === null || !isRunning(running.pid)) return
-    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
-    if (answer.ok) unlinkIf(file, () => readRunning(file)?.pid === running.pid)
-  } catch {}
+    if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return { state: 'none' }
+    const running = readRunning(file, progress)
+    if (running === null || !isRunning(running.pid)) return { state: 'none' }
+    if (data !== undefined) {
+      const folder = (name: string): string => { try { return nodeFs.realpathSync.native(name) } catch { return board(name) } }
+      const page = await ping(running, 5000)
+      if (page === 'silent') return { state: 'stays' }
+      if (page === null || typeof page.path !== 'string' || board(page.path) !== board(progress)) return { state: 'none' }
+      if (typeof page.dataDirectory !== 'string' || folder(page.dataDirectory) !== folder(data)) return { state: 'none' }
+    }
+    try {
+      const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(5000) })
+      if (!answer.ok) return { state: answer.status === 409 ? 'stays' : 'none' }
+      return { state: 'agreed', pid: running.pid, forget: () => unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid) }
+    } catch (error) {
+      return { state: error instanceof Error && error.name === 'TimeoutError' ? 'stays' : 'none' }
+    }
+  } catch { return { state: 'none' } }
+}
+
+// `remove --apply` and the installed helper's `--remove --apply` close the page before the board script goes, since no command
+// can stop it afterwards. The page answers before it closes, so it counts as closed once its process has ended; an ended one
+// that no parent has reaped (a container whose first process reaps nothing) still takes signal 0, and Linux names its state.
+// Its record stays until then, so the stop command still finds a page that agreed and did not end.
+const closeRemovedPage = async (progress: string, data: string): Promise<boolean> => {
+  const asked = await askPageToClose(progress, data)
+  if (asked.state !== 'agreed') return asked.state === 'none'
+  const hasEnded = (): boolean => {
+    if (!isRunning(asked.pid)) return true
+    try { const stat = readFileSync(`/proc/${asked.pid}/stat`, 'utf8'); return /^[ZX]/.test(stat.slice(stat.lastIndexOf(')') + 2)) } catch { return false }
+  }
+  for (const until = Date.now() + 5000; !hasEnded(); await new Promise(done => setTimeout(done, 100))) if (Date.now() > until) return false
+  asked.forget()
+  return true
 }
 
 // The remove hands the stop to a child of its own, so the stop's checks never hold the remove's reply past the plugin's
@@ -4201,7 +4275,7 @@ const runWatchTerminal = async (): Promise<void> => {
   if (isSshHere()) {
     const failure: ServeFailure = {}
     const server = await ensureServer(failure)
-    sshHint = plain(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env)) : serveFailureNote(failure))
+    sshHint = plain(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env, s.serveSshYours)) : serveFailureNote(failure))
   }
   let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: hasFlag('--all') }
   // What is on the screen now: a redraw that would show the same writes nothing.
@@ -4582,6 +4656,11 @@ const runCliSend = async (): Promise<void> => {
       process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
       return
     }
+    if (rawId !== undefined && isForgotten(root, id, now)) {
+      process.stderr.write(`${s.cliSendForgotten}\n`)
+      process.exitCode = 1
+      return
+    }
     const resolution = resolveSendTarget(targetQuery, targetCandidates(pool, meta, now), now, s)
     if (resolution.kind === 'none') {
       process.stderr.write(`${s.cliSendOffline}\n`)
@@ -4816,7 +4895,7 @@ const run = async (): Promise<void> => {
     process.exitCode = 1
     return
   }
-  // Setup keeps its own --json protocol; a board read wins over every action flag.
+  // Setup and a report keep their own JSON; a board read wins over every other action flag.
   if (isJsonBoard) {
     await settleOnRead()
     json()
@@ -4896,10 +4975,14 @@ const run = async (): Promise<void> => {
     return
   }
   if (hasFlag('--stop-removed-page')) {
-    await stopRemovedPage()
+    // A child of the connector's remove runs this after the remove has replied: on Windows the read of the address record
+    // checks the account and the access list, which can take longer than the plugin gives the remove. A page that says no
+    // keeps running.
+    const asked = await askPageToClose(path)
+    if (asked.state === 'agreed') asked.forget()
     return
   }
-  if (await runCodexLocal(args, path, s)) return
+  if (await runCodexLocal(args, path, s, undefined, undefined, closeRemovedPage)) return
   if (hasAnyFlag(['--help', '-h']) && !hasFlag('--chat')) {
     process.stdout.write(parsedCli.positionals.includes('all') ? `${s.boardUsageAll}\n` : `${s.boardUsage}\n`)
   } else if (parsedCli.positionals[0] === 'stop' || hasFlag('--stop')) {
@@ -5016,10 +5099,14 @@ try {
     process.exitCode = hasFlag('--plan-event') ? 0 : 1
     const raw = String((error as { code?: string })?.code ?? (error instanceof Error ? error.message : 'UNKNOWN'))
     const reason = /^[A-Z][A-Z0-9_]{0,63}$/.test(raw) ? raw : 'UNKNOWN'
-    // A plan mirror's stderr only feeds the hook log, so it always names its code (#962 review).
-    process.stderr.write(`${hasFlag('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
+    const isReport = hasAnyFlag(['--codex-report', '--report'])
     const step = (error as { step?: unknown })?.step
-    if (reason === 'INVALID_STEP' && typeof step === 'string' && hasAnyFlag(['--codex-report', '--report'])) {
+    // Whoever runs the report command reads why it was refused in plain words (#1274). The hook guard, which always gives
+    // a deadline, reads the code from the brackets, so there it stays.
+    const plain = !isReport || flag('--hook-deadline') !== undefined ? '' : reason === 'INVALID_STEP' && typeof step === 'string' ? s.reporterInvalidStep(step) : s.reporterBadInput(reason)
+    // A plan mirror's stderr only feeds the hook log, so it always names its code (#962 review).
+    process.stderr.write(`${plain !== '' ? plain : hasFlag('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
+    if (isReport && reason === 'INVALID_STEP' && typeof step === 'string' && plain === '') {
       process.stderr.write(`AGENT_BOARD_DETAIL ${JSON.stringify(s.reporterInvalidStep(step))}\n`)
     }
   } else if (hasAnyFlag(['--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])) {

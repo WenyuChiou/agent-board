@@ -128,11 +128,11 @@ test('a page whose session ended or moved closes Settings, so the sentence that 
     const panel = page.getByRole('dialog', { name: 'Settings', exact: true })
     const refused = route => route.fulfill({ status: 403, json: {} })
     const endings = [
-      ['a press the board refuses', /Run agent-board again for a fresh link/, async () => {
+      ['a press the board refuses', /Run npx @wenyuchiou\/agent-board again for a fresh link/, async () => {
         await page.route(/\/api\/version-check\/switch/, refused)
         await panel.getByRole('switch', { name: 'Check for new versions', exact: true }).click()
       }],
-      ['a check for news the board refuses', /Run agent-board again for a fresh link/, async count => {
+      ['a check for news the board refuses', /Run npx @wenyuchiou\/agent-board again for a fresh link/, async count => {
         await page.route(/\/api\/board/, refused)
         step(count)
       }],

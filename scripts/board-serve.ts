@@ -25,7 +25,7 @@ import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, tooLongNote, worktreeRepoName, sessionStates } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
-import { RELEASED } from '../hooks/released'
+import { boardVersion } from '../hooks/board-version'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
@@ -48,6 +48,7 @@ import { isSettingsLang } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
 import { checkVersion, pendingUpdate } from './version-check'
+import { isMendedByMessage } from '../hooks/agent-facts'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress, reasonTooLongNote } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
@@ -367,9 +368,6 @@ const isNewerVersion = (candidate: string, current: string): boolean => {
   }
   return false
 }
-export const boardVersion = RELEASED.reduce((highest, release) => {
-  return isNewerVersion(release.version, highest) ? release.version : highest
-}, '0.0.0')
 const packageVersionValue = process.env.AGENT_BOARD_PACKAGE_VERSION ?? ''
 // A later launcher that reuses this server reports the package it runs from, so the page
 // notice follows the newest package (#1304). These change on that refresh, never on a request.
@@ -437,7 +435,7 @@ const refreshPackageVersion = (version: string): boolean => {
 
 // Node closes a kept connection that brought nothing for a few seconds. After the event loop was held (a slow callback, a
 // busy machine), that limit is judged before the requests that came meanwhile are read, as in board-idle.ts, so a send or
-// a receipt that already waits would be cut off, and those are never tried again. One turn of the loop later it has been
+// a receipt that already waits would be cut off, and not every sender asks again. One turn of the loop later it has been
 // read, and only a connection that still brought nothing is closed (#2492).
 const keepWaitingRequests = (server: Server): Server =>
   server.on('timeout', (socket: Socket) => {
@@ -1245,12 +1243,14 @@ export const startServer = (o: ServeOptions): void => {
     if (problem !== null) return json(res, problem, {})
     if (req.method === 'POST' && url.pathname === '/api/moved-to' && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
     // A press, a send, a message or a tidy can change the board: an open board request looks again once it is answered.
-    // A connector's poll comes every 2 s per connector; only one that hands out a message, or changes its hold reason, wakes it (replyMessage).
+    // A connector's poll comes every 2 s per connector; only one that hands out a message, puts one back or changes its hold reason wakes it (replyMessage).
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
     const replyMessage = (action: string, payload: Record<string, unknown>): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
+        // Only the board names the question an answer belongs to, from the card it drew (/api/act): a caller of this endpoint cannot.
+        if (action === 'send' && payload.question !== undefined) throw new Error('UNKNOWN_FIELD')
         // A read on this computer outside the page (the terminal board, --json) settles the answers a turn ended without
         // taking, with the board's own view and save, as the page's read does (#2431). The page on the network never gets here.
         if (action === 'settle') {
@@ -1260,13 +1260,14 @@ export const startServer = (o: ServeOptions): void => {
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
         const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined, isStopping)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
-        if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
+        const polled = result as { messages?: unknown[]; putBack?: boolean }
+        if (action === 'poll' && ((polled.messages?.length ?? 0) > 0 || polled.putBack === true || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {
         if (error instanceof Error && error.message === 'BOARD_STOPPING') return json(res, 503, { error: 'BOARD_STOPPING' })
         // A temporary file lock is storage unavailability, not a stale binding.
-        // Only the owner's lease-bounded poller retries; sends and receipts do not.
+        // The owner's lease-bounded poller retries, and the Claude receiver its last receipt (#2649); a send does not.
         const code = (error as { code?: unknown } | null)?.code
         if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
@@ -1407,7 +1408,8 @@ export const startServer = (o: ServeOptions): void => {
             link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
           } catch {}
           const rows = await o.agents.rows(link, isLan ? null : o.routes)
-          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null })) : rows })
+          // A note may name a folder or a command of this computer; only the one that says to send a message leaves it.
+          return json(res, 200, { rows: isLan ? rows.map(row => ({ agent: row.agent, name: row.name, state: row.state, button: null, ...(isMendedByMessage(row.facts?.reports) ? { note: row.note } : {}) })) : rows })
         } catch (error) {
           return json(res, 409, { note: o.failure(error, isLan) ?? o.s.settingsAgentsReadFailed })
         }
@@ -1431,7 +1433,7 @@ export const startServer = (o: ServeOptions): void => {
             // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
             // messaging, and its reads change no message.
             const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+            const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan), hasLostMessages: messaging.hasLostMessages(now) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
@@ -1492,7 +1494,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
-          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan) }
+          const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }), ...updateOf(isLan), hasLostMessages: messaging.hasLostMessages(now) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, cardMessages(state, isLan), o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')
           if (shelf !== null) {
@@ -1762,11 +1764,14 @@ export const startServer = (o: ServeOptions): void => {
         if (isApprovalOff) return json(res, 403, { note: o.s.approvalOff })
         if (typeof body.enabled !== 'boolean') return json(res, 400, {})
         let saved: ReturnType<NonNullable<typeof o.setVersionCheck>> | undefined
-        // A settings file that cannot be read or written throws: the press says it could not save.
-        try { saved = o.setVersionCheck?.(body.enabled) } catch {}
+        // A settings file that cannot be read or written throws: the press says it could not save, and names a held lock (#2632).
+        let heldLock: string | null = null
+        try { saved = o.setVersionCheck?.(body.enabled) } catch (error) {
+          if ((error as { code?: unknown } | null)?.code === 'SETTINGS_LOCKED') heldLock = o.failure(error, isLan)
+        }
         // Read again whatever the save said: a failure after the new file was in place still changed it.
         forgetPending()
-        if (saved?.result !== 'ok') return json(res, 409, { note: o.s.versionSwitchFailed })
+        if (saved?.result !== 'ok') return json(res, 409, { note: heldLock ?? o.s.versionSwitchFailed })
         // Turned on again, the day's check runs now rather than at the next hour, once a page has started the check.
         if (body.enabled && versionTimer !== undefined && o.addressFile !== undefined) void checkVersion(o.addressFile, clockNow, isVersionOff).finally(forgetPending)
         const lockNote = saved.lockLeft === undefined ? '' : ` ${o.s.settingsLockLeft(saved.lockLeft)}`
@@ -1914,7 +1919,19 @@ export const startServer = (o: ServeOptions): void => {
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
-            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), receipt: first })
+            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) {
+              // The line is the one the question's card shows for that answer, read from the card itself: the card also knows of a
+              // turn that runs in the background, of the session's later report and of a receiver that holds the answer (#2489).
+              // The refusal is known by now: a card that cannot be read at this moment leaves it the stored status line.
+              let line: string | undefined
+              try {
+                const now = Date.now(), group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: [] }
+                const shown = serveModel(o.view(), o.pending(false), o.s, sending, false, messaging.snapshot(now), o.allowResume, group, o.routes)
+                  .asks.find(one => one.questionId === input.answers)?.receipt
+                if (shown !== undefined && 'id' in first && shown.id === first.id) line = shown.shown?.line
+              } catch {}
+              return json(res, 409, { note: o.s.statusAnswerOpen(line ?? statusNote(first)), receipt: first })
+            }
             const code = (error as { code?: unknown } | null)?.code
             if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
@@ -1958,7 +1975,7 @@ export const startServer = (o: ServeOptions): void => {
         if (action.type === 'message') {
           if (isLan) return json(res, 403, {})
           o.dropUndo?.()
-          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.answers === undefined ? {} : { answers: action.answers, ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }) }) }, action.connection.agent)
+          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.question === undefined ? {} : { question: action.question }), ...(action.answers === undefined ? {} : { answers: action.answers, ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }) }) }, action.connection.agent)
         }
         if (action.type === 'send') {
           o.dropUndo?.()

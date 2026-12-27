@@ -55,7 +55,12 @@ const readAckClaimsFile = (file: string, readLocal: (file: string) => string | n
 }
 const readAckClaims = (files: string[], readLocal: (file: string) => string | null): AckClaim[] => {
   const claims: AckClaim[] = []
-  for (const file of files) for (const claim of readAckClaimsFile(file, readLocal)) if (!claims.some(one => one.id === claim.id)) claims.push(claim)
+  // A folder that refuses changes keeps its older copy beside the one saved in the other: a claim marked in either is marked (#2465).
+  for (const file of files) for (const claim of readAckClaimsFile(file, readLocal)) {
+    const at = claims.findIndex(one => one.id === claim.id)
+    if (at < 0) claims.push(claim)
+    else if (claim.matched === true && claims[at]?.nonce === claim.nonce) claims[at] = claim
+  }
   return claims.slice(-ACK_CLAIMS_KEEP)
 }
 // True when the claims were saved (or, with none left, removed); false when neither folder took them.
@@ -203,6 +208,8 @@ export type TurnDelivery = {
   event: string
   session: string
   report: CodexReport | undefined
+  // The event's own write failed, and its failure is reported after this (#2465).
+  isWriteFailed?: boolean
   raw: Json
   folder: unknown
   base: string | null
@@ -246,7 +253,7 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, hookStarted, s, seq, workerAccepts, isDeliverOnly, isAppQuestionWritten, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, isWriteFailed, raw, folder, base, progress, home, root, hookDeadline, hookStarted, s, seq, workerAccepts, isDeliverOnly, isAppQuestionWritten, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   const messages = mode === '--codex-report' ? '' : defaultMessagesDirectory(progress, home, process.env, process.platform)
   // A Codex Stop whose progress write was queued behind a busy lock (#2304) still sees this turn's `last_assistant_message`
   // in memory, so it settles `codex-acks` before the write deadline closes without claiming a new step-end message until
@@ -254,13 +261,27 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
   const codexAckFiles = mode !== '--codex-report' && agent === 'codex' && event === 'Stop'
     ? ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
     : []
+  const reply = raw.last_assistant_message
+  const first = codexAckFiles.length > 0 && typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
+  const isNamed = ({ nonce }: AckClaim): boolean => first !== undefined && (first === `ACK ${nonce}` || first.startsWith(`ACK ${nonce} `))
+  if (isWriteFailed === true) {
+    // Codex fires this Stop once, so an acknowledgement in its reply is kept although the Stop's own write failed (#2465): the claim
+    // is marked, and the conversation's next Stop settles it. The message store is not called here, since it can keep a caller
+    // waiting for longer than this run has left. Every other claim stays as it is: this may be a late Stop of an earlier turn.
+    // The mark is given up 300 ms before the hook's end, so the failure is still reported.
+    const isInTime = (): boolean => Date.now() < hookDeadline - 300
+    const claims = isInTime() ? readAckClaims(codexAckFiles, readLocal) : []
+    if (claims.some(isNamed)) {
+      const marked = claims.map((claim): AckClaim => isNamed(claim) ? { id: claim.id, nonce: claim.nonce, matched: true } : claim)
+      saveAckClaims(codexAckFiles, marked, atomic, () => { if (!isInTime()) throw new Error('HOOK_TIMEOUT') })
+    }
+    return false
+  }
   if (codexAckFiles.length > 0 && Date.now() < hookDeadline) {
     const claims = readAckClaims(codexAckFiles, readLocal)
     if (claims.length > 0) {
-      const reply = raw.last_assistant_message
-      const first = typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
       const matched: AckClaim[] = claims
-        .filter(claim => claim.matched === true || first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))
+        .filter(claim => claim.matched === true || isNamed(claim))
         .map(claim => ({ id: claim.id, nonce: claim.nonce, matched: true as const }))
       if (matched.length === 0) {
         if (!saveAckClaims(codexAckFiles, [], atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)

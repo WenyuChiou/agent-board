@@ -28,6 +28,9 @@ const { shownMessages } = await import('../hooks/queued-store.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { startServer } = await import('../scripts/board-serve.ts')
+const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
+const { buildView } = await import('../hooks/view.ts')
 const appReceiver = await import('../scripts/codex-app-receiver.ts')
 const { isDaemonsThread, startCodexAppReceiver } = appReceiver
 const { startCodexReceiver } = await import('../scripts/codex-receiver.mjs')
@@ -195,7 +198,7 @@ const withStore = fn => withWorld(async world => {
     world,
     act: (...args) => messaging.act(...args),
     register: (surface, at, session = THREAD) => messaging.act('register', { agent: 'codex', session, surface, turn: 'session', scope: 'session', unclaimed: true, marksStart: true }, at),
-    send: (conn, id, at) => messaging.act('send', { id, target: conn.id, turn: 'session', text: `Synthetic words ${id}` }, at),
+    send: (conn, id, at, answers) => messaging.act('send', { id, target: conn.id, turn: 'session', text: `Synthetic words ${id}`, ...(answers === undefined ? {} : { answers }) }, at),
     poll: (conn, at) => messaging.act('poll', { connection: conn.id, secret: conn.secret, turn: 'session' }, at).messages,
     receipt: (conn, one, status, at) => messaging.act('receipt', { connection: conn.id, secret: conn.secret, id: one.id, nonce: one.nonce, status }, at),
     leave: (conn, at) => messaging.act('disconnect', { connection: conn.id, secret: conn.secret, turn: 'session' }, at),
@@ -1221,6 +1224,85 @@ test('codex-cli-ended: a row the receiver would skip shows no promise and refuse
     const conn = f.register(DAEMON, t)
     assert.throws(() => f.send(conn, 'AB-END-REFUSED', t), /NO_RECORDED_ROUTE/)
     assert.equal(f.of('AB-END-REFUSED', t), undefined)
+  })
+})
+
+// The view as the page server's board builds it: each question carries its id in the question ledger.
+const observedView = (world, s) => {
+  const projects = parseProgress(world.read()), now = Date.now()
+  return buildView(projects, [], null, now, 0, {}, s, [], {}, observeQuestions(emptyQuestions(), projects, null, [], now).ledger)
+}
+
+test('codex-cli-ended: a second page that answers the same question reads the status line of the first answer (#2489)', async t => {
+  // The clock moves only where the test moves it, so a slow computer ends no connection's time.
+  let at = Date.now()
+  t.mock.method(Date, 'now', () => at)
+  // The board runs a turn in a session that is closed in the Codex terminal, and in one that the Codex app has let go of.
+  const APP = SURFACE_IDS.codexApp, { idle } = ROUTES[0].routes
+  const routes = [{ ...ROUTES[0], routes: { ...ROUTES[0].routes, idle: { ...idle, surfaces: [...idle.surfaces, APP], surfaceLines: { ...idle.surfaceLines, [APP]: 'reopen' } } } }]
+  for (const [lang, s] of LANGUAGES) for (const [surface, waits] of [[CLI, s.statusWhenBackground], [APP, s.statusWhenReopen]]) await withWorld(async world => {
+    const steps = '- [?] Teal or blue?'
+    world.row(THREAD, 'waiting', { steps })
+    world.history(THREAD)
+    // How many times the board has read its file, and the one read that another program makes fail.
+    let reads = 0, failing = 0
+    const view = () => {
+      if (++reads === failing) throw Object.assign(new Error('EBUSY: progress.md'), { code: 'EBUSY' })
+      return observedView(world, s)
+    }
+    const board = await new Promise((resolve, reject) => {
+      startServer({
+        port: 0, messagesDirectory: join(world.dir, 'messages'), routes, s, ping: {}, idleMs: 0, view,
+        pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000, paste: () => ({ isAdded: false, note: '' }), failure: () => null,
+        onReady: url => { resolve(new URL(url)); return true }, onStop: () => reject(new Error('stopped before ready')),
+      })
+    })
+    const call = async (path, body) => {
+      const headers = { 'x-board-token': board.searchParams.get('t'), 'content-type': 'application/json' }
+      const response = await fetch(new URL(path, board.origin), body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) })
+      return { status: response.status, json: await response.json() }
+    }
+    try {
+      const asReceiver = async (action, body) => {
+        const { status, json } = await call(`/api/messages/${action}`, body)
+        assert.equal(status, 200, `${action}: ${JSON.stringify(json)}`)
+        return json
+      }
+      const { id: connection, secret } = await asReceiver('register', { agent: 'codex', session: THREAD, surface, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })
+      const askOf = async () => (await call('/api/board')).json.model.asks[0]
+      const press = async (id, failingRead = 0) => {
+        const ask = await askOf()
+        reads = 0
+        failing = failingRead
+        const { status, json } = await call('/api/act', { key: ask.key, type: 'message', id, text: 'Teal', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
+        return { status, note: json.note, id: json.receipt?.id }
+      }
+      // Another answer to the question is refused, with the line that its card shows for the first one.
+      const refused = async (id, state) => {
+        const { shown } = (await askOf()).receipt
+        assert.equal(shown.state, state, `${lang}, ${surface}: ${shown.line}`)
+        assert.deepEqual(await press(id), { status: 409, note: s.statusAnswerOpen(shown.line), id: 'AB-END-FIRST' }, `${lang}, ${surface}: ${state}`)
+        return shown.line
+      }
+      const first = await press('AB-END-FIRST')
+      assert.equal(first.status, 200)
+      const queued = await refused('AB-END-SECOND', 'queued')
+      assert.ok(queued.includes(waits), queued)
+      const { messages: [{ id, nonce }] } = await asReceiver('poll', { connection, secret, turn: 'session', receive: true })
+      await asReceiver('receipt', { connection, secret, id, nonce, status: 'starting' })
+      // The resumed turn goes on and its receiver keeps polling: the card says that it runs, and so does the refusal.
+      for (let n = 0; n < 3; n++) { at += 10_000; await asReceiver('poll', { connection, secret, turn: 'session', receive: false }) }
+      await refused('AB-END-THIRD', 'delivered')
+      // The session reports again with the question still in it.
+      world.row(THREAD, 'waiting', { steps, updated: at })
+      await refused('AB-END-FOURTH', 'answered')
+      // The refusal is known before its card is read, the last read of a press. When only that read fails, the page still hears
+      // that another answer went first, and which one, with the status line the board has stored for it.
+      const last = reads, { status, note, id: went } = await press('AB-END-FIFTH', last)
+      assert.equal(reads, last)
+      const stored = messageStatus((await call('/api/board')).json.messaging.messages.find(one => one.id === 'AB-END-FIRST'), at, s).line
+      assert.deepEqual({ status, note, went }, { status: 409, note: s.statusAnswerOpen(stored), went: 'AB-END-FIRST' }, `${lang}, ${surface}: a card that cannot be read`)
+    } finally { await call('/api/close', {}) }
   })
 })
 

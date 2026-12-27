@@ -1,7 +1,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -460,6 +460,22 @@ const copyNode = (f, folder) => {
   if (process.platform !== 'win32') chmodSync(node, 0o755)
   return node
 }
+// A copied Node that a test later puts another file in the place of. On Windows a scanner can hold a program for a while
+// after it has ended, and a held file takes no new name (#2282). There the Node stands behind a folder link, which is not
+// held: the test takes the link away and leaves the program alone.
+const replaceableNode = (f, folder) => {
+  if (process.platform !== 'win32') return copyNode(f, folder)
+  symlinkSync(dirname(copyNode(f, `${folder}-program`)), join(f.world.root, folder), 'junction')
+  return join(f.world.root, folder, 'node.exe')
+}
+const putInPlaceOf = (node, text) => {
+  if (process.platform === 'win32') {
+    unlinkSync(dirname(node))
+    mkdirSync(dirname(node))
+  } else renameSync(node, `${node}-moved-away`)
+  writeFileSync(node, text)
+  if (process.platform !== 'win32') chmodSync(node, 0o755)
+}
 const sharedSkill = f => join(f.home, '.agents', 'skills', 'agent-board', 'SKILL.md')
 
 test('setup for Codex and OpenCode from a Node in another folder keeps the shared skill and the hook commands (#1662)', async () => {
@@ -496,15 +512,14 @@ test('setup from another name for the Node it was set up from keeps the hook com
 
 test('setup does not keep a file that is not Node in the place of the Node it was set up from (#1662)', async () => {
   const f = fixture(['.codex'])
-  const firstNode = copyNode(f, 'first-node')
+  const firstNode = replaceableNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
-  // Windows may still hold the program's file open for a moment after it ends, but it lets the name move.
-  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-  writeFileSync(firstNode, 'not a program\n')
+  const config = join(f.home, '.codex', 'hooks.json')
+  assert.ok(hookCommands(config).every(command => command.includes(firstNode)), 'the hook commands name the first Node')
+  putInPlaceOf(firstNode, 'not a program\n')
   const movedNode = copyNode(f, 'moved-node')
   const plan = await setupFrom(f, movedNode, ['--apply', '--json'])
   assert.ok(plan.plans[0].changes.length > 0, 'the hooks and the skill are written again')
-  const config = join(f.home, '.codex', 'hooks.json')
   assert.ok(hookCommands(config).every(command => !command.includes(firstNode)), 'no hook command starts the file that is not Node')
   assert.ok(readFileSync(sharedSkill(f), 'utf8').includes(`"${movedNode}"`), 'the skill names the Node that ran setup')
 })
@@ -565,9 +580,7 @@ test('setup does not start or wait on a recorded non-Node script that ignores st
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const config = join(f.home, '.codex', 'hooks.json')
   // Where the Node was, a non-Node script that ignores SIGTERM and never answers: file inspection never starts it (#2215).
-  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-  writeFileSync(firstNode, "#!/bin/sh\ntrap '' TERM\nexec sleep 90\n")
-  chmodSync(firstNode, 0o755)
+  putInPlaceOf(firstNode, "#!/bin/sh\ntrap '' TERM\nexec sleep 90\n")
   const started = performance.now()
   const movedNode = copyNode(f, 'moved-node')
   const plan = await setupFrom(f, movedNode, ['--apply', '--json'])
@@ -620,7 +633,7 @@ const nodeStartSpy = (f, targetNode, marker) => {
 
 test('setup preview and interactive question start no recorded Node stand-in and reject a non-Node file in its place (#2215)', async () => {
   const f = fixture(['.codex'])
-  const firstNode = copyNode(f, 'first-node')
+  const firstNode = replaceableNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const config = join(f.home, '.codex', 'hooks.json')
   const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
@@ -660,16 +673,11 @@ test('setup preview and interactive question start no recorded Node stand-in and
   const marker = join(f.world.root, 'stand-in-ran')
   const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'stand-in.cmd') : firstNode
   if (process.platform === 'win32') {
+    putInPlaceOf(firstNode, 'not a program\n')
     writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
     writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
     writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-    writeFileSync(firstNode, 'not a program\n')
-  } else {
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
-    chmodSync(firstNode, 0o755)
-  }
+  } else putInPlaceOf(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
   const standInConfig = readFileSync(config, 'utf8')
   const standInManifest = readFileSync(manifestPath, 'utf8')
   const standInSkill = readFileSync(skillPath, 'utf8')
@@ -741,7 +749,7 @@ test('a Hermes setup stopped before its record was written keeps the trust step 
 
 test('doctor checks a recorded Node in another folder from its file and never starts that Node (#2215)', async () => {
   const f = fixture(['.codex'])
-  const firstNode = copyNode(f, 'first-node')
+  const firstNode = replaceableNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const movedNode = copyNode(f, 'moved-node')
   const runDoctor = async env => {
@@ -762,18 +770,13 @@ test('doctor checks a recorded Node in another folder from its file and never st
   const marker = join(f.world.root, 'doctor-stand-in-ran')
   const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'doctor-stand-in.cmd') : firstNode
   if (process.platform === 'win32') {
+    putInPlaceOf(firstNode, 'not a program\n')
     writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
     const config = join(f.home, '.codex', 'hooks.json')
     writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
     const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
     writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
-    writeFileSync(firstNode, 'not a program\n')
-  } else {
-    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
-    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
-    chmodSync(firstNode, 0o755)
-  }
+  } else putInPlaceOf(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
   const badCheck = await runDoctor()
   assert.equal(existsSync(marker), false, 'doctor must never execute the recorded Node stand-in')
   assert.equal(badCheck?.installed, false, `non-Node recorded path must report installed=false: ${JSON.stringify(badCheck)}`)
@@ -1598,7 +1601,7 @@ test('J11a: 0.25.0 to current release asks one question for the changed board sc
   assert.equal(questions(output), 1, output)
   assertShort(questionText(output))
   assert.match(readFileSync(detailsFile(f), 'utf8'), /agent-board\.mjs/)
-  for (const shipped of ['Once a day, the board asks npm for the newest version number.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
+  for (const shipped of ['The board checks npm daily for updates.', '"Check for new versions"']) assert.ok(output.includes(shipped) || readFileSync(detailsFile(f), 'utf8').includes(shipped), `the daily check is named: ${shipped}\n${output}`)
   for (const unshipped of ['the list of your Codex sessions', '"Show Codex sessions"']) {
     assert.equal(output.includes(unshipped), false, `unshipped use must not appear: ${unshipped}\n${output}`)
   }
@@ -1733,6 +1736,115 @@ test("an update names the AIs whose files it changed on one line, in each langua
     assert.equal(shown.length, 2, output)
     assert.equal(shown[1], line, output)
   }
+})
+
+test('an update of one AI also names the AI that uses the shared file it wrote (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  const older = sha256(readFileSync(olderSkill(f), 'utf8'))
+  const output = checked(await update(f, ['--agent', 'cursor']), 'setup --agent cursor --update')
+  assert.notEqual(sha256(readFileSync(sharedSkill(f), 'utf8')), older, 'the shared skill is new')
+  for (const agent of ['cursor', 'opencode']) assert.ok(Object.keys(readRecord(f, agent).files).some(file => resolve(file) === resolve(sharedSkill(f))), `${agent} uses the shared skill`)
+  assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor and OpenCode.\n")
+})
+
+test('an update does not name an AI whose shared file the person edited while the question waited (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderSkill(f)
+  beforeUses(f)
+  // The edit lands between the preview and the apply: right before the apply reads the files.
+  const preload = join(f.home, 'late-edit.cjs')
+  writeFileSync(preload, `if (process.argv.includes('--apply')) require('node:fs').appendFileSync(${JSON.stringify(sharedSkill(f))}, '\\nMy own line\\n')\n`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { input: 'y\n', env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.match(readFileSync(sharedSkill(f), 'utf8'), /My own line/)
+  assert.equal(existsSync(`${sharedSkill(f)}.new`), true)
+  assert.match(output, /Updated the board's files for Cursor\.\n/)
+})
+
+test('an update names no AI when another setup wrote the files while the question waited (#2363)', async () => {
+  const f = fixture(['.cursor'])
+  await apply(f, ['cursor'])
+  olderSkill(f)
+  beforeUses(f)
+  // The other setup finishes between the preview and the apply: the same apply runs whole before this one reads the files.
+  const preload = join(f.home, 'other-setup.cjs')
+  writeFileSync(preload, `if (process.argv.includes('--apply') && !process.env.OTHER_SETUP) require('node:child_process').spawnSync(process.execPath, process.argv.slice(1), { env: { ...process.env, OTHER_SETUP: '1' }, windowsHide: true })\n`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { input: 'y\n', env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.doesNotMatch(readFileSync(sharedSkill(f), 'utf8'), /an earlier build/, 'the other setup wrote the skill')
+  assert.equal(output.includes("Updated the board's files"), false, output)
+})
+
+test('an update that makes a deleted progress file again names each AI that uses it (#2363)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  // Cursor's part makes the file, so OpenCode's part finds nothing left to write.
+  const progress = readRecord(f, 'cursor').progress
+  rmSync(progress)
+  const output = checked(await update(f, []), 'setup --update')
+  assert.equal(existsSync(progress), true)
+  assert.match(output, /Updated the board's files for Cursor and OpenCode\.\n/)
+})
+
+test('an update does not name an AI that was set up only after it wrote the files (#2363)', async () => {
+  const f = fixture(['.cursor'])
+  await apply(f, ['cursor'])
+  olderSkill(f)
+  // The other AI's setup runs right after this update's apply has ended.
+  const preload = join(f.home, 'later-setup.cjs')
+  writeFileSync(preload, `const child = require('node:child_process')
+const real = child.spawnSync
+child.spawnSync = (file, args, options) => {
+  const result = real(file, args, options)
+  if (process.argv[1].endsWith('setup-agent.mjs') && args.includes('--apply') && args.includes('cursor')) real(file, args.map(word => word === 'cursor' ? 'opencode' : word), options)
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const output = checked(await update(f, ['--agent', 'cursor'], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } }), 'setup --agent cursor --update')
+  assert.ok(Object.keys(readRecord(f, 'opencode').files).some(file => resolve(file) === resolve(sharedSkill(f))), 'the other AI uses the shared skill now')
+  assert.equal(output, "Agent Board updated to 99.0.0.\nUpdated the board's files for Cursor.\n")
+})
+
+test('an update whose approval fails still names the AI whose files it wrote (#2368)', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  // A Codex that answers the approval and does not keep it.
+  writeFileSync(mock.executable, readFileSync(mock.executable, 'utf8').replace('JSON.stringify({ trusted: true })', 'JSON.stringify({ trusted: false })'))
+  await apply(f, ['codex'])
+  olderScript(f)
+  const older = readFileSync(f.script, 'utf8')
+  const result = await update(f, ['--codex-bin', mock.executable], { input: 'y\n' })
+  assert.equal(result.status, 1, `${result.stdout}${result.stderr}`)
+  assert.notEqual(readFileSync(f.script, 'utf8'), older, 'the board script is new')
+  const lines = result.stdout.split('[y/N]')[1].trim().split('\n')
+  assert.equal(lines[0], "Updated the board's files for Codex.", result.stdout)
+  assert.match(lines[1], /: failed\. Run: /)
+  assert.doesNotMatch(result.stdout, /Agent Board updated to/)
+})
+
+test('an update that could not write the files of one AI names only the other (#2368)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  olderHook(f, 'cursor', '.cursor/hooks.json')
+  const preload = join(f.home, 'failing-write.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+for (const name of ['linkSync', 'renameSync']) {
+  const real = fs[name]
+  fs[name] = function (from, to, ...rest) {
+    if (/[\\\\/]\\.cursor[\\\\/]hooks\\.json$/.test(String(to))) throw new Error('disk full')
+    return real.call(this, from, to, ...rest)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, [], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.equal(result.status, 1, `${result.stdout}${result.stderr}`)
+  const lines = result.stdout.trim().split('\n')
+  assert.equal(lines[0], "Updated the board's files for OpenCode.", result.stdout)
+  assert.match(lines[1], /Cursor.*: failed\. Run: /)
 })
 
 test('an update that changed no AI\'s files prints no line naming AIs (#2317)', async () => {
@@ -1896,7 +2008,7 @@ test('updating a 0.25.0 home asks the daily check with the one Codex question, a
   const from0250 = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from 0.25.0 record')
   assert.equal(questions(from0250), 1, from0250)
   assert.match(from0250, askCodex, from0250)
-  assert.match(from0250, /Once a day, the board asks npm/, from0250)
+  assert.match(from0250, /The board checks npm daily for updates/, from0250)
   assert.equal(from0250.includes('Show Codex sessions'), false, from0250)
 
   for (const agent of ['codex', 'opencode']) editRecord(f, agent, record => { record.version = '0.28.0' })
@@ -1916,7 +2028,7 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
   await apply(f, ['codex'])
   assert.equal(readRecord(f, 'codex').version, '0.27.0', 'a home set up by this release is at 0.27.0')
   const current = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update of a 0.27.0 record')
-  assert.equal(current.includes('Check for new versions') || current.includes('Once a day'), false, `a 0.27.0 home is not asked\n${current}`)
+  assert.equal(current.includes('Check for new versions') || current.includes('npm daily'), false, `a 0.27.0 home is not asked\n${current}`)
 
   // The 0.26.0 home is the published release's own setup, from its tag, with no daily check in it.
   const old = sharedRelease(t, 'agent-board--v0.26.0', '0.26.0')
@@ -1947,14 +2059,16 @@ test('a 0.26.0 home is asked once about the daily check and a 0.27.0 home is not
     const first = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'first update from 0.26.0')
     assert.equal(questions(first), 1, first)
     assertShort(questionText(first))
-    assert.match(questionText(first), /Once a day, the board asks npm for the newest version number\./, first)
-    assert.match(readFileSync(detailsFile(g), 'utf8'), /"Check for new versions" in the board's Settings/)
+    // The person decides at the question, so the question itself says where to turn the new use off (#2608); the details file names the switch.
+    const use = 'New: The board checks npm daily for updates. Off switch: '
+    assert.ok(questionText(first).includes(`${use}Settings.`), first)
+    assert.ok(readFileSync(detailsFile(g), 'utf8').includes(`${use}"Check for new versions" in the board's Settings.`))
     assert.equal(readRecord(g, 'codex').version, '0.27.0')
     assert.equal(readFileSync(script, 'utf8').includes('version-check'), true, 'after the yes the board has the daily check')
 
     const second = checked(await update(g, ['--codex-bin', oldMock.executable], { input: 'y\n', env }), 'second update after the yes')
     assert.equal(questions(second), 1, 'only the Codex question is left (#2195)')
-    assert.equal(second.includes('Check for new versions') || second.includes('Once a day'), false, second)
+    assert.equal(second.includes('Check for new versions') || second.includes('npm daily'), false, second)
     assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
     assert.equal(hits, 0, 'setup never asks npm: only the page server does')
   } finally { await new Promise(done => registry.close(done)) }

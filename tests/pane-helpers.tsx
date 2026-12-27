@@ -96,16 +96,19 @@ type World = {
   paneOpenCalls?: number
   registered?: string[]
   registeredDescriptions?: string[]
-  registeredTools?: Array<{ name: string; description: string }>
+  registeredTools?: Array<{ name: string; description: string; inputSchema?: unknown; whenToUse?: string }>
   // A refusal the host gives instead of registering (a name clash, a session without tools).
   commandRefusal?: Record<string, string>
   toolRefusal?: string
   debugLog?: Array<{ text: string; to: string | undefined }>
   liveOutput?: string
+  // What the installed board prints for --json, and how that run ends.
+  boardJson?: { stdout: string; exitCode?: number; isTruncated?: boolean } | 'timeout'
   // The board command's stderr, where its note beside a link goes; a startup detail by default.
   liveStderr?: string
   liveFailure?: 'exit' | 'timeout' | 'truncated'
   liveCalls?: Array<{ argv: string[]; init: unknown }>
+  jsonCalls?: string[][]
   liveHold?: { reached: () => void; release: Promise<void> }
   isArchiveClockOnly?: boolean
   at?: number
@@ -251,6 +254,13 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
   mock.env(on, world.env ?? { HOME: '/home/me', LANG: 'zh_TW.UTF-8' })
   // A store that has looked at the inbox before, unless a test says otherwise.
   const shared = world.shared
+  const holdStore = async (key: string): Promise<void> => {
+    const hold = world.holdStore
+    if (hold?.key !== key) return
+    world.holdStore = undefined
+    hold.reached()
+    await hold.release
+  }
   if (shared === undefined) {
     const store: Record<string, unknown> = world.store ?? { inboxDone: {} }
     on('store.get', ($, e) => {
@@ -258,12 +268,7 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
       return world.failStore?.('get', e.key) ? { deny: 'EIO' } : { value: store[e.key] }
     })
     on('store.set', async ($, e) => {
-      const hold = world.holdStore
-      if (hold?.key === e.key) {
-        world.holdStore = undefined
-        hold.reached()
-        await hold.release
-      }
+      await holdStore(e.key)
       world.beforeStoreSet?.(e.key)
       if (world.failStore?.('set', e.key)) return { deny: 'EIO' }
       if (world.ignoreStore?.(e.key)) return { value: undefined }
@@ -278,7 +283,8 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
     on('store.keys', () => ({ value: Object.keys(store) }))
   } else {
     on('store.get', ($, e) => ({ value: structuredClone(shared[e.key]) }))
-    on('store.set', ($, e) => {
+    on('store.set', async ($, e) => {
+      await holdStore(e.key)
       shared[e.key] = structuredClone(e.value)
       return { value: undefined }
     })
@@ -317,7 +323,7 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
   })
   on('tool.register', ($, e) => {
     if (world.toolRefusal !== undefined) return { deny: world.toolRefusal }
-    world.registeredTools?.push({ name: e.name, description: e.description })
+    world.registeredTools?.push({ name: e.name, description: e.description, inputSchema: e.inputSchema, whenToUse: e.whenToUse })
     // The host puts its own prefix before the name the plugin chose.
     return { value: { tool: `mcp__plugin_synthetic__${e.name}` } }
   })
@@ -339,6 +345,13 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
     if (world.browserExitCode !== undefined && e.argv.some(arg => /\.html$/.test(arg))) {
       world.ran?.push([...e.argv])
       return { value: { exitCode: world.browserExitCode, stdout: '', stderr: 'synthetic browser refusal', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv[0] === 'node' && e.argv.includes('--json')) {
+      world.ran?.push([...e.argv])
+      world.jsonCalls?.push([...e.argv])
+      if (world.node === null) return { deny: 'ENOENT' }
+      if (world.boardJson === 'timeout') return { deny: 'ETIMEDOUT' }
+      return { value: { exitCode: world.boardJson?.exitCode ?? 0, stdout: world.boardJson?.stdout ?? '', stderr: 'SYNTHETIC_STARTUP_DETAIL', isStdoutTruncated: world.boardJson?.isTruncated === true, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'node' && e.argv.includes('--serve')) {
       world.ran?.push([...e.argv])

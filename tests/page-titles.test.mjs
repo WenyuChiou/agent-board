@@ -29,3 +29,20 @@ test('the shipped page renders the stopped shelf title through its production AP
     assert.ok(dom.node('board').visibleText.includes(title), dom.node('board').visibleText)
   } finally { await fixture.close() }
 })
+
+test('the page keeps a session that works on your answer under Working now, and its row says so', async () => {
+  const at = new Date(PAGE_NOW - 60000).toISOString()
+  for (const state of ['working', 'waiting']) {
+    const fixture = await pageFixture(`## demo\n<!-- auto session=abcdef12 agent=codex state=${state} updated=${at} replied=${at} -->\n### Fix the login page\n- [?] Where should the page go live first?\n- [~] Fix the sign-in page\n<!-- /auto session=abcdef12 -->\n`)
+    try {
+      const model = await fixture.api(), s = fixture.runtime.s
+      assert.equal(model.view.working.length, state === 'working' ? 1 : 0)
+      const dom = await pageDom(fixture.runtime.servePage(s, 'synthetic'), model)
+      if (state === 'waiting') openBoardView(dom, 'all', s.pgOthers)
+      const row = dom.cards().find(card => card.textContent.includes('Fix the login page'))
+      const status = descendants(row).find(node => /\bst\b/.test(node.className ?? ''))
+      // A session whose turn the person stopped has yet to carry on.
+      assert.equal(status?.textContent, state === 'working' ? s.answeredWorking : s.answeredWaiting)
+    } finally { await fixture.close() }
+  }
+})

@@ -194,7 +194,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Node 24 (run 47481885742), over the 42 s line of the 60 s default. By the rule of #1715: 47.6 x 1.3 / 0.7, rounded up to five seconds.
   // Grew again with #2311's terminal remove rows (each starts a board): 63.7 s on Windows Node 24 (run 47573871895), over
   // the 63 s line of 90 s. By the rule of #1715: 63.7 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/setup-remove.test.mjs': 120_000, // slowest 63.7 s
+  // Grew with #2834's rows for a board page that is open during a removal (each starts a page or a stand-in): 103.5 s on
+  // Windows Node 24 (run 51912025083), over the 84 s line of 120 s. By the rule of #1715: 103.5 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-remove.test.mjs': 195_000, // slowest 103.5 s
   // Over the 42 s line (70%) of the 60 s default: up to 47.1 s on Windows Node 24 on #1709, which does not touch it, and
   // 42.5 s on main (run 44464805292); main's Node 22 runs report up to 46.0 s (#1715).
   'tests/approvals.test.mjs': 90_000, // slowest 46.6 s after #1957 (run 46104497226)
@@ -264,6 +266,13 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // 51607324247, #2777, which does not touch it), over the 42 s line of the 60 s default. By the rule of #1715:
   // 42.4 x 1.3 / 0.7, rounded up to five seconds.
   'tests/kit.test.mjs': 80_000, // slowest 42.4 s
+  // 28.9 s at most when last timed, then 44.1 s on a slow Windows Node 24 part 8/17 (run 51853408720, #2823, which does not
+  // touch it), over the 42 s line of the 60 s default. By the rule of #1715: 44.1 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/deepseek-receiver.test.mjs': 85_000, // slowest 44.1 s
+  // Grew with #2773's tests of a board that a computer crash damaged: 44.9 s on main (run 51955740322) and 45.1 s on Windows
+  // Node 24 part 12/17 (run 51956589561, #2841, which does not touch it), over the 42 s line of the 60 s default. By the rule
+  // of #1715: 45.1 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/board-storage.test.mjs': 85_000, // slowest 45.1 s
   // Close to the 42 s line of the 60 s default on main (run 51675158224), so 1.3x that time is over it. By the rule of
   // #1715: each time x 1.3 / 0.7, rounded up to five seconds (#1912).
   'tests/antigravity-ack.test.mjs': 65_000, // slowest 33.4 s
@@ -630,36 +639,41 @@ export const testArgs = (files, { isSerial = false, isWindows = false } = {}) =>
 // says a part would take over its budget on a runner 1.6 times slower (BOARD_PART_BUDGET_MS), so a pull request that adds
 // too much has to add a part or make tests faster.
 const PART_WEIGHTS_MS = Object.freeze({ 'tests/e2e/l3c-message-store-ownership.test.mjs': 295_000 })
-const partWeight = path => TIMES.files[path] ?? (BOARD_FILE_BUDGETS_MS[path] !== undefined ? Math.round(BOARD_FILE_BUDGETS_MS[path] * 0.7 / 1.3) : PART_WEIGHTS_MS[path] ?? 5_000)
+// Ubuntu runs a part's files side by side, and there a file of 10 s or more takes 0.07 to 1.7 times its Windows time. By the
+// Windows times part 1 of 4 held the setup files that start many processes at once, and ran 465 and 470 s of its 480 s while
+// the others ran 290-321 s (#1912, main run 51832267977). So an Ubuntu part weighs a file by its Ubuntu time where the table
+// has one.
+const partWeight = (path, isUbuntu) => (isUbuntu ? TIMES.ubuntu?.[path] : undefined) ?? TIMES.files[path] ?? (BOARD_FILE_BUDGETS_MS[path] !== undefined ? Math.round(BOARD_FILE_BUDGETS_MS[path] * 0.7 / 1.3) : PART_WEIGHTS_MS[path] ?? 5_000)
 
 // The split of a set of files into `total` parts: the files of each part, the time of its self-parted tests (its share), and
 // its expected time in all.
-const dealFiles = (files, total) => {
+const dealFiles = (files, total, isUbuntu) => {
   const rest = files.filter(path => !selfPartedTests.includes(path))
   const shares = Array(total).fill(0)
   const deal = dealTests(TIMES, total)
   for (const file of selfPartedTests) if (files.includes(file)) for (const [key, part] of deal.get(file)) shares[part] += TIMES.tests[file][key]
   const loads = [...shares]
   const parts = Array.from({ length: total }, () => new Set())
-  for (const path of [...rest].sort((a, b) => partWeight(b) - partWeight(a))) {
+  const weigh = path => partWeight(path, isUbuntu)
+  for (const path of [...rest].sort((a, b) => weigh(b) - weigh(a))) {
     const lightest = loads.indexOf(Math.min(...loads))
-    loads[lightest] += partWeight(path)
+    loads[lightest] += weigh(path)
     parts[lightest].add(path)
   }
   return { shares, loads, parts }
 }
 
 // What each part of `total` is expected to take, in ms, by the table: the self-parted tests, and in all.
-export const partLoads = (files, total) => {
-  const { shares, loads } = dealFiles(files, total)
+export const partLoads = (files, total, { isUbuntu = false } = {}) => {
+  const { shares, loads } = dealFiles(files, total, isUbuntu)
   return { shares, loads }
 }
 
 // Today's number of parts of each split job on each system, on every Node line (#1917): the counts test.yml falls back to
 // when the planner names no matrices, and the most a pull request's selection ever gets.
 export const PART_COUNTS = Object.freeze({
-  board: Object.freeze({ 'ubuntu-latest': 4, 'windows-latest': 17 }),
-  messaging: Object.freeze({ 'ubuntu-latest': 2, 'windows-latest': 3 }),
+  board: Object.freeze({ 'ubuntu-latest': 5, 'windows-latest': 17 }),
+  messaging: Object.freeze({ 'ubuntu-latest': 3, 'windows-latest': 3 }),
   journeys: Object.freeze({ 'ubuntu-latest': 1, 'windows-latest': 3 }),
 })
 
@@ -667,11 +681,12 @@ export const PART_COUNTS = Object.freeze({
 // nothing, and each job is one more chance of a runner fault. The limit is the heaviest part of today's full run of the
 // group, `all`, which CI already runs, so no part gets longer than one CI runs today. A self-parted file deals its tests
 // into today's parts, and a file with no time of its own in the table weighs a guess, so either keeps today's count.
-export const partCount = (selected, all, total) => {
+export const partCount = (selected, all, total, { isUbuntu = false } = {}) => {
   if (total <= 1 || !selected.length) return total
   if (selected.some(path => selfPartedTests.includes(path) || TIMES.files[path] === undefined)) return total
-  const limit = Math.max(...partLoads(all, total).loads)
-  for (let count = 1; count < total; count++) if (Math.max(...partLoads(selected, count).loads) <= limit) return count
+  const heaviest = (files, count) => Math.max(...partLoads(files, count, { isUbuntu }).loads)
+  const limit = heaviest(all, total)
+  for (let count = 1; count < total; count++) if (heaviest(selected, count) <= limit) return count
   return total
 }
 
@@ -680,24 +695,24 @@ export const partCount = (selected, all, total) => {
 export const partMatrices = (plan, tests, pairs) => {
   if (!Array.isArray(pairs) || !pairs.length || pairs.some(pair => !systems.includes(pair?.os) || !Number.isInteger(pair?.node))) throw new Error('the Node pairs must be a list of {os, node}')
   return Object.fromEntries(Object.entries(PART_COUNTS).map(([group, counts]) => [group, pairs.flatMap(({ os, node }) => {
-    const total = plan.full ? counts[os] : partCount(plan.testFiles[group], tests[group], counts[os])
+    const total = plan.full ? counts[os] : partCount(plan.testFiles[group], tests[group], counts[os], { isUbuntu: os === 'ubuntu-latest' })
     return Array.from({ length: total }, (_, index) => ({ os, node, part: (index + 1) + '/' + total }))
   })]))
 }
 
 // The Node run of one part: its share of the other files, and every self-parted file, which keeps its own
 // share of tests. One run, so its files run side by side as they do without parts, or one at a time when serial.
-export const partFiles = (files, part = '') => {
+export const partFiles = (files, part = '', { isUbuntu = false } = {}) => {
   const { index, total } = parsePart(part)
   if (total === 1) return [...files]
-  const mine = dealFiles(files, total).parts[index - 1]
+  const mine = dealFiles(files, total, isUbuntu).parts[index - 1]
   return [...files.filter(path => !selfPartedTests.includes(path) && mine.has(path)), ...files.filter(path => selfPartedTests.includes(path))]
 }
 
-export const testRuns = (files, { isSerial = false, isWindows = false, part = '' } = {}) => {
+export const testRuns = (files, { isSerial = false, isWindows = false, isUbuntu = false, part = '' } = {}) => {
   const { total } = parsePart(part)
   if (total === 1) return [testArgs(files, { isSerial, isWindows })]
-  const share = partFiles(files, part)
+  const share = partFiles(files, part, { isUbuntu })
   return share.length ? [testArgs(share, { isSerial, isWindows })] : []
 }
 
@@ -734,13 +749,14 @@ export const runTestFiles = (files, part = process.env.CI_TEST_PART ?? '', spawn
   const env = { ...process.env, CI_TEST_PART: part }
   const isSerial = process.env.CI_TEST_SERIAL === '1'
   const isWindows = platform === 'win32'
+  const isUbuntu = platform === 'linux'
   const started = Date.now()
   // A serial run times one file at a time: the files already run one at a time there, so one Node run
   // per file costs one extra process start each and gives the time check a time per file. A parallel
   // run keeps its single run: timing one file at a time there would serialize the whole set.
   const runs = isSerial
-    ? partFiles(files, part).map(file => testArgs([file], { isSerial: true, isWindows }))
-    : testRuns(files, { isSerial, isWindows, part })
+    ? partFiles(files, part, { isUbuntu }).map(file => testArgs([file], { isSerial: true, isWindows }))
+    : testRuns(files, { isSerial, isWindows, isUbuntu, part })
   // Every run goes ahead even when an earlier one failed, so one job shows all of its failures.
   const timed = []
   const failures = []
@@ -756,7 +772,7 @@ export const runTestFiles = (files, part = process.env.CI_TEST_PART ?? '', spawn
   if (process.env.CI_TEST_TIMINGS || process.env.CI === 'true') {
     const target = timingsPath()
     try {
-      write(target, JSON.stringify({ version: 1, part, serial: isSerial, totalMs, files: isSerial ? timed : partFiles(files, part).map(path => ({ path, ms: null })) }, null, 2) + '\n')
+      write(target, JSON.stringify({ version: 1, part, serial: isSerial, totalMs, files: isSerial ? timed : partFiles(files, part, { isUbuntu }).map(path => ({ path, ms: null })) }, null, 2) + '\n')
     } catch (error) {
       console.error('agent-board: could not record test timings: ' + error.message)
       // Remove any stale regular timings file via lstat so check cannot pass on earlier data and symlinks/dirs stay intact (#1720).

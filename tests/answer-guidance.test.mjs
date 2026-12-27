@@ -79,7 +79,7 @@ test('no line of the terminal board is wider than a narrow window, and its keys 
     const whole = lines.join('').replaceAll(' ', '')
     if (text === stopped) for (const notice of [words.sharedLockTerminal, warning, details]) assert.ok(whole.includes(notice.replaceAll(' ', '')), `${lang} at ${width}: ${notice}`)
     // A command broken over two lines could not be copied.
-    if (text === stopped) assert.ok(lines.some(line => line.includes('agent-board doctor --fix')), `${lang} at ${width}: ${lines.slice(0, 6).join(' / ')}`)
+    if (text === stopped) assert.ok(lines.some(line => line.includes('npx @wenyuchiou/agent-board doctor --fix')), `${lang} at ${width}: ${lines.slice(0, 6).join(' / ')}`)
     const footer = lines.find(line => line.includes('Enter'))
     assert.ok(footer.includes('Enter') && footer.includes('q') && !footer.startsWith(' '), footer)
     // The question's own keys come first, before the ones that move and quit.

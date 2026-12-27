@@ -160,6 +160,8 @@ export const autoOf = (raw: string): ProgressAuto | null => {
   const host = attrs.host
   // `origin=run` is the one value that means anything (#399); `parent` only matters beside it.
   const isRun = attrs.origin === 'run'
+  // Written by a Done press: the AI's last report and the press. It says nothing more once `updated` moves on (#2685).
+  const reported = Date.parse(attrs.reported?.split('/')[0] ?? '')
   const replied = attrs.replied !== undefined
     ? Number.isFinite(Date.parse(attrs.replied))
       ? Date.parse(attrs.replied)
@@ -183,6 +185,7 @@ export const autoOf = (raw: string): ProgressAuto | null => {
     ...(isRun ? { isRun: true as const } : {}),
     ...(isRun && attrs.parent !== undefined && RESUME.test(attrs.parent) ? { parent: attrs.parent } : {}),
     ...(replied !== null && Number.isFinite(replied) ? { replied } : {}),
+    ...(reported <= updated && attrs.reported === [reported, updated].map(at => new Date(at).toISOString()).join('/') ? { reported } : {}),
     ...(attrs.endedby === 'daemon' ? { isDaemonEnd: true as const } : {}),
     ...(attrs.source !== undefined && attrs.source !== '' ? { source: attrs.source } : {}),
   }
@@ -257,6 +260,10 @@ export const readable = (lines: readonly string[], isDiagnostic = false): Array<
     return line
   })
 }
+
+// What a hard stop of the computer leaves of a file just written (#2771): zero bytes in the place of its text, all of it or
+// whole sectors of the disk. Fewer of them with text around are some program's own mistake, which `doctor` names.
+export const isCrashDamaged = (text: string): boolean => text.includes('\0'.repeat(512)) || text.includes('\0') && text.replaceAll('\0', '').trim() === ''
 
 // A cut marker is damage, not a comment around the next writer's complete blocks.
 // Keep its boundary in the original string; writers must preserve the prefix exactly.

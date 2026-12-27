@@ -116,7 +116,6 @@ test('rapid reporter updates and retirement merge under the same clock at every 
   const code = `import contextlib, io, json, os, sys, tempfile, time
 t0 = time.perf_counter()
 from datetime import datetime, timezone
-from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import merge, reporter
 print(f"timing import={time.perf_counter() - t0:.4f}s", file=sys.stderr, flush=True)
@@ -126,8 +125,12 @@ class Clock(datetime):
     @classmethod
     def now(cls, tz=None):
         return now
+# Plain assignments: this process ends with the test, so nothing is put back. unittest.mock would load all of asyncio and
+# OpenSSL first; with it the imports once took 9.5 of the 10 seconds on a Windows runner (#2223).
+reporter.datetime = merge.datetime = Clock
 t_upd = t_mrg = t_ret = 0.0
-with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'AGENT_BOARD_REMOTE_DIR': home, 'BOARD_PROJECT': 'Synthetic'}), patch.object(reporter, 'datetime', Clock), patch.object(merge, 'datetime', Clock), contextlib.redirect_stdout(io.StringIO()):
+with tempfile.TemporaryDirectory() as home, contextlib.redirect_stdout(io.StringIO()):
+    os.environ.update({'AGENT_BOARD_REMOTE_DIR': home, 'BOARD_PROJECT': 'Synthetic'})
     steps = os.path.join(home, 'steps.txt')
     with open(steps, 'w', encoding='utf-8') as f:
         f.write('- Check synthetic work\\n')

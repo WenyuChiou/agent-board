@@ -55,8 +55,7 @@ test('TaskCreate, TaskUpdate and metadata build the mirror', () => {
 
   mirror = applyTaskUpdate(mirror, { taskId: '2', status: 'deleted' }, NOW)
   expect(mirror.tasks.map(t => t.id)).toEqual(['1', '3'])
-  expect(stateOf(mirror, true)).toBe('working')
-  expect(stateOf(mirror, false)).toBe('done')
+  expect(stateOf(mirror, true)).toBe('done')
 })
 
 test('background work uses the existing twelve hour stale rule and outlives a completed Task list', () => {
@@ -160,6 +159,17 @@ test('the waiting line names no agent', () => {
       expect(block[2]).toBe(`> ${s.stateWaiting}`)
       for (const name of ['Claude', ...Object.values(s.agentNames), 'custom-agent']) expect(block[2]).not.toContain(name)
     }
+  }
+})
+
+test('an idle session of the panel says it waits for your next message, quietly, and only a question stands out (#221)', () => {
+  const words = { en: 'waiting for your next message', 'zh-TW': '等你的下一則訊息', 'zh-CN': '等你的下一条消息' }
+  const idle: ProgressMirror = { ...sampleMirror(), state: 'waiting' }
+  const asking: ProgressMirror = { ...applyTaskUpdate(idle, { taskId: '2', metadata: { waiting: 'you', why: 'Review it?' } }, NOW), state: 'waiting' }
+  for (const s of Object.values(STRINGS)) {
+    const lineOf = (mirror: ProgressMirror) => { const current = buildView([], [], mirror, NOW, 0, {}, s).current; return [current?.status, current?.tone] }
+    expect(lineOf(idle)).toEqual([words[s.lang], 'quiet'])
+    expect(lineOf(asking)).toEqual([s.waitsOnYou(asking.tasks[1]?.subject ?? ''), 'warn'])
   }
 })
 

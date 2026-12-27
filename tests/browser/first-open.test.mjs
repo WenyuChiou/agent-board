@@ -18,7 +18,7 @@ const { STRINGS } = await import('../../hooks/strings.ts')
 loader.deregister()
 
 const NOW = Date.parse('2026-12-22T12:00:00Z')
-const COMMAND = 'npx @wenyuchiou/agent-board setup'
+const COMMAND = /npx @wenyuchiou\/agent-board@\d+\.\d+\.\d+ setup/
 const WORK = '## Synthetic\n<!-- auto session=abcd1234 agent=cursor state=working updated=2026-12-22T11:59:00Z -->\n### Synthetic work\n- [~] First step\n<!-- /auto session=abcd1234 -->\n'
 
 // The shipped page in a real browser on an empty board; only the board's answers are synthetic. No real home, program or
@@ -162,6 +162,35 @@ test("Set up on the empty board goes to that AI's question in Settings, and the 
     assert.equal(await settings.isVisible(), false)
     assert.equal(await page.evaluate(() => window.isSamePage), true)
   })
+})
+
+test('a Set up press in Settings shows its question whole, with both buttons, also below what the press before it said (#2685)', { timeout: 60_000 }, async () => {
+  const found = ['codex', 'cursor', 'opencode', 'grok', 'muse', 'hermes', 'openclaw', 'antigravity', 'deepseek']
+  for (const viewport of [{ width: 1280, height: 720 }, { width: 1280, height: 520 }, { width: 375, height: 667 }]) {
+    await opened({ agents: found, found }, async ({ page, s, press, inSettings, question, confirm, settings, said }) => {
+      const buttons = [confirm, settings.getByRole('button', { name: s.settingsAgentCancel })]
+      const words = settings.locator('#settings-agent-question')
+      const whole = async when => {
+        for (const part of [words, ...buttons]) {
+          const seen = await part.evaluate(node => {
+            const { left, right, top, bottom } = node.getBoundingClientRect()
+            return [[left + 4, top + 2], [right - 4, bottom - 2]].map(([x, y]) => node.contains(document.elementFromPoint(x, y)))
+          })
+          assert.deepEqual(seen, [true, true], `${await part.innerText()}, ${when}, at ${viewport.width}x${viewport.height}`)
+        }
+      }
+      await page.setViewportSize(viewport)
+      await press('cursor').click()
+      await question('cursor').waitFor()
+      await whole('from the empty board')
+      await page.waitForTimeout(550)
+      await confirm.click()
+      await said.getByText(s.settingsAgentSetupDone('Cursor')).waitFor()
+      await inSettings('opencode').click()
+      await question('opencode').waitFor()
+      await whole('after another setup')
+    })
+  }
 })
 
 test('an Enter held down and a double click press one button, on the list and in Settings (#2681)', { timeout: 60_000 }, async () => {
@@ -392,7 +421,7 @@ test('closing Settings gives the keyboard back to the button that opened it, or 
 })
 
 test('a setup that fails says why in Settings and changes nothing in the list, also when Settings was closed meanwhile (#2681)', { timeout: 60_000 }, async () => {
-  const note = `agent-board: setup could not read ~/.cursor/hooks.json. Run ${COMMAND} --remove and try again.`
+  const note = `agent-board: setup could not read ~/.cursor/hooks.json. Run npx @wenyuchiou/agent-board setup --remove and try again.`
   const answer = held()
   await opened({ found: ['cursor'], setup: async () => { await answer.until; return { status: 409, note } } }, async ({ s, start, row, press, question, confirm, close, said, posts }) => {
     await press('cursor').click()
@@ -419,12 +448,12 @@ test('a setup that fails says why in Settings and changes nothing in the list, a
 test('the empty board never waits without a word: a slow look, a failed one, and an answer the board kept (#2681)', { timeout: 60_000 }, async () => {
   const slow = held()
   await opened({ isTimed: true, found: ['cursor'], look: () => slow.until }, async ({ page, s, start, row }) => {
-    assert.equal((await start.innerText()).includes(COMMAND), false)
+    assert.doesNotMatch(await start.innerText(), COMMAND)
     await page.clock.fastForward(1000)
     await start.getByText(s.pgStartAny).waitFor()
     slow.release()
     await row('cursor').waitFor()
-    assert.equal((await start.innerText()).includes(COMMAND), false, 'the rows take its place')
+    assert.doesNotMatch(await start.innerText(), COMMAND, 'the rows take its place')
   })
   await opened({ isTimed: true, found: ['cursor', 'opencode'], look: time => time === 1 ? 500 : 200 }, async ({ page, s, start, rows, row, press, settings, comeBack, joined }) => {
     await start.getByText(s.pgStartAny).waitFor()
@@ -481,7 +510,8 @@ test('a lost board leaves the buttons of the list on, and Settings says what it 
     assert.equal(await question('cursor').isVisible(), false)
     board.isDown = false
     await comeBack()
-    await inSettings('cursor').waitFor()
+    // The rows of the last good answer stay in Settings, so only the sentence says that the next one has come.
+    await said.getByText(s.settingsAgentsReadFailed).waitFor({ state: 'hidden' })
     assert.equal(await said.innerText(), '', 'the next answer takes the failure away')
     await close.click()
     await press('cursor').click()
@@ -510,7 +540,7 @@ test('a lost board leaves the buttons of the list on, and Settings says what it 
 test('the list names the AIs that are connected already, and goes when none is left to set up (#2681)', { timeout: 60_000 }, async () => {
   await opened({}, async ({ s, start, rows }) => {
     await start.getByText(s.pgNoAgents).waitFor()
-    assert.ok(s.pgNoAgents.includes(COMMAND))
+    assert.match(s.pgNoAgents, COMMAND)
     assert.equal(await rows.count(), 0)
   })
   await opened({ found: ['cursor'], connected: ['cursor'] }, async ({ s, start, rows }) => {

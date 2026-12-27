@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -175,5 +178,82 @@ test('main honors CI_TEST_PART and rejects invalid part values (#2173)', async (
     }, badPart)
     assert.equal(badCode, 1)
     assert.equal(calls, 0)
+  }
+})
+
+test('a warning between two pieces of the report, cut inside a letter, leaves the report whole (#1425)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'plugin-tests-'))
+  try {
+    const file = 'tests/a.test.ts', title = 'réponse', child = join(root, 'child.mjs')
+    await writeFile(child, `const text = Buffer.from(${JSON.stringify(report(file, [{ ...pass, title }]))}), cut = text.indexOf(Buffer.from('é')) + 1
+process.stdout.write(text.subarray(0, cut))
+setTimeout(() => process.stderr.write('a warning\\n'), 150)
+setTimeout(() => process.stdout.write(text.subarray(cut)), 300)
+`)
+    const result = await runChild(file, `node "${child}"`, 'win32')
+    assert.equal(failureReason(file, result), null, result.output)
+    assert.ok(result.output.includes(title), result.output)
+    assert.match(result.output, /^a warning$/m)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a folder that cannot be read is named, the files elsewhere still run, and the run fails (#1428)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'plugin-tests-')), from = process.cwd(), read = fs.readdirSync
+  try {
+    for (const dir of ['tests/closed', 'tests/open']) await mkdir(join(root, dir), { recursive: true })
+    for (const name of ['tests/closed/a.test.ts', 'tests/open/b.test.ts']) await writeFile(join(root, name), '')
+    t.mock.method(fs, 'readdirSync', (path, ...rest) => {
+      if (String(path).endsWith('tests/closed')) throw Object.assign(new Error('made up'), { code: 'EACCES' })
+      return read(path, ...rest)
+    })
+    syncBuiltinESMExports()
+    const said = t.mock.method(console, 'error', () => {}), ran = []
+    process.chdir(root)
+    assert.equal(await runner.main([], async file => (ran.push(file), { code: 0, output: report(file, [pass]) }), ''), 1)
+    assert.deepEqual(ran, ['tests/open/b.test.ts'])
+    assert.match(said.mock.calls.map(call => call.arguments.join(' ')).join('\n'), /tests\/closed.*EACCES/)
+  } finally {
+    process.chdir(from)
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('with a program that is not there every file is tried and the run fails (#1428)', async () => {
+  const files = ['tests/a.test.ts', 'tests/b.test.ts', 'tests/c.test.ts'], results = []
+  assert.equal(await runner.main(files, async file => {
+    const result = await runChild(file, 'agent-board-no-such-program')
+    results.push([file, failureReason(file, result), result.output !== ''])
+    return result
+  }, ''), 1)
+  assert.deepEqual(results.sort(), files.map(file => [file, 'exit 1', true]))
+})
+
+test('when nobody reads the output any more, the run fails there and names the files not started (#1428)', async () => {
+  // The first file ends at once, the others only after the reader is gone. With eight files the run is stopped on the way,
+  // with two at its last lines. A file named twice counts twice.
+  for (const [names, left] of [['abcdefga', 'fga'], ['ab', '']]) {
+    const files = [...names].map(name => `tests/${name}.test.ts`)
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `import { failWhenClosed, main } from ${JSON.stringify(new URL('../scripts/plugin-tests.mjs', import.meta.url).href)}
+let calls = 0
+const gone = new Promise(resolve => process.stdin.once('data', resolve))
+failWhenClosed()
+process.exitCode = await main(${JSON.stringify(files)}, async file => {
+  const call = ++calls
+  if (call > 1) await gone
+  if (call > 3) await new Promise(resolve => setTimeout(resolve, 20_000))
+  return { code: 0, output: 'claude-plugin-test-report ' + JSON.stringify({ file, results: [${JSON.stringify(pass)}] }) + '\\n' }
+}, '')
+process.stdin.destroy()`], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let said = ''
+    child.stderr.setEncoding('utf8').on('data', text => { said += text })
+    child.stdout.once('data', () => child.stdout.destroy())
+    child.stdout.once('close', () => child.stdin.write('gone\n'))
+    assert.equal(await new Promise(resolve => child.on('close', resolve)), 1, said)
+    const named = /^plugin-tests: the output was closed \(\w+\); files not started: (.*)$/m.exec(said)?.[1] ?? said
+    assert.ok(left === '' ? named === 'none' : named.endsWith([...left].map(name => `tests/${name}.test.ts`).join(', ')), said)
   }
 })

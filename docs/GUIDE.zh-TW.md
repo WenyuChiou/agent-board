@@ -119,7 +119,7 @@ claude plugin marketplace add WenyuChiou/agent-board
 claude plugin install agent-board@agent-board
 ```
 
-開啟新 Claude Code session，使用 `/progress`。側欄鏡像 Task 工具，也可透過它的模型整理回合。問題與決策顯示於任務上方；從 Claude Code 2.1.319 起，有任務清單的工作階段裡，等你核准的工具也會出現在「等你處理」，更早的版本不會告訴外掛需要你核准，核准只會出現在 Claude Code 裡；側欄跟隨 Claude 主題，網頁跟隨系統主題，除非你在網頁上選了亮色或暗色。
+開啟新 Claude Code session，使用 `/progress`。側欄鏡像 Task 工具，也可透過它的模型整理回合。問題與決策顯示於任務上方；從 Claude Code 2.1.319 起，有任務清單的工作階段裡，等你核准的工具也會出現在「等你處理」，更早的版本不會告訴外掛需要你核准，核准只會出現在 Claude Code 裡；直接問 Claude「有什麼要我處理？」，它會讀看板回答你，不用開網頁；側欄跟隨 Claude 主題，網頁跟隨系統主題，除非你在網頁上選了亮色或暗色。
 
 `/agent-board` 會啟動（或沿用）可回覆問題、封存工作的看板網頁並提供連結，不動面板，每個工作階段都能用。Claude 桌面 App 的 Code 分頁沒有顯示面板時，底部狀態列會顯示等你的數量和「/agent-board 開啟看板」；那裡的 `/progress` 做同樣的事；互動網頁無法啟動時，兩者都會說明原因，並顯示啟動網頁的指令。網頁啟動最多約需半分鐘，期間底部狀態列會顯示正在開啟。互動網頁需要由 `/progress connect` 安裝看板腳本，或在下次工作階段開始時更新。使用同一份已安裝的看板腳本的工作階段與 agent 會共用執行中的網頁。`/progress` 或 `/agent-board` 開的網頁在最後一個分頁關掉 30 分鐘後關閉，再執行一次該指令就有新連結；你自己用 `agent-board` 開的網頁照它自己的設定。`/progress` 和 `/agent-board` 會換掉用 `--allow-resume` 開的網頁，除非那裡還有回覆正在送出；需要接續回覆時，之後再執行一次 `--allow-resume`。Claude Code CLI 則顯示側欄。
 
@@ -180,7 +180,7 @@ claude plugin install agent-board@agent-board
 
 ### 設定、外觀與符號
 
-面板跟著 Claude Code 的主題走（`/config`，再選 **Theme**）；網頁跟著你電腦的淺色或深色模式，直到你選了亮色或暗色。看板網頁的**設定**按鈕在頂端列的最右邊，按下去先看到你的 AI，接著是語言、外觀與通知；每個開關旁邊寫著目前是開或關，變更立即套用。語言可選自動、English、繁體中文或简体中文；外觀可選淺色、深色、自動，以及進度條的三種樣式：墨（預設）、藍、綠。通知預設關閉，開啟時會向瀏覽器詢問權限，每個等待回答或核准的問題只通知一次。進度條每一步一格，旁邊寫數字，例如 `━━━━╸── 5/7`；選好的樣式在網頁、側欄和終端看板都一樣（側欄用 `/progress style blue`，終端看板按 `s`）。每個符號形狀都不一樣，不看顏色也分得出來；網頁上還沒做的步驟畫成小圓點，不畫圓圈，免得看起來像能按的按鈕：
+面板跟著 Claude Code 的主題走（`/config`，再選 **Theme**）；網頁跟著你電腦的淺色或深色模式，直到你選了亮色或暗色。看板網頁的**設定**按鈕在頂端列的最右邊，按下去先看到你的 AI，接著是語言、外觀與通知；每個開關旁邊寫著目前是開或關，變更立即套用。語言可選自動、English、繁體中文或简体中文；外觀可選淺色、深色、自動，以及進度條的三種樣式：墨（預設）、藍、綠。通知預設關閉，開啟時會向瀏覽器詢問權限；之後，有新問題或新的核准請求而你沒盯著看板時，各通知一次。進度條每一步一格，旁邊寫數字，例如 `━━━━╸── 5/7`；選好的樣式在網頁、側欄和終端看板都一樣（側欄用 `/progress style blue`，終端看板按 `s`）。每個符號形狀都不一樣，不看顏色也分得出來；網頁上還沒做的步驟畫成小圓點，不畫圓圈，免得看起來像能按的按鈕：
 
 | 符號 | 意思 | | 符號 | 意思 |
 |:-:|---|---|:-:|---|
@@ -220,9 +220,9 @@ node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex
 node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex --apply
 ```
 
-`--remove`（及相容保留之 `--codex-remove`）會以短路徑預覽所有碰過的 agent 移除內容，並清楚列出保留在 `progress.md` 旁邊的個人資料檔案。先關閉該看板。移除會刪除未修改的看板檔案、自有 hook 定義、對應的 Codex 信任項、setup 建立且已空的 hooks 設定，以及 setup 建立的空目錄。其他目標還需要的共用檔案保留。使用者修改保留。
+`--remove`（及相容保留之 `--codex-remove`）會以短路徑預覽所有碰過的 agent 移除內容，並清楚列出保留在 `progress.md` 旁邊的個人資料檔案。要刪除看板程式時，`--apply` 會先關閉開著的看板網頁；網頁正在把回答送給 AI 時不會移除任何檔案，訊息會寫出停止看板的指令。移除會刪除未修改的看板檔案、自有 hook 定義、對應的 Codex 信任項、setup 建立且已空的 hooks 設定，以及 setup 建立的空目錄。其他目標還需要的共用檔案保留。使用者修改保留。
 
-這些是你的歷史，會保留：`progress.md`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`)。可手動刪除。執行目錄中非空的 `*-messages/` 目錄也保留。以 `progress.md` 為基礎的檔名會隨所選進度檔名變化。
+這些是你的歷史，會保留：`progress.md`, `progress.md.last-good`, `progress-restored.json`, `progress-archive-*.md`, `progress-journal-*.md`, `sessions/`, `pending/`, `hook-recovery-*.json`, `hook-errors.log`, `progress-answered.json`, `progress-questions*.json`, `progress-seen.json`, `progress-run-cursor.txt`, `progress-page-state.json`, `progress-page-state-done-*.json`, `progress-inbox/` (`dropped.log`)。可手動刪除。執行目錄中非空的 `*-messages/` 目錄也保留。以 `progress.md` 為基礎的檔名會隨所選進度檔名變化。
 
 舊安裝會保留不起作用的 `{"hooks": {}}` 檔案和 `.agents/skills` 這類空的上層目錄，因為 setup 沒有記錄它們是自己建立的。帶額外行的信任表保留。Codex 自己的 `config.toml` 始終保留。
 
@@ -291,7 +291,7 @@ node "$HOME/.agent-board/agent-board.mjs" --remove --agent codex --apply
 
 ### 怎麼移除？
 
-獨立安裝：先關閉看板，預覽 `npx @wenyuchiou/agent-board remove`（或 `node scripts/setup-agent.mjs --remove`），確認後加上 `--apply`。這會一次檢視並移除所有安裝過的 agent 設定，同時列出並完整保留 `progress.md` 旁邊的資料檔案。若只想移除特定 agent，可指定 `--agent <name>` 或執行 `node "$HOME/.agent-board/agent-board.mjs" --remove --agent <name>`。詳見[更新與移除](#更新與移除)。選用 Claude 外掛的移除方式：
+獨立安裝：先預覽 `npx @wenyuchiou/agent-board remove`（或 `node scripts/setup-agent.mjs --remove`），確認後加上 `--apply`。這會一次檢視並移除所有安裝過的 agent 設定，同時列出並完整保留 `progress.md` 旁邊的資料檔案。若只想移除特定 agent，可指定 `--agent <name>` 或執行 `node "$HOME/.agent-board/agent-board.mjs" --remove --agent <name>`。詳見[更新與移除](#更新與移除)。選用 Claude 外掛的移除方式：
 
 ```sh
 claude -p "/progress connect remove"
@@ -303,6 +303,8 @@ claude plugin marketplace remove agent-board
 
 ## 疑難排解
 
+先執行 `npx @wenyuchiou/agent-board doctor`：它不會改動任何東西；找到問題時，會說明影響什麼、接下來該執行什麼。
+
 截斷的報告標記即使把工作標題藏進註解，仍會顯示標記未寫完的警告；隱藏的工作與原始內容不會因此改寫。
 
 獨立本機 session 即使回報短 ID 相同，只要完整原生綁定與 owner 摘要能區分，仍可各自回報；寫入時保留另一個區塊。缺少歸屬、綁定矛盾或重複歸屬仍會拒絕寫入；重試前先檢查檔案，不要刪除另一個 session 的區塊。
@@ -312,7 +314,7 @@ claude plugin marketplace remove agent-board
 - **接線轉述被忽略：** 接收者應告知授權或阻擋原因；RPC 成功或 ACK 不等於已觀察到新進度。
 - **讀寫失敗：** 處理指出的檔案／權限問題，檢查進度與歷史再重試；不先確認 owner 就刪鎖。
 - **沒有原生側欄：** 非 Claude host 使用互動網頁或終端看板，網頁面板不等於原生側欄。
-- **寫到一半被截斷的工作：** session 寫自己的區塊時如果中途停掉（當掉或被強制關閉），區塊可能少了結束標記。看板會把它讀成在它最後一行結束，照原樣顯示，並列在側欄最下方的「看板狀態」。要自己補上，就在它最後一行的下一行加上 `<!-- /auto session=<id> -->`；id 在區塊的開始標記裡。如果那個 session 先重寫了自己的區塊，新區塊下方留下的幾行會重複它舊的步驟：請自己刪掉。
+- **寫到一半被截斷的工作：** session 寫自己的區塊時如果中途停掉（當掉或被強制關閉），區塊可能少了結束標記。看板會把它讀成在它最後一行結束，照原樣顯示，並列在側欄最下方的「看板狀態」；網頁頂端下方也會有一則提示。那個 session 再回報一次進度，兩處就都會消失；同一個 agent 開新的 session 則不會。要自己補上，就在它最後一行的下一行加上 `<!-- /auto session=<id> -->`；id 在區塊的開始標記裡。如果那個 session 先重寫了自己的區塊，新區塊下方留下的幾行會重複它舊的步驟：請自己刪掉。
 - **同一個 agent 出現兩次：** 可能兩種方式都接上了：Claude 外掛的 `/progress connect` 和安裝程式（setup）。`/progress connect status` 會列出外掛接了哪些；用 `/progress connect remove` 拿掉其中一個，或用 `npx @wenyuchiou/agent-board@next remove --agent <name>` 先預覽要移除什麼，再加上 `--apply` 執行。
 - **有個問題一直不消失：** 在它自己的對話裡回答，再按**已回覆，先隱藏**（終端機看板按 `h`）。對話已停止的問題、agent 在自己視窗裡問的問題，以及在看板上按過**複製**、**傳送**或**排到下一輪**之後，這顆按鈕直接在卡片上；其他時候它在**更多**裡。超過五天的問題會移到「更早」。
 

@@ -690,6 +690,26 @@ test('the heaviest Windows board part, on a runner 1.6 times slower than the tab
   assert.ok(heaviest * 1.6 <= BOARD_PART_BUDGET_MS, 'Windows board part ' + (loads.indexOf(heaviest) + 1) + ' of ' + total + ' is predicted to take ' + seconds(heaviest) + ' s by the table, ' + seconds(heaviest * 1.6) + ' s on a runner 1.6 times slower, over its ' + seconds(BOARD_PART_BUDGET_MS) + ' s budget: add a part or make tests faster. The parts are predicted at ' + loads.map(seconds).join(' ') + ' s.')
 })
 
+test('an Ubuntu board part weighs a file by its Ubuntu time, so the parts there take the same time and every file still runs once (#1912)', async () => {
+  const { partFiles, partLoads, selfPartedTests, PART_COUNTS, runTestFiles } = await import('../scripts/ci-impact.mjs')
+  const { ubuntu, files: windows } = await readTimes()
+  const files = await boardTestFiles()
+  const total = PART_COUNTS.board['ubuntu-latest']
+  const others = files.filter(path => !selfPartedTests.includes(path))
+  const parts = Array.from({ length: total }, (_, i) => partFiles(files, (i + 1) + '/' + total, { isUbuntu: true }))
+  assert.deepEqual(parts.flat().filter(path => !selfPartedTests.includes(path)).sort(), others)
+  // By the Windows times part 1 of 4 held 422 s of the table's Ubuntu work beside its self-parted tests, the others 304-318 s.
+  const seconds = parts.map(part => part.filter(path => !selfPartedTests.includes(path)).reduce((sum, path) => sum + (ubuntu[path] ?? windows[path] ?? 5_000), 0) / 1000)
+  assert.ok(Math.max(...seconds) <= Math.min(...seconds) * 1.1, 'Ubuntu seconds of the other files in each part: ' + seconds.map(Math.round).join(' '))
+  const { loads } = partLoads(files, total, { isUbuntu: true })
+  assert.ok(Math.max(...loads) <= Math.min(...loads) * 1.05, loads.join(' '))
+  // The run step of an Ubuntu job deals the files that way, and a Windows job still deals them by the Windows times.
+  const ranOn = platform => { const calls = []; runTestFiles(files, '1/' + total, (command, args) => { calls.push(args); return { status: 0 } }, platform, () => {}); return calls.flat().filter(arg => arg.endsWith('.test.mjs')) }
+  assert.deepEqual(ranOn('linux'), parts[0])
+  assert.deepEqual(ranOn('win32'), partFiles(files, '1/' + total))
+  assert.notDeepEqual(ranOn('win32'), parts[0])
+})
+
 // Synthetic job logs in the form GitHub Actions prints them: the step's environment, then Node 24's spec lines.
 const jobLog = (files, { isSerial = false, lines = [] } = {}) => [
   '  CI_TEST_FILES: ' + JSON.stringify(files),
@@ -747,6 +767,32 @@ test('a log of a run of several files cut off before its summary is refused, so 
   const { readJob } = await import('../scripts/ci-test-times.mjs')
   const text = jobLog(['tests/messaging.test.mjs', 'tests/exchange.test.mjs'], { lines: ['✔ a message reaches its reader (3ms)', '✔ an exchange keeps its order (4ms)'] })
   assert.throws(() => readJob(text, { name: 'cut', partFiles: files => files, selfPartedTests: ['tests/messaging.test.mjs'], readSource: () => "test('a message reaches its reader')" }), /cut: 0 complete test runs in the log/)
+})
+
+test('the Ubuntu times of a run of several files give each test to its file, also a test whose title no source holds (#1912)', async () => {
+  const { readUbuntuFiles } = await import('../scripts/ci-test-times.mjs')
+  const sources = {
+    'tests/a.test.mjs': "import { test } from 'node:test'\ntest('one title in two files', () => {})\nfor (const [title, run] of cases) test(title, run)\n",
+    'tests/board.test.mjs': "import { test } from 'node:test'\ntest('a test of the self-parted file', () => {})\n",
+    'tests/c.test.mjs': "import { test } from 'node:test'\ntest('one title in two files', () => {})\ntest('the last file', () => {})\n",
+  }
+  // Node prints the files in the order of their names, whatever order the job lists them in.
+  const lines = ['✔ one title in two files (300ms)', '✔ a title built elsewhere (200ms)', '✔ a test of the self-parted file (9000ms)', '✔ one title in two files (40ms)', '✔ the last file (50ms)', 'ℹ duration_ms 9600']
+  const read = text => readUbuntuFiles(text, { name: 'synthetic', partFiles: files => files, selfPartedTests: ['tests/board.test.mjs'], readSource: file => sources[file] })
+  const listed = Object.keys(sources).reverse()
+  assert.deepEqual(read(jobLog(listed, { lines })), { 'tests/a.test.mjs': 1500, 'tests/c.test.mjs': 1090 })
+  assert.throws(() => read(jobLog(listed, { lines: lines.slice(0, 3) })), /synthetic: not the log of an Ubuntu board job that ran to its end/)
+  assert.throws(() => read(jobLog(listed, { isSerial: true, lines })), /synthetic: not the log of an Ubuntu board job/)
+  // A log of a job that dealt its files by another table: a file expected here ran in another part, so nothing is written.
+  assert.throws(() => read(jobLog(listed, { lines: lines.filter(line => !/one title|built elsewhere/.test(line)) })), /synthetic: holds no test of tests\/a\.test\.mjs; read the log with .*--deal-from/)
+})
+
+test('a refresh of the Ubuntu times from the logs of some parts keeps the times of the files no log holds (#1912)', async () => {
+  const { ubuntuTimes } = await import('../scripts/ci-test-times.mjs')
+  const before = { 'tests/a.test.mjs': 100, 'tests/b.test.mjs': 200, 'tests/gone.test.mjs': 300 }
+  const jobs = [{ 'tests/a.test.mjs': 90.4 }, { 'tests/a.test.mjs': 80.2, 'tests/c.test.mjs': 50 }]
+  assert.deepEqual(ubuntuTimes(before, jobs, file => !file.includes('gone')), { 'tests/a.test.mjs': 80, 'tests/b.test.mjs': 200, 'tests/c.test.mjs': 50 })
+  assert.deepEqual(ubuntuTimes(undefined, jobs, () => true), { 'tests/a.test.mjs': 80, 'tests/c.test.mjs': 50 })
 })
 
 test('every Windows and Ubuntu board part runs a share of legacy-connect and host-upgrade, so no part holds either whole file beside its share of codex-local (#1741, #1912)', async () => {
@@ -1294,15 +1340,15 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
   // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
-  // keeps ten minutes: the board in seventeen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in four
+  // keeps ten minutes: the board in seventeen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in five
   // parts, since a part lasts about as long as its share of codex-local (#1130, #1764, #1912).
   const parts = (node, n, os = 'windows-latest') => Array.from({ length: n }, (_, i) => `{"os":"${os}","node":${node},"part":"${i + 1}/${n}"}`).join(',')
   const ubuntu = '{"os":"ubuntu-latest","node":22,"part":"1/1"}', ubuntu24 = '{"os":"ubuntu-latest","node":24,"part":"1/1"}'
-  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 17)}]' || '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 4, 'ubuntu-latest')},${parts(22, 17)},${parts(24, 17)}]') }}`))
+  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 5, 'ubuntu-latest')},${parts(24, 17)}]' || '[${parts(22, 5, 'ubuntu-latest')},${parts(24, 5, 'ubuntu-latest')},${parts(22, 17)},${parts(24, 17)}]') }}`))
   assert.ok(text.includes(`journeys_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
-  // The local exchange job runs in two parts on Ubuntu and three on Windows: with the Codex delivery tests the whole
-  // Ubuntu run took 92-94% of ten minutes and each Windows part of two up to 67% on main (#1445).
-  assert.ok(text.includes(`messaging_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || (${onPr} && '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 2, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
+  // The local exchange job runs in three parts on both systems: a Windows part of two took up to 67% of ten minutes on main
+  // (#1445), an Ubuntu part of two 73-77% (#1912).
+  assert.ok(text.includes(`messaging_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
   for (const group of ['board', 'messaging', 'tooling', 'npm', 'journeys']) {
     const block = text.split('\n  ' + group + ':\n')[1]?.split(/\n  [\w-]+:\n/)[0]
     assert.ok(block, group)
@@ -1494,7 +1540,7 @@ test('a selection with a self-parted file keeps today\'s board parts, since that
   }
   // messaging.test.mjs splits its own tests too, so the local exchange job keeps its parts.
   const { messaging } = partMatrices(selection([], { messaging: tests.messaging }), tests, prPairs)
-  assert.deepEqual(totalsOf(messaging, prPairs), [2, 3])
+  assert.deepEqual(totalsOf(messaging, prPairs), [3, 3])
 })
 
 test('a selected file the time table does not know keeps today\'s parts for its group (#1917)', async () => {
@@ -1510,23 +1556,24 @@ test('several board files get the fewest parts whose heaviest is no longer than 
   const { partMatrices, partLoads, PART_COUNTS } = await import('../scripts/ci-impact.mjs')
   const tests = await splitTests()
   const files = await measuredBoardFiles()
-  const heaviest = (selected, total) => Math.max(...partLoads(selected, total).loads)
+  const heaviest = (selected, total, os) => Math.max(...partLoads(selected, total, { isUbuntu: os === 'ubuntu-latest' }).loads)
   let isShrunkPastOne = false
-  for (const take of [2, 8, 20, files.length]) {
+  for (const take of [2, 8, 20, 28, files.length]) {
     const board = files.slice(0, take)
     const matrix = partMatrices(selection(board), tests, allPairs).board
     totalsOf(matrix, allPairs).forEach((total, index) => {
-      const today = PART_COUNTS.board[allPairs[index].os]
-      const limit = heaviest(tests.board, today)
+      const { os } = allPairs[index]
+      const today = PART_COUNTS.board[os]
+      const limit = heaviest(tests.board, today, os)
       assert.ok(total >= 1 && total <= today, take + ' files: ' + total + ' of ' + today)
-      assert.ok(heaviest(board, total) <= limit, take + ' files in ' + total + ' parts')
+      assert.ok(heaviest(board, total, os) <= limit, take + ' files in ' + total + ' parts')
       if (total > 1) {
-        assert.ok(heaviest(board, total - 1) > limit, take + ' files would fit ' + (total - 1) + ' parts')
+        assert.ok(heaviest(board, total - 1, os) > limit, take + ' files would fit ' + (total - 1) + ' parts')
         isShrunkPastOne ||= total < today
       }
     })
   }
-  // Every measured board file at once needs more than one Windows part and fewer than today's ten.
+  // Every measured board file at once needs more than one Windows part and fewer than today's count.
   assert.ok(isShrunkPastOne, 'no selection needed between one part and today\'s count')
 })
 
@@ -1580,7 +1627,7 @@ test('the planner writes the part matrices for the workflow only when it is give
     run({ CI_NODE_PAIRS: JSON.stringify(prPairs) })
     const values = Object.fromEntries((await readFile(join(dir, 'output-1'), 'utf8')).trim().split('\n').map(row => [row.slice(0, row.indexOf('=')), row.slice(row.indexOf('=') + 1)]))
     assert.deepEqual(JSON.parse(values.board_matrix), prPairs.map(({ os, node }) => ({ os, node, part: '1/1' })))
-    assert.deepEqual(totalsOf(JSON.parse(values.messaging_matrix), prPairs), [2, 3])
+    assert.deepEqual(totalsOf(JSON.parse(values.messaging_matrix), prPairs), [3, 3])
     assert.deepEqual(totalsOf(JSON.parse(values.journeys_matrix), prPairs), [1, 3])
     run({})
     assert.doesNotMatch(await readFile(join(dir, 'output-0'), 'utf8'), /_matrix=/)

@@ -119,7 +119,7 @@ export const createMcpServer = (o: Options) => {
           // The caller's level is not the board's, so it stays outside the shared document.
           return reply({ ...toolResult(document, 'error' in document), _meta: { level } })
         }
-        if (name === 'board_send') return reply(toolResult(await access('peer-send', { ...args, id: args.id ?? randomBytes(16).toString('hex'), from: level === 'leased' ? address(agent, session) : 'unverified', folderDigest }, now)))
+        if (name === 'board_send') return reply(toolResult(await access('peer-send', { ...args, id: args.id ?? randomBytes(16).toString('hex'), from: level === 'leased' ? address(agent, session) : 'unverified', folderDigest }, now, typeof args.id === 'string')))
         if (level === 'unbound') throw new Error('NO_SESSION')
         if (name === 'board_ack') {
           if (level !== 'leased') throw new Error('NO_LEASE')

@@ -16,13 +16,12 @@ registerHooks({ resolve(specifier, context, next) {
   }
 } })
 
-const { confirmMatches, confirmTask, isArchivable, scanBlocks, takeArchivable, takeTask, upsertAutoBlock } = await import('../hooks/blocks.ts')
+const { confirmMatches, confirmTask, isArchivable, scanBlocks, takeArchivable, takeTask } = await import('../hooks/blocks.ts')
 const { boardItems, boardKey, boardScreen, boardText, emptyBoardState, fingerprint, pinned } = await import('../hooks/board.ts')
 const { collectFinished } = await import('../hooks/board-json.ts')
-const { applyTaskCreate, applyTaskUpdate, emptyMirror, stateOf } = await import('../hooks/mirror.ts')
 const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
 const { deriveRowState, livenessOf } = await import('../hooks/row-state.ts')
-const { blockKey, goneBlocks, hostHashOf } = await import('../hooks/session-liveness.ts')
+const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
 const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
 const { enrollMailbox } = await import('../hooks/hook-messages.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
@@ -939,84 +938,6 @@ test('a sole idle Done row of a Claude session that no live route reaches offers
   assert.equal(action.type, 'refuse')
 })
 
-test('a Done row of an idle Claude session whose Task list completed (state=done) offers Send under the same guards as waiting (#2667)', async () => {
-  const session = 'c2667001'
-  const source = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Task list complete', steps: doneSteps })
-  const connection = liveConnection(session)
-  const { view, model } = doneViewOf(source, [connection])
-  assert.equal(doneRowOf(view, 'Task list complete')?.doneState, 'idle')
-  assert.equal(sessionState(view, 'claude', session), 'idle')
-  const card = doneCardOf(model, 'Task list complete')
-  assert.equal(card.send, 'connected')
-  assert.equal(card.canSend, true)
-  assert.equal(card.canConfirm, undefined)
-  assert.ok(card.lineText)
-  assert.equal(typedOn(view, card, connection, session).type, 'message')
-  const dom = await pageDom(servePage(EN, 'synthetic'), model)
-  openBoardView(dom, 'all', EN.pgDone)
-  assert.ok(dom.node('board').readText.includes(card.lineText), 'the route line is on the page')
-
-  // No live connection.
-  const unreached = doneViewOf(source, [])
-  const unreachedCard = doneCardOf(unreached.model, 'Task list complete')
-  assert.equal(unreachedCard.send, undefined)
-  assert.equal(unreachedCard.canSend, undefined)
-  assert.equal(serveAction(boardItems(unreached.view, [], true, false, true), { key: unreachedCard.key, type: 'message', text: 'Next: use green', session, asked: '', fp: unreachedCard.fp, connection: '', turn: '' }, EN, false, [], true).type, 'refuse')
-
-  // Stale state=done block.
-  const stale = block({ agent: 'claude', session: 'c2667002', state: 'done', ageMin: STALE_MS / MIN + 5, title: 'Stale done', steps: doneSteps })
-  const staleConn = liveConnection('c2667002')
-  const staleResult = doneViewOf(stale, [staleConn])
-  assert.equal(doneRowOf(staleResult.view, 'Stale done')?.doneState, undefined)
-  assert.equal(sessionState(staleResult.view, 'claude', 'c2667002'), undefined)
-  const staleCard = doneCardOf(staleResult.model, 'Stale done')
-  assert.equal(staleCard.send, undefined)
-  assert.notEqual(typedOn(staleResult.view, staleCard, staleConn, 'c2667002').type, 'message')
-
-  // Process-gone state=done block (probed via claimedBlocksOf -> goneBlocks, not a synthetic set).
-  const extraAttrs = `agentpid=42424 agentstarted=${NOW - 60 * MIN} host=${HOST}`
-  const gone = block({ agent: 'claude', session: 'c2667003', state: 'done', ageMin: 2, title: 'Gone done', steps: doneSteps, extraAttrs })
-  const goneConn = liveConnection('c2667003')
-  const probedGone = goneBlocks(parseProgress(gone), () => ({ alive: false, actual: null }), HOST)
-  assert.equal(probedGone.size, 1)
-  const goneResult = doneViewOf(gone, [goneConn], { gone: probedGone })
-  assert.equal(doneRowOf(goneResult.view, 'Gone done')?.doneState, undefined)
-  assert.equal(sessionState(goneResult.view, 'claude', 'c2667003'), undefined)
-  const goneCard = doneCardOf(goneResult.model, 'Gone done')
-  assert.equal(goneCard.send, undefined)
-  assert.notEqual(typedOn(goneResult.view, goneCard, goneConn, 'c2667003').type, 'message')
-
-  // Network page never gets Send.
-  const lanModel = serveModel(view, [], EN, new Set(), true, { connections: [connection], messages: [] }, false, GROUP)
-  const lanCard = doneCardOf(lanModel, 'Task list complete')
-  assert.equal(lanCard.send, undefined)
-  assert.equal(lanCard.canSend, undefined)
-
-  // Shared session with a working block.
-  const shared = block({ agent: 'claude', session: 'c2667004', state: 'done', ageMin: 2, title: 'Done twin', steps: doneSteps })
-    + block({ project: 'other', agent: 'claude', session: 'c2667004', state: 'working', ageMin: 1, title: 'Live twin', steps: ['- [x] Read', '- [ ] Write'] })
-  const sharedResult = doneViewOf(shared, [liveConnection('c2667004')])
-  assert.equal(doneRowOf(sharedResult.view, 'Done twin')?.doneState, undefined)
-  assert.equal(doneCardOf(sharedResult.model, 'Done twin').send, undefined)
-
-  // Short-id match alongside a full-id state=done block.
-  const full = 'c2667005-0000-4000-8000-000000000005'
-  const shortMatch = block({ agent: 'claude', session: full, state: 'done', ageMin: 2, title: 'Full done', steps: doneSteps })
-    + block({ project: 'other', agent: 'claude', session: 'c2667005', state: 'working', ageMin: 1, title: 'Short working', steps: ['- [x] Read', '- [ ] Write'] })
-  const shortMatchResult = doneViewOf(shortMatch, [liveConnection(full)])
-  assert.equal(doneRowOf(shortMatchResult.view, 'Full done')?.doneState, undefined)
-  assert.equal(doneCardOf(shortMatchResult.model, 'Full done').send, undefined)
-
-  // Non-Claude state=done row still offers no Send and reads no idle state.
-  const codexResume = '00000000-0000-0000-0000-000000000009'
-  const codexDone = block({ agent: 'codex', session: '00000000', state: 'done', ageMin: 2, resume: codexResume, dir: '/work/demo', title: 'Codex done', steps: doneSteps })
-  const codexConn = { id: 'x-done-2667', agent: 'codex', session: codexResume, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session', expires: NOW + 120_000 }
-  const codexResult = doneViewOf(codexDone, [codexConn])
-  assert.equal(doneRowOf(codexResult.view, 'Codex done')?.doneState, undefined)
-  assert.equal(sessionState(codexResult.view, 'codex', codexResume), undefined)
-  assert.equal(doneCardOf(codexResult.model, 'Codex done').send, undefined)
-})
-
 test('an idle Codex Done row reads idle, and takes a peer message, when another Codex session shares its eight-character prefix (#2668)', () => {
   const first = '00000000-0000-0000-0000-000000000001'
   const second = '00000000-0000-0000-0000-000000000002'
@@ -1049,9 +970,15 @@ test('an idle Codex Done row reads idle, and takes a peer message, when another 
       error => error.message === 'NO_RECORDED_ROUTE' && error.decision?.reason === 'STATE_UNKNOWN',
     )
 
+    // A short-id-only Done block beside a full-id block sharing that prefix also stays ambiguous.
+    const shortDoneSource = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, title: 'Short id done', steps: doneSteps })
+      + block({ project: 'other', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, resume: second, dir: '/work/other', title: 'Full id working', steps: ['- [x] Read', '- [ ] Count the lines'] })
+    activeView = doneViewOf(shortDoneSource, []).view
+    assert.equal(sessionState(activeView, 'codex', '00000000'), undefined)
+
     // Two Done blocks sharing the exact same full resume id remain ambiguous.
     const twinSource = block({ agent: 'codex', session: '00000000', state: 'waiting', ageMin: 2, resume: first, dir: '/work/demo', title: 'Twin one', steps: doneSteps })
-      + block({ project: 'twin', agent: 'codex', session: '00000000', state: 'working', ageMin: 1, resume: first, dir: '/work/demo', title: 'Twin two', steps: doneSteps })
+      + block({ project: 'twin', agent: 'codex', session: '00000000', state: 'waiting', ageMin: 1, resume: first, dir: '/work/demo', title: 'Twin two', steps: doneSteps })
     activeView = doneViewOf(twinSource, []).view
     assert.equal(sessionState(activeView, 'codex', first), undefined)
     assert.throws(
@@ -1071,9 +998,9 @@ test('pressing Send on an eligible Done row through the page server delivers to 
     const stamp = new Date(Date.now() - 2 * MIN).toISOString()
     return block(options).replace(/updated=[^\s]+/, `updated=${stamp}`)
   }
-  const source = nowBlock({ agent: 'claude', session: 'c2669001', state: 'done', title: 'Task list done', steps: doneSteps })
-    + nowBlock({ project: 'unreached', agent: 'claude', session: 'c2669002', state: 'done', title: 'No live connection', steps: doneSteps })
-    + nowBlock({ project: 'busy', agent: 'claude', session: 'c2669003', state: 'done', title: 'Shared with live work', steps: doneSteps })
+  const source = nowBlock({ agent: 'claude', session: 'c2669001', state: 'waiting', title: 'Waiting work done', steps: doneSteps })
+    + nowBlock({ project: 'unreached', agent: 'claude', session: 'c2669002', state: 'waiting', title: 'No live connection', steps: doneSteps })
+    + nowBlock({ project: 'busy', agent: 'claude', session: 'c2669003', state: 'waiting', title: 'Shared with live work', steps: doneSteps })
     + nowBlock({ project: 'busy-live', agent: 'claude', session: 'c2669003', state: 'working', title: 'Still working', steps: ['- [x] Read', '- [ ] Write'] })
   let stopped
   let call
@@ -1118,11 +1045,10 @@ test('pressing Send on an eligible Done row through the page server delivers to 
     const reg3 = (await call('/api/messages/register', { agent: 'claude', session: 'c2669003', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
 
     const board = (await call('/api/board?shelves=all')).body
-    const eligible = board.model.finished.find(card => card.title === 'Task list done')
+    const eligible = board.model.finished.find(card => card.title === 'Waiting work done')
     const unconnected = board.model.finished.find(card => card.title === 'No live connection')
     const shared = board.model.finished.find(card => card.title === 'Shared with live work')
     assert.ok(eligible && unconnected && shared)
-    assert.equal(eligible.canConfirm, undefined, 'state=done is omitted from default baseItems')
     assert.equal(eligible.send, 'connected')
     assert.equal(eligible.canSend, true)
     assert.equal(unconnected.send, undefined)
@@ -1155,8 +1081,8 @@ test('pressing Send on an eligible Done row through the page server delivers to 
       session: 'c2669002',
       asked: '',
       fp: unconnected.fp,
-      connection: '',
-      turn: '',
+      connection: 'missing-connection',
+      turn: 'session',
     })
     assert.equal(refusedUnconnected.status, 409)
 
@@ -1182,49 +1108,4 @@ test('pressing Send on an eligible Done row through the page server delivers to 
     }
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
-})
-
-test('a Claude session with a completed Task list offers no Send while a follow-up turn runs or after its claimed process exits (#2667)', () => {
-  const sessionId = 'c2667010-0000-4000-8000-000000000001'
-  const started = NOW - 60 * MIN
-  let mirror = { ...emptyMirror(sessionId, 'demo', NOW - 2 * MIN, '/work/demo', 'claude'), title: 'Completed list', agentPid: 42424, agentStarted: started, host: HOST }
-  mirror = applyTaskCreate(mirror, { subject: 'Read files' }, '1', NOW - 2 * MIN)
-  mirror = applyTaskUpdate(mirror, { taskId: '1', status: 'completed' }, NOW - 2 * MIN)
-  const connection = liveConnection(sessionId)
-
-  // Idle after turn completion -> state=done, live process -> offers Send.
-  assert.equal(stateOf(mirror, false), 'done')
-  const idleSource = upsertAutoBlock('', { ...mirror, state: stateOf(mirror, false) }, EN)
-  const idleGone = goneBlocks(parseProgress(idleSource), () => ({ alive: true, actual: started }), HOST)
-  assert.equal(idleGone.size, 0)
-  const idleResult = doneViewOf(idleSource, [connection], { gone: idleGone })
-  assert.equal(doneRowOf(idleResult.view, 'Completed list')?.doneState, 'idle')
-  assert.equal(doneCardOf(idleResult.model, 'Completed list')?.send, 'connected')
-
-  // Follow-up turn running -> stateOf returns 'working', row stays in Done without Send.
-  assert.equal(stateOf(mirror, true), 'working')
-  const busyTurnSource = upsertAutoBlock('', { ...mirror, state: stateOf(mirror, true) }, EN)
-  const busyTurnResult = doneViewOf(busyTurnSource, [connection], { gone: new Set() })
-  assert.equal(doneRowOf(busyTurnResult.view, 'Completed list')?.doneState, undefined)
-  assert.equal(sessionState(busyTurnResult.view, 'claude', sessionId), undefined)
-  const busyTurnCard = doneCardOf(busyTurnResult.model, 'Completed list')
-  assert.equal(busyTurnCard?.send, undefined)
-  assert.notEqual(typedOn(busyTurnResult.view, busyTurnCard, connection, sessionId).type, 'message')
-
-  // Process exited while state=done -> goneBlocks probes Claude state=done and blocks Send.
-  const deadGone = goneBlocks(parseProgress(idleSource), () => ({ alive: false, actual: null }), HOST)
-  assert.equal(deadGone.size, 1)
-  const deadResult = doneViewOf(idleSource, [connection], { gone: deadGone })
-  assert.equal(doneRowOf(deadResult.view, 'Completed list')?.doneState, undefined)
-  assert.equal(sessionState(deadResult.view, 'claude', sessionId), undefined)
-  const deadCard = doneCardOf(deadResult.model, 'Completed list')
-  assert.equal(deadCard?.send, undefined)
-  assert.notEqual(typedOn(deadResult.view, deadCard, connection, sessionId).type, 'message')
-
-  // Connection marked busy also refuses Send on an idle state=done row.
-  const busyConn = { ...connection, reason: 'busy' }
-  const busyConnResult = doneViewOf(idleSource, [busyConn], { gone: idleGone })
-  const busyConnCard = doneCardOf(busyConnResult.model, 'Completed list')
-  assert.equal(busyConnCard?.send, undefined)
-  assert.equal(typedOn(busyConnResult.view, busyConnCard, busyConn, sessionId).type, 'refuse')
 })

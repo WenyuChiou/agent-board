@@ -439,7 +439,7 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // The marks before the counts are ⚠ and ◐ since #2270; a board shown before then has ● and ▸.
 // ⚠ and ◐ also lead an agent's own report (`⚠ 2 waiting for approval  ◐ 1 in progress on staging …`),
 // so a count line with them must be the whole line the board prints, in one language: its title,
-// each mark with its count and word, the queued count after the waiting one, and nothing else.
+// each mark with its count and word, the count of sent answers after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
 // The board's own text holds no control character but tab and line feed (a carriage return only
 // before a line feed). Any other, such as the ESC of a color code, an 8-bit CSI or a lone carriage
@@ -451,11 +451,13 @@ const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/
 const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]/u
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
+// What a board from before #2505 calls the sent answers, one per language.
+const OLD_QUEUED = 'queued|項排隊中|项排队中'
 const MARK_COUNTS = Object.values(STRINGS).map(s => {
   const [title, waiting, active, due, today] = [s.paneTitle, s.countWaiting, s.countActive, s.countDue, s.countToday].map(escapeWords)
   const queued = escapeWords(s.boardQueuedCount(COUNT_SLOT)).replace(String(COUNT_SLOT), '\\d+')
 
-  return new RegExp(`^\\s*(?:${title}\\s+)?⚠\\s*\\d+\\s+${waiting}(?:\\s+◌\\s*${queued})?\\s+◐\\s*\\d+\\s+${active}\\s+⚑\\s*\\d+\\s+${due}\\s+✓\\s*\\d+\\s+${today}\\s*$`)
+  return new RegExp(`^\\s*(?:${title}\\s+)?⚠\\s*\\d+\\s+${waiting}(?:\\s+◌\\s*(?:${queued}|\\d+ (?:${OLD_QUEUED})))?\\s+◐\\s*\\d+\\s+${active}\\s+⚑\\s*\\d+\\s+${due}\\s+✓\\s*\\d+\\s+${today}\\s*$`)
 })
 // The line is read into text once, however many forms are tried on it.
 const isCountLine = (line: string): boolean => {

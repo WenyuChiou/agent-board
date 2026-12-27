@@ -53,7 +53,7 @@ npx @wenyuchiou/agent-board@next
 |:-:|---|---|---|
 | <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board` | 它空下来就发出 |
 | <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | `$agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | 在回合进行中发出时，最晚下一轮收到（常在该轮结束时就带入），除非显示“不确定”；提问后最多保留等待 28 秒，超过则留到下一轮；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | 在回合进行中发出时，最晚下一轮收到（常在该轮结束时就带入），除非显示“不确定”；提问后，只要看板还在运行，该轮就留着等你的回复（最多四小时，你自己在那里发出文字就结束），之后留到下一轮；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | 快速开始的第二个命令 | 你自己粘贴 |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | `/agent-board` | 它空下来就发出 |
 | <img src="docs/images/agents/grok-build.svg" width="28" alt="Grok Build"> | Grok Build | `/agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
@@ -65,7 +65,7 @@ npx @wenyuchiou/agent-board@next
 |:-:|---|---|---|
 | <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board`（看板网页） | 它空下来就发出。0.26.0 的桌面 app Code 标签页还不能用：回复这条路没有通过实机测试，请复制你的回复粘贴过去（[#1842](https://github.com/WenyuChiou/agent-board/issues/1842)、[#286](https://github.com/WenyuChiou/agent-board/issues/286)） |
 | <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | 看板网页 | Codex app 完全退出后（只关窗口不算），在后台执行；回复最多等 30 分钟。这条路径跑过，但 0.26.0 没有通过实机测试，请复制你的回复粘贴到 app 里（[#1840](https://github.com/WenyuChiou/agent-board/issues/1840)） |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | 看板网页 | 在回合进行中发出的消息会等它的下一轮；两轮之间，在 Antigravity 的 Automations 页面开着它的 sidecar 时，看板会替它开始新的一轮，没开则留到下一轮。桌面 app：排入实际跑过，开始新的一轮还没跑过；IDE：没有单独跑过，它的 hook 把它报告成 app 的界面时，跟 app 一样处理；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文）。桌面 app 在 0.26.0：回复这条路没有通过实机测试，请复制你的回复粘贴到 app 里（[#1838](https://github.com/WenyuChiou/agent-board/issues/1838)） |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | 看板网页 | 在回合进行中发出的消息会等它的下一轮；两轮之间，在 Antigravity 的 Automations 页面开着它的 sidecar 时，看板会替它开始新的一轮，没开则留到下一轮。桌面 app：排入实际跑过，开始新的一轮还没跑过；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文）。桌面 app 在 0.26.0：回复这条路没有通过实机测试，请复制你的回复粘贴到 app 里（[#1838](https://github.com/WenyuChiou/agent-board/issues/1838)） |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | 看板网页 | 尚未测试 |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | 看板网页 | 它空下来就发出。没有单独跑过；它的插件把它报告成终端，所以跟终端一样处理 |
 
@@ -121,7 +121,7 @@ npx @wenyuchiou/agent-board@next remove --apply
 | 看板看起来是旧版 | 原来就开着的对话可能还在跑它加载时的版本：开一个那个 agent 的新对话。更新方式见[使用指南](docs/GUIDE.zh-CN.md#更新和卸载)。 |
 | 同一个 agent 出现两次 | 可能同时被 Claude 插件和 setup 接入：[要去掉哪个](docs/GUIDE.zh-CN.md#问题排查)。 |
 
-检查 Claude Code 的设置，请运行 `claude plugin list` 和 `/progress connect status`。更多答案在使用指南的[常见问题](docs/GUIDE.zh-CN.md#常见问题)和[问题排查](docs/GUIDE.zh-CN.md#问题排查)。发现 bug？用 [bug 表单](https://github.com/WenyuChiou/agent-board/issues/new?template=bug_report.yml)提一个 issue，并照[安全报告步骤](docs/GUIDE.zh-CN.md#安全地报告问题)做：不要带 session id、主目录路径或 token。
+其他问题，运行 `npx @wenyuchiou/agent-board@next doctor`：它不会改动任何东西；找到问题时，会说明影响什么、接下来该运行什么。检查 Claude Code 的设置，请运行 `claude plugin list` 和 `/progress connect status`。更多答案在使用指南的[常见问题](docs/GUIDE.zh-CN.md#常见问题)和[问题排查](docs/GUIDE.zh-CN.md#问题排查)。发现 bug？用 [bug 表单](https://github.com/WenyuChiou/agent-board/issues/new?template=bug_report.yml)提一个 issue，并照[安全报告步骤](docs/GUIDE.zh-CN.md#安全地报告问题)做：不要带 session id、主目录路径或 token。
 
 ## 文档
 

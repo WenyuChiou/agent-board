@@ -1956,14 +1956,14 @@ test('the live page model preserves a full pending question as data', () => {
   expect(model.counts.waiting).toBe(1)
 })
 
-test('on the phone (no input box) the pane still draws, focus first, with its buttons', async ($, on) => {
+test('on the phone, with or without an input box, the pane draws its sections and its buttons work (#1135)', async ($, on) => {
   const world: World = { files: new Map([[FILE, JOBS]]), mtime: 1, hasTasks: true }
   engineBeneath(on, world)
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
   const ui = await $.ui.mount({ ...PANE, surface: 'mobile', props: PROPS })
   expect(await ui.find({ type: 'Button', key: 'section::waitingOthers' })).toBeDefined()
-  expect(await ui.find({ type: 'Input' })).toBeUndefined()
+  // Claude Code has an input box on the phone since 2.1.319. The pane draws the one the host offers, and needs none.
   await ui.press({ key: '求職::Google 暑期實習::1::done' })
   expect(world.files.get(FILE)).toContain('- [x] 推薦信 — 等教授回覆')
   await ui.unmount()
@@ -2268,12 +2268,13 @@ test('a prompt turn and poll do no background bookkeeping before a job is launch
 test('a background tool with an empty id can finish without leaving a job running', async ($, on) => {
   const shared: Record<string, unknown> = {}
   const world: World = { files: new Map(), mtime: 1, hasTasks: true, shared }
-  engineBeneath(on, world)
+  const clock = engineBeneath(on, world)
   outside(on, world)
   on('prompt.submit', ($, e) => ({ text: e.text }))
   await start($, 'Run the tests')
   await launchBackground($, '')
   await $.prompt.submit({ text: '<task-notification></task-notification>', origin: { kind: 'task-notification' }, turnId: 't1', wait: false })
+  await clock.advance(10)
   expect(shared[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 0, backgroundJobIds: [] })
 })
 
@@ -2484,15 +2485,11 @@ test('a background job launched before a reload is released when its completion 
   const world: World = { files: new Map(), mtime: 1, hasTasks: true, shared }
   const clock = engineBeneath(on, world)
   on('prompt.submit', ($, e) => ({ text: e.text }))
-  let hasRestored = false
-  on('state.set', { plugin: 'agent-board', key: 'mine' }, ($, e, next) => {
-    const value = e.value as ProgressMirror | null
-    if (!hasRestored && value !== null) {
-      hasRestored = true
-      // A reload keeps the engine's mirror but resets the module's launch flag.
-      return next({ ...e, value: startBackgroundJob({ ...value, firstPrompt: 'Run tests' }, 'before-reload') })
-    }
-    return next(e)
+  // A reload keeps the engine's mirror and starts the module's own memory over.
+  const held = startBackgroundJob({ ...emptyMirror(SESSION, 'persona_framework', Date.parse('2026-10-16T11:00:00Z')), firstPrompt: 'Run tests' }, 'before-reload')
+  on('state.get', { plugin: 'agent-board', key: 'mine' }, async ($, e, next) => {
+    const got = await next(e) as unknown as { value: { value?: unknown; version: number } }
+    return ((got.value.value ?? null) === null ? { value: { ...got.value, value: held } } : got) as never
   })
   await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check the result', description: '' })
@@ -2566,7 +2563,7 @@ test('a retried background save journals a concurrently completed step only once
 test('a background release racing a task update is not overwritten', async ($, on) => {
   const shared: Record<string, unknown> = {}
   const world: World = { files: new Map(), mtime: 1, hasTasks: true, shared }
-  engineBeneath(on, world)
+  const clock = engineBeneath(on, world)
   outside(on, world)
   on('prompt.submit', ($, e) => ({ text: e.text }))
   let reached!: () => void, release!: () => void
@@ -2590,6 +2587,7 @@ test('a background release racing a task update is not overwritten', async ($, o
   const updating = $.tool.call({ tool: 'TaskUpdate', taskId: '1', subject: 'Updated tests' })
   await entered
   await $.prompt.submit({ text: '<task-notification><tool-use-id>racing-job</tool-use-id></task-notification>', origin: { kind: 'task-notification' }, turnId: 't2', wait: false })
+  await clock.advance(10)
   expect(shared[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 0 })
   release()
   await updating
@@ -2629,7 +2627,7 @@ test('a background tool result returns before its mirror save finishes', async (
   expect(shared[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 1 })
 })
 
-test('a completion turn waits for a queued background launch before releasing it', async ($, on) => {
+test('a completion turn releases a background launch whose save is still held (#2838)', async ($, on) => {
   const shared: Record<string, unknown> = {}
   const world: World = { files: new Map(), mtime: 1, hasTasks: true, shared }
   const clock = engineBeneath(on, world)
@@ -2655,16 +2653,775 @@ test('a completion turn waits for a queued background launch before releasing it
   await $.prompt.submit({ text: notice, origin: { kind: 'task-notification' }, wait: false })
   let hasStarted = false
   const starting = $.turn.start({ text: notice, turnId: 't2' }).then(() => { hasStarted = true })
+  const jobs = (): unknown => { const { backgroundJobs = 0, backgroundJobIds = [] } = shared[`mirror:${SESSION}`] as ProgressMirror; return { backgroundJobs, backgroundJobIds } }
   try {
     await clock.advance(1)
-    expect(hasStarted).toBe(false)
+    expect(hasStarted).toBe(true)
+    // The job is off before the held save has come back.
+    await $.turn.complete({ answer: 'Finished.', durationMs: 1, isAborted: true, turnId: 't2', reason: 'answer' })
+    expect(jobs()).toEqual(NO_JOBS)
+    expect(world.files.get(FILE) ?? '').toContain('state=waiting')
   } finally {
     release()
   }
   await starting
-  await $.turn.complete({ answer: 'Finished.', durationMs: 1, isAborted: true, turnId: 't2', reason: 'answer' })
-  expect(shared[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 0, backgroundJobIds: [] })
+  await clock.advance(10)
+  expect(jobs()).toEqual(NO_JOBS)
   expect(world.files.get(FILE) ?? '').toContain('state=waiting')
+})
+
+// A session whose saves can be held: `hold` picks the write of the mirror that `how` applies to, `times` how many of them.
+// 'stop' keeps it until release(), 'fail' refuses it, and a number makes it take that many milliseconds.
+const heldSaves = async ($: Engine, on: On, hold: (mirror: ProgressMirror) => boolean, { how = 'stop', times = 1, hasList = true }: { how?: 'stop' | 'fail' | number; times?: number; hasList?: boolean } = {}) => {
+  const shared: Record<string, unknown> = {}
+  const world: World = { files: new Map(), mtime: 1, hasTasks: hasList, shared }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('prompt.submit', ($, e) => ({ text: e.text }))
+  let entered!: () => void, release!: () => void
+  const reached = new Promise<void>(resolve => { entered = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  let left = times
+  on('state.set', { plugin: 'agent-board', key: 'mine' }, async ($, e, next) => {
+    if (left > 0 && e.value !== null && hold(e.value as ProgressMirror)) {
+      left -= 1
+      entered()
+      if (how === 'fail') return { deny: 'EIO' }
+      await (how === 'stop' ? held : clock.sleep(how))
+    }
+    return next(e)
+  })
+  await start($, 'Run the tests')
+  if (hasList) await $.tool.call({ tool: 'TaskCreate', subject: 'Check the tests', description: '' })
+  // Whether the work succeeds within a second on the session's clock, or within `ms`; a failure fails the test.
+  const soon = async (work: Promise<unknown>, ms = 1_000): Promise<boolean> => {
+    let isDone = false, failure: unknown
+    work.then(() => { isDone = true }, error => { failure = error ?? new Error('failed') })
+    for (let turn = 0; !isDone && failure === undefined && turn < 40; turn += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      if (!isDone && turn % 4 === 3) await clock.advance(ms / 10)
+    }
+    if (failure !== undefined) throw failure
+    return isDone
+  }
+  // What was held comes back, and everything that follows from it is done.
+  const letGo = async (): Promise<void> => {
+    release()
+    await clock.advance(1000)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  return { world, clock, mirror: () => shared[`mirror:${SESSION}`] as ProgressMirror, reached, letGo, soon }
+}
+const ended = (...ids: string[]): string => ids.map(id => `<task-notification>${id === '' ? '' : `<tool-use-id>${id}</tool-use-id>`}</task-notification>`).join('')
+const hearEnd = ($: Engine, id: string, turnId?: string) =>
+  $.prompt.submit({ text: ended(id), origin: { kind: 'task-notification' }, wait: false, ...(turnId === undefined ? {} : { turnId }) })
+const endTurn = ($: Engine, turnId: string, answer = 'Running.') => $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+const blockOf = (world: World): string => world.files.get(FILE) ?? ''
+const NO_JOBS = { backgroundJobs: 0, backgroundJobIds: [] }
+
+test('two end notices of background jobs wait for no stuck save, and both count (#2838)', async ($, on) => {
+  const { world, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.backgroundJobs === 1 && one.backgroundJobIds?.[0] === 'job-2')
+  await launchBackground($, 'job-1')
+  await launchBackground($, 'job-2')
+  expect(await soon(hearEnd($, 'job-1', 't1'))).toBe(true)
+  await reached
+  expect(await soon(hearEnd($, 'job-2', 't1'))).toBe(true)
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+  // The stuck save comes back: it changes nothing any more.
+  await letGo()
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a turn ends and the next one starts while a background save never comes back, and its job still counts (#2838)', async ($, on) => {
+  const { world, mirror, reached, soon } = await heldSaves($, on, one => one.backgroundJobs === 1)
+  await launchBackground($)
+  await reached
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['background-1'] })
+  expect(blockOf(world)).toContain('state=working')
+  // The next turn starts from its end notice.
+  await hearEnd($, 'background-1')
+  expect(await soon($.turn.start({ text: ended('background-1'), turnId: 't2' }))).toBe(true)
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a session that ends while a background save is stuck is ended on the board, and stays so when the save comes back (#2838)', async ($, on) => {
+  const { world, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.backgroundJobs === 1)
+  await launchBackground($)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  expect(blockOf(world)).toContain('state=ended')
+  await letGo()
+  expect(mirror().state).toBe('ended')
+  expect(mirror().backgroundJobs ?? 0).toBe(0)
+  expect(blockOf(world)).toContain('state=ended')
+})
+
+test('a background job of a session that ended is not one of the session that goes on after it (#2838)', async ($, on) => {
+  const { world, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.backgroundJobs === 1)
+  // Every step is done, so the session ends as done, not as ended.
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await launchBackground($, 'job-1')
+  await reached
+  await launchBackground($, 'job-2')
+  // The answer to this call comes after the session has ended.
+  let entered!: () => void, answer!: () => void
+  const called = new Promise<void>(resolve => { entered = resolve })
+  world.holdBackground = { reached: entered, release: new Promise(resolve => { answer = resolve }) }
+  const late = launchBackground($, 'job-3')
+  await called
+  expect(await soon($.session.end({ reason: 'resume', sessionId: SESSION, resume: { id: SESSION } as never }))).toBe(true)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  answer()
+  await late
+  expect(await soon($.turn.start({ text: 'Go on', turnId: 't2' }))).toBe(true)
+  await letGo()
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror().backgroundJobs ?? 0).toBe(0)
+  expect(blockOf(world)).toContain('state=done')
+})
+
+test('background jobs that start behind a stuck save are all counted, in their order (#2838)', async ($, on) => {
+  const { mirror, reached, letGo, soon } = await heldSaves($, on, one => one.backgroundJobIds?.[0] === 'job-1')
+  await launchBackground($, 'job-1')
+  await reached
+  await launchBackground($, 'job-2')
+  await launchBackground($, 'job-3')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  const all = { backgroundJobs: 3, backgroundJobIds: ['job-1', 'job-2', 'job-3'] }
+  expect(mirror()).toMatchObject(all)
+  await letGo()
+  expect(mirror()).toMatchObject(all)
+})
+
+test('a job whose start is stuck while its end notice comes is not left running (#2838)', async ($, on) => {
+  const { world, mirror, reached, letGo, soon } = await heldSaves($, on, one => one.backgroundJobs === 1)
+  await launchBackground($, 'job-1')
+  await reached
+  expect(await soon(hearEnd($, 'job-1', 't1'))).toBe(true)
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  await letGo()
+  expect(mirror().backgroundJobs ?? 0).toBe(0)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a turn that ends while seven slow background saves are on their way is working on the board (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await heldSaves($, on, one => (one.backgroundJobs ?? 0) > 0, { how: 4500, times: 7 })
+  const ids = ['1', '2', '3', '4', '5', '6', '7'].map(one => `job-${one}`)
+  for (const id of ids) await launchBackground($, id)
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 7, backgroundJobIds: ids })
+  expect(blockOf(world)).toContain('state=working')
+  for (let pass = 0; pass < 6; pass += 1) await letGo()
+  expect(mirror()).toMatchObject({ backgroundJobs: 7, backgroundJobIds: ids })
+})
+
+test('an end notice whose save fails is on the board with the next save (#2838)', async ($, on) => {
+  const { world, mirror, soon } = await heldSaves($, on, one => one.backgroundJobs === 0, { how: 'fail' })
+  await launchBackground($, 'job-1')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(blockOf(world)).toContain('state=working')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await hearEnd($, 'job-1', 't2')
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a background change that is stored late leaves the newest count stored (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await heldSaves($, on, () => false)
+  // The host gave these calls no id, so nothing but the count says how many run.
+  await launchBackground($, '')
+  await launchBackground($, '')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  let entered!: () => void, store!: () => void
+  const reached = new Promise<void>(resolve => { entered = resolve })
+  world.holdStore = { key: `mirror:${SESSION}`, reached: entered, release: new Promise(resolve => { store = resolve }) }
+  const notice = hearEnd($, '', 't2')
+  await reached
+  expect(await soon(notice)).toBe(true)
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1 })
+  expect(blockOf(world)).toContain('state=working')
+  // The other job ends too. Then the late write lands, and what it stores is out of date.
+  await hearEnd($, '', 't3')
+  expect(await soon(endTurn($, 't3', 'Done.'))).toBe(true)
+  store()
+  await letGo()
+  expect(mirror()).toMatchObject({ backgroundJobs: 0 })
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a first turn without a Task list that starts a job while its save is stuck is working on the board (#2838)', async ($, on) => {
+  const { world, clock, reached, soon } = await heldSaves($, on, one => one.backgroundJobs === 1, { hasList: false })
+  await launchBackground($, 'job-1')
+  await reached
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  for (let pass = 0; pass < 20 && !blockOf(world).includes('state=working'); pass += 1) {
+    await clock.advance(100)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  expect(blockOf(world)).toContain('state=working')
+  // The session ends before that save has come back: the placeholder step was all there was.
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  expect(blockOf(world)).not.toContain('state=working')
+})
+
+test('a summary that is stored only after its session has ended does not bring it back (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon, clock } = await heldSaves($, on, () => false, { hasList: false })
+  Object.assign(world, { messages: BACKGROUND_MESSAGES, reply: DIGEST })
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  let entered!: () => void, store!: () => void
+  const reached = new Promise<void>(resolve => { entered = resolve })
+  world.holdStore = { key: `mirror:${SESSION}`, reached: entered, release: new Promise(resolve => { store = resolve }) }
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  store()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+})
+
+// A session without a Task list whose first turn starts a job and names a next step. The save of that turn's summary is held.
+const heldSummary = async ($: Engine, on: On, how: 'stop' | number) => {
+  const session = await heldSaves($, on, one => one.tasks.some(task => task.subject === 'Write the tests'), { how, hasList: false })
+  await launchBackground($, 'job-1')
+  session.world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started them\nNEXT: Write the tests' : undefined
+  expect(await session.soon(endTurn($, 't1', 'Started.'))).toBe(true)
+  await session.clock.advance(10)
+  await session.reached
+  // The job's end notice starts the next turn, which asks something.
+  const askNext = async (ms?: number): Promise<void> => {
+    Object.assign(session.world, { messages: BACKGROUND_MESSAGES, reply: (prompt: string) => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Read the results\nASK: Which browser is next?' : undefined })
+    await hearEnd($, 'job-1')
+    expect(await session.soon($.turn.start({ text: ended('job-1'), turnId: 't2' }), ms)).toBe(true)
+    expect(await session.soon(endTurn($, 't2', 'Which browser is next?'))).toBe(true)
+    await session.clock.advance(10)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  const steps = (): string[] => session.mirror().tasks.map(task => `${task.status} ${task.subject} ${task.waiting ?? ''}`.trim()).sort()
+  return { ...session, askNext, steps }
+}
+
+test('a summary whose save is slow comes before the question of the next turn (#2838)', async ($, on) => {
+  const { world, letGo, askNext, steps } = await heldSummary($, on, 4_500)
+  await askNext(6_000)
+  await letGo()
+  expect(steps()).toEqual(['completed Read the results', 'completed Started them', 'in_progress Which browser is next? you'])
+  expect(blockOf(world)).toContain('state=waiting')
+  expect(blockOf(world)).toContain('- [?] Which browser is next?')
+})
+
+test('a summary whose save is slow is in the block of a session that ends meanwhile (#2838)', async ($, on) => {
+  const { world, letGo, soon } = await heldSummary($, on, 400)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a summary whose save does not come back is left out, and the question of the next turn stays (#2838)', async ($, on) => {
+  const { world, letGo, askNext, steps } = await heldSummary($, on, 'stop')
+  await askNext(6_000)
+  for (const isBack of [false, true]) {
+    if (isBack) await letGo()
+    expect(steps()).toEqual(['completed Read the results', 'in_progress Which browser is next? you'])
+    expect(blockOf(world)).toContain('state=waiting')
+    expect(blockOf(world)).toContain('- [?] Which browser is next?')
+  }
+})
+
+test('a summary whose save comes back after the session has ended does not open it again (#2838)', async ($, on) => {
+  const { world, letGo, soon, mirror } = await heldSummary($, on, 'stop')
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 700)).toBe(true)
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended', backgroundJobs: 0 })
+  expect(blockOf(world)).not.toContain('state=working')
+  expect(blockOf(world)).not.toContain('state=waiting')
+})
+
+test('a turn that only asks something is on the board after a first summary that was left out (#2838)', async ($, on) => {
+  const { world, clock, letGo, soon, steps } = await heldSummary($, on, 'stop')
+  const text = 'What is left?'
+  Object.assign(world, { messages: [...BACKGROUND_MESSAGES, { role: 'user', text, toolUses: [] }], reply: undefined })
+  await $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false })
+  expect(await soon($.turn.start({ text, turnId: 't2' }), 6_000)).toBe(true)
+  await letGo()
+  expect(await soon(endTurn($, 't2', 'Should I also test Windows?'))).toBe(true)
+  await clock.advance(10)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // The job of the first turn still runs beside it.
+  expect(steps()).toHaveLength(2)
+  expect(steps()).toContain('in_progress Should I also test Windows? you')
+  expect(blockOf(world)).toContain('- [?] Should I also test Windows?')
+})
+
+test('a session whose last summary comes after its end and leaves nothing open is done (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon, clock } = await heldSaves($, on, () => false, { hasList: false })
+  await launchBackground($, 'job-1')
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests', status: 'completed' }] })
+  expect(blockOf(world)).toContain('state=done')
+})
+
+test('two summaries that come after the end of their session do not open it again (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon, clock } = await heldSaves($, on, () => false, { hasList: false })
+  // Each turn's summary waits for the model's answer.
+  const answers: ((text: string) => void)[] = []
+  const turn = async (id: string): Promise<void> => {
+    await launchBackground($, `job-${id}`)
+    const reached = new Promise<void>(resolve => {
+      world.holdComplete = { reached: resolve, release: new Promise(release => {
+        answers.push(text => {
+          world.reply = prompt => prompt.includes('TITLE:') ? `TITLE: Run the tests\n${text}` : undefined
+          release()
+        })
+      }) }
+    })
+    expect(await soon(endTurn($, id, 'Started.'))).toBe(true)
+    await clock.advance(10)
+    await reached
+  }
+  await turn('t1')
+  expect(await soon($.turn.start({ text: 'Now the browser', turnId: 't2' }))).toBe(true)
+  await turn('t2')
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answers[0]?.('DONE: Ran the tests')
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests' }] })
+  answers[1]?.('DONE: Opened the browser\nNEXT: Write the tests')
+  await letGo()
+  expect(mirror().state).toBe('ended')
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+// A session without a Task list whose first turn left nothing open. The second turn's summary is still to come.
+const doneSoFar = async ($: Engine, on: On) => {
+  const session = await heldSaves($, on, () => false, { hasList: false })
+  const { world, clock, soon } = session
+  world.messages = BACKGROUND_MESSAGES
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Done.'))).toBe(true)
+  await clock.advance(10)
+  await session.letGo()
+  expect(session.mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests' }] })
+  expect(await soon($.turn.start({ text: 'Now the browser', turnId: 't2' }))).toBe(true)
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Opened the browser\nNEXT: Write the tests' : undefined
+  return session
+}
+
+test('a summary that starts only after the end of a session with nothing open is on the board, and does not open it (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'done', tasks: [{ subject: 'Ran the tests' }] })
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [x] Opened the browser')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('the first summary of a session without a job does not open the card when it comes after the end of the session (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await heldSaves($, on, () => false, { hasList: false })
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  world.messages = [{ role: 'user', text: 'Run the tests', toolUses: [] }, { role: 'assistant', text: 'Ran them.', toolUses: [{ tool: 'Bash', input: { command: 'npm test' }, tool_use_id: 'command-1' }] }]
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Ran them\nNEXT: Write the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Ran them.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  for (const line of ['- [x] Ran them', '- [ ] Write the tests']) expect(blockOf(world)).toContain(line)
+})
+
+test('a last summary is on the board also when the one before it came after the end of the session (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  expect(await soon(endTurn($, 't3', 'Wrote them.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  answer()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Wrote the docs\nNEXT: Write the tests' : undefined
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  expect(blockOf(world)).toContain('state=ended')
+  for (const line of ['- [x] Opened the browser', '- [x] Wrote the docs', '- [ ] Write the tests']) expect(blockOf(world)).toContain(line)
+})
+
+test('a last turn that nothing sums up after the end of its session leaves the open steps as they are (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  world.hang = () => true
+  expect(await soon(endTurn($, 't3', 'Wrote them.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  await letGo()
+  await clock.advance(60_000)
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a last turn whose summary cannot be read after the end of its session leaves the open steps as they are (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  world.reply = () => 'sorry, I cannot help'
+  expect(await soon(endTurn($, 't3', 'Wrote them.'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a last turn whose only news is a question beside a new background job leaves the open steps of an ended session as they are (#2838)', async ($, on) => {
+  const { world, mirror, letGo, soon } = await doneSoFar($, on)
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await letGo()
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+  expect(await soon($.turn.start({ text: 'Now the docs', turnId: 't3' }))).toBe(true)
+  world.reply = () => 'ASK: Which browser is next?'
+  await launchBackground($, 'job-2')
+  expect(await soon(endTurn($, 't3', 'Which browser is next?'), 0)).toBe(true)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }), 0)).toBe(true)
+  expect(mirror()).toMatchObject({ state: 'ended' })
+  await letGo()
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a summary from before the end of a session does not end it once it goes on (#2838)', async ($, on) => {
+  const { world, clock, mirror, letGo, soon } = await doneSoFar($, on)
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  expect(await soon(endTurn($, 't2', 'Opened.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  expect(await soon($.turn.start({ text: 'Go on', turnId: 't3' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'working' })
+  expect(blockOf(world)).toContain('state=working')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('a job whose end could not be saved is not left in a session without a list that ends (#2838)', async ($, on) => {
+  const { mirror, soon, clock } = await heldSaves($, on, one => one.backgroundJobs === 0, { how: 'fail', hasList: false })
+  await launchBackground($, 'job-1')
+  await clock.advance(10)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1 })
+  await hearEnd($, 'job-1', 't1')
+  await clock.advance(10)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't1', reason: 'aborted' })
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+})
+
+// A session that ended with a step left and was taken up again: the reload finds its mirror as it was.
+const endedMirror = (): ProgressMirror => ({
+  ...emptyMirror(SESSION, 'persona_framework', Date.parse('2026-10-16T11:00:00Z')),
+  state: 'ended', firstPrompt: 'Run the tests', title: 'Run the tests', isTitleFinal: true,
+  tasks: [{ id: '1', subject: 'Check the tests', status: 'pending', activeForm: '', waiting: null, why: null, ask: null, options: [], command: null, link: null, blocked: null, blockedBy: [] }],
+})
+const takenUp = async ($: Engine, on: On, held: ProgressMirror): Promise<World> => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true, shared: {} }
+  engineBeneath(on, world)
+  outside(on, world)
+  on('state.get', { plugin: 'agent-board', key: 'mine' }, async ($, e, next) => {
+    const got = await next(e) as unknown as { value: { value?: unknown; version: number } }
+    return ((got.value.value ?? null) === null ? { value: { ...got.value, value: held } } : got) as never
+  })
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  return world
+}
+
+test('a background job counts in a session that was taken up again after its end and then reloaded (#2838)', async ($, on) => {
+  const world = await takenUp($, on, endedMirror())
+  await $.turn.start({ text: 'Go on', turnId: 't1' })
+  await launchBackground($, 'job-1')
+  await endTurn($, 't1')
+  expect(world.shared?.[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['job-1'] })
+  expect(blockOf(world)).toContain('state=working')
+})
+
+// Background subagents, as the host tells of them: the start's answer names the subagent, and its own run ends with a turn.complete
+// that carries only that name. The prompt is the name here. A start in `held` is answered once its promise is.
+const subagents = (on: On) => {
+  const held = new Map<string, Promise<void>>()
+  on('agent.spawn', async ($, e) => {
+    await held.get(e.tool_use_id ?? '')
+    return { model: 'synthetic', agentId: e.prompt }
+  })
+  return held
+}
+const spawn = ($: Engine, agent: string, id: string, more: object = {}) => $.agent.spawn({ prompt: agent, background: true, tool_use_id: id, ...more } as never)
+const agentStarts = ($: Engine, agent: string) => $.turn.start({ text: 'Check the build', turnId: `${agent}-run`, agentId: agent })
+const agentEnds = ($: Engine, agent: string, reason: 'answer' | 'aborted' | 'error' = 'answer') =>
+  $.turn.complete({ answer: 'Checked.', durationMs: 1, isAborted: reason === 'aborted', turnId: `${agent}-run`, reason, agentId: agent })
+
+test('a background subagent that ends while a turn runs is taken off with no notice and the card waits on the person (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  await spawn($, 'agent-b', 'call-b')
+  await agentEnds($, 'agent-a')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-b'] })
+  expect(blockOf(world)).toContain('state=working')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await agentEnds($, 'agent-b')
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a background subagent that ends while the session is idle is taken off (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, soon, letGo } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(blockOf(world)).toContain('state=working')
+  await agentEnds($, 'agent-a')
+  await letGo()
+  expect(mirror()).toMatchObject(NO_JOBS)
+  // Its report starts a turn, and no notice names the call.
+  await $.prompt.submit({ text: '<agent-message from="agent-a">Checked.</agent-message>', origin: { kind: 'peer' }, wait: false } as never)
+  expect(await soon($.turn.start({ text: '<agent-message from="agent-a">Checked.</agent-message>', turnId: 't2' }))).toBe(true)
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a notice after a subagent has ended takes nothing more off and hides no later job (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  await launchBackground($, 'command-b')
+  await launchBackground($, '')
+  await agentEnds($, 'agent-a')
+  await hearEnd($, 'call-a', 't1')
+  await launchBackground($, '')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 3, backgroundJobIds: ['command-b'] })
+  // The same notice once more, now as the start of a turn.
+  await hearEnd($, 'call-a')
+  expect(await soon($.turn.start({ text: ended('call-a'), turnId: 't2' }))).toBe(true)
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 3, backgroundJobIds: ['command-b'] })
+})
+
+test('a stopped subagent and one whose run fails are taken off once (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  for (const one of ['a', 'b', 'c']) await spawn($, `agent-${one}`, `call-${one}`)
+  await agentEnds($, 'agent-a', 'aborted')
+  await agentEnds($, 'agent-b', 'error')
+  await agentEnds($, 'agent-b', 'error')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-c'] })
+  // The notice of the stopped one comes after that, and changes nothing.
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await hearEnd($, 'call-a', 't2')
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-c'] })
+})
+
+test('a subagent that ends before its start is answered is not left counted (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  let answer!: () => void
+  held.set('call-a', new Promise<void>(resolve => { answer = resolve }))
+  const starting = spawn($, 'agent-a', 'call-a')
+  await agentStarts($, 'agent-a')
+  await agentEnds($, 'agent-a')
+  answer()
+  await starting
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror().backgroundJobs ?? 0).toBe(0)
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await hearEnd($, 'call-a', 't2')
+  await launchBackground($, '')
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: [] })
+})
+
+test('a finished subagent that runs again is counted again and taken off at its end (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-1')
+  await agentEnds($, 'agent-a')
+  await agentStarts($, 'agent-a')
+  await spawn($, 'agent-a', 'call-2')
+  await hearEnd($, 'call-1', 't1')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-2'] })
+  expect(blockOf(world)).toContain('state=working')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await agentEnds($, 'agent-a')
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(blockOf(world)).toContain('state=waiting')
+})
+
+test('a subagent that is started again while it still counts is counted once (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-1')
+  await spawn($, 'agent-a', 'call-2')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-2'] })
+  await agentEnds($, 'agent-a')
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  expect(await soon(endTurn($, 't2', 'Done.'))).toBe(true)
+  expect(mirror()).toMatchObject(NO_JOBS)
+})
+
+test('an earlier run that ended while another start was open takes no later job off (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  let answer!: () => void
+  held.set('call-a', new Promise<void>(resolve => { answer = resolve }))
+  const starting = spawn($, 'agent-a', 'call-a')
+  // It ran in the foreground, and runs again in the background while that other start is still open.
+  await spawn($, 'front', 'call-front', { background: false })
+  await agentEnds($, 'front')
+  await spawn($, 'front', 'call-again')
+  answer()
+  await starting
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 2, backgroundJobIds: ['call-again', 'call-a'] })
+})
+
+test('a start left open by an ended session takes no job off the next one (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  let answer!: () => void
+  held.set('call-old', new Promise<void>(resolve => { answer = resolve }))
+  const late = spawn($, 'agent-old', 'call-old')
+  expect(await soon($.session.end({ reason: 'resume', sessionId: SESSION, resume: { id: SESSION } as never }))).toBe(true)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await agentEnds($, 'agent-a')
+  await spawn($, 'agent-a', 'call-a')
+  answer()
+  await late
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-a'] })
+})
+
+test('a session that ends right after its last subagent does not stay working on the board (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, clock, soon } = await heldSaves($, on, () => false, { hasList: false })
+  await spawn($, 'agent-a', 'call-a')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  for (let pass = 0; pass < 20 && !blockOf(world).includes('state=working'); pass += 1) {
+    await clock.advance(100)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  expect(blockOf(world)).toContain('state=working')
+  await agentEnds($, 'agent-a')
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  // Its only step was the line about the subagent.
+  expect(blockOf(world)).not.toContain('auto session=')
+})
+
+test('a first summary that comes after the session has ended does not open it again when its subagent was done (#2840)', async ($, on) => {
+  subagents(on)
+  const { world, mirror, letGo, soon, clock } = await heldSaves($, on, () => false, { hasList: false })
+  await spawn($, 'agent-a', 'call-a')
+  let answer!: () => void
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise(release => { answer = release }) }
+  })
+  world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Run the tests\nDONE: Started them\nNEXT: Write the tests' : undefined
+  expect(await soon(endTurn($, 't1', 'Started.'))).toBe(true)
+  await clock.advance(10)
+  await reached
+  await agentEnds($, 'agent-a')
+  await clock.advance(10)
+  expect(mirror()).toMatchObject(NO_JOBS)
+  expect(await soon($.session.end({ sessionId: SESSION, reason: 'other' }))).toBe(true)
+  answer()
+  await letGo()
+  expect(mirror()).toMatchObject({ state: 'ended', ...NO_JOBS })
+  expect(blockOf(world)).toContain('state=ended')
+  expect(blockOf(world)).toContain('- [ ] Write the tests')
+})
+
+test('the end of a subagent that is not counted takes no job off, now or later (#2840)', async ($, on) => {
+  const held = subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await launchBackground($, 'command-b')
+  await launchBackground($, '')
+  let answer!: () => void
+  held.set('call-a', new Promise<void>(resolve => { answer = resolve }))
+  const starting = spawn($, 'agent-a', 'call-a')
+  const others = { front: { background: false }, mate: { isTeammate: true }, flow: { workflow: { name: 'check' } }, inner: { parentAgentId: 'agent-a' } }
+  for (const [agent, more] of Object.entries(others)) {
+    await spawn($, agent, `call-${agent}`, more)
+    await agentEnds($, agent)
+  }
+  answer()
+  await starting
+  // One of them runs again, this time in the background.
+  await spawn($, 'front', 'call-again')
+  expect(await soon(endTurn($, 't1'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 4, backgroundJobIds: ['command-b', 'call-a', 'call-again'] })
+})
+
+test('a subagent of an ended session that ends later changes nothing (#2840)', async ($, on) => {
+  subagents(on)
+  const { mirror, soon } = await heldSaves($, on, () => false)
+  await spawn($, 'agent-a', 'call-a')
+  expect(await soon($.session.end({ reason: 'resume', sessionId: SESSION, resume: { id: SESSION } as never }))).toBe(true)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'Go on', turnId: 't2' })
+  await launchBackground($, 'call-a')
+  await agentEnds($, 'agent-a')
+  expect(await soon(endTurn($, 't2'))).toBe(true)
+  expect(mirror()).toMatchObject({ backgroundJobs: 1, backgroundJobIds: ['call-a'] })
 })
 
 test('a question asked in a later turn while a background job runs still waits on you', async ($, on) => {
@@ -2883,8 +3640,9 @@ test('a background job that finishes inside the turn that started it leaves the 
   await launchBackground($, 'toolu_late')
   await $.prompt.submit({ text: notice.replace('toolu_early', 'toolu_late'), origin: { kind: 'task-notification' }, turnId: 't1', wait: false })
   await Promise.all([launchBackground($, 'toolu_parallel_a'), launchBackground($, 'toolu_parallel_b')])
-  // Tool results return before their mirror writes; notices drain those writes in order.
+  // Tool results and notices return before their mirror writes.
   await Promise.all(['toolu_parallel_a', 'toolu_parallel_b'].map(id => $.prompt.submit({ text: notice.replace('toolu_early', id), origin: { kind: 'task-notification' }, turnId: 't1', wait: false })))
+  await clock.advance(10)
   expect(shared[`mirror:${SESSION}`]).toMatchObject({ backgroundJobs: 0, backgroundJobIds: [], backgroundReleases: [] })
   await $.turn.complete({ answer: 'The tests ended.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(10)
@@ -5349,7 +6107,6 @@ const finishedTask = async ($: Engine, on: On, at?: number, store: Record<string
   await start($, 'Synthetic request')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Write the report', description: '' })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
-  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(1000)
   return { world, clock, title: /^### (.+)$/m.exec(world.files.get(FILE) ?? '')?.[1] ?? '' }
 }
@@ -5487,7 +6244,6 @@ test('#2548: an archived task shows on the board again when its session writes i
   const { world, clock, title } = await finishedTask($, on)
   await archiveRow($, world, title)
   await clock.advance(2000)
-  await $.turn.start({ text: 'Reopen report', turnId: 't2' })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' })
 
   expect(world.files.get(FILE)).toContain('- [~] Write the report')

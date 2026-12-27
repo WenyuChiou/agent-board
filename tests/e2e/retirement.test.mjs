@@ -45,16 +45,17 @@ const measure = world => {
 // On a busy machine a reporter can give up at its own time limit before it writes its file, and
 // exits 0 without having cleaned up (the host-timeout problem #241 describes). The next turn of
 // the agent would run it again, so this does too, up to three times.
-// A busy Windows runner can also leave PowerShell slow to exit after it wrote its turn file
-// (the #799 shape: the answer is written but the process has not exited when the driver's 20 s
-// limit runs out), so a driver timeout is not proof the turn was lost: the file below says
-// whether it was written. A timeout with no new file still fails — the reporter did not finish
-// in its budget, and no longer wait is the fix for that (R6).
+// A Windows runner can also stand still after PowerShell saved its turn file, until the driver stops
+// it after 20 s (#799). Such a run may not have cleaned up yet (#2239): that is left to the agent's
+// next turn end, as it is for a person, so this runs one. A driver timeout with no new file still
+// fails: the reporter did not finish in its budget, and no longer wait is the fix for that (R6).
+// Returns how many runs saved a turn file and were stopped: each leaves one file more in the inbox.
 const reportTurn = async (world, session) => {
   const payload = JSON.stringify({ session_id: session, cwd: world.root, last_assistant_message: 'Synced the list.' })
-  const before = new Set(readdirSync(world.inbox))
-  const wroteTurn = () => readdirSync(world.inbox).some(name => !before.has(name) && name.endsWith('.json'))
+  let stopped = 0
   for (let attempt = 1; attempt <= 3; attempt++) {
+    const before = new Set(readdirSync(world.inbox))
+    const wroteTurn = () => readdirSync(world.inbox).some(name => !before.has(name) && name.endsWith('.json'))
     let result
     try {
       result = process.platform === 'win32'
@@ -62,12 +63,13 @@ const reportTurn = async (world, session) => {
         : await runProcess('/bin/sh', [world.write('progress-report.sh', reporterSh(join(world.claudeDir, 'progress-inbox'))), 'hermes', 'turn'], { env: world.env, cwd: world.root, input: payload })
     } catch (error) {
       if (!(error instanceof Error) || !error.message.startsWith('Driver timed out after ') || !wroteTurn()) throw error
-      return
+      stopped++
+      continue
     }
     assert.equal(result.status, 0, result.stderr || result.stdout)
-    if (wroteTurn()) return
+    if (wroteTurn()) return stopped
   }
-  assert.fail('The reporter wrote no turn file in three tries')
+  assert.fail(`No reporter run saved its turn file and ended by itself in three tries; ${stopped} saved it and were stopped`)
 }
 
 // Alone on Windows this takes 7 to 8 s warm and 15 s on a cold first run while other tests ran
@@ -81,6 +83,7 @@ test('Retirement: after 30 simulated days of daily churn, progress.md and the in
     const samples = []
     // The questions that were open while the person looked, by day: the board records those.
     const looked = []
+    let inboxCap = RETIREMENT_INBOX_FILES
     for (let day = 0; day < RETIREMENT_DAYS; day++) {
       const label = two(day)
       // Four sessions ask a question and finish. Two start work that stays stopped.
@@ -115,9 +118,9 @@ test('Retirement: after 30 simulated days of daily churn, progress.md and the in
       turn(world, 'gemini', { session: `gemini-${label}`, project: 'docs-site', text: `Reviewed notes ${label}.` }, { at: Date.now() })
       // The reporter runs at the end of every tenth day, as the next turn of any agent would.
       if (day % 10 === 9) {
-        await reportTurn(world, `hermes-${label}`)
+        inboxCap = RETIREMENT_INBOX_FILES + await reportTurn(world, `hermes-${label}`)
         const { turns, others } = inboxOf(world)
-        assert.ok(turns <= RETIREMENT_INBOX_FILES, `day ${day}: ${turns} inbox files after a reporter run, cap ${RETIREMENT_INBOX_FILES}`)
+        assert.ok(turns <= inboxCap, `day ${day}: ${turns} inbox files after a reporter run, cap ${inboxCap}`)
         assert.deepEqual(others, ['dropped.log'], `day ${day}: non-turn inbox files after a reporter run: ${others.join(', ')}`)
       }
       world.jump('1d')
@@ -138,7 +141,7 @@ test('Retirement: after 30 simulated days of daily churn, progress.md and the in
       assert.ok(sample.progress <= RETIREMENT_PROGRESS_BYTES, `day ${sample.day}: progress.md is ${sample.progress} bytes, cap ${RETIREMENT_PROGRESS_BYTES}`)
     }
     const last = samples.at(-1)
-    assert.ok(last.inbox <= RETIREMENT_INBOX_FILES, `${last.inbox} inbox files after ${RETIREMENT_DAYS} days, cap ${RETIREMENT_INBOX_FILES}`)
+    assert.ok(last.inbox <= inboxCap, `${last.inbox} inbox files after ${RETIREMENT_DAYS} days, cap ${inboxCap}`)
     assert.deepEqual(last.others, ['dropped.log'], `non-turn inbox files after ${RETIREMENT_DAYS} days: ${last.others.join(', ')}`)
     // FORMAT.md (Versioning, full-source evidence) says never to age-prune the question evidence:
     // the ledger and its capture files. So after 30 days the ledger holds exactly the questions

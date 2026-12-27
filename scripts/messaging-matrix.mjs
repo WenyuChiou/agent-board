@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { isNote, isRoute, routeLine, routeRecord, SURFACE_IDS } from '../hooks/messaging.ts'
+import { isNote, isRoute, ROUTE_LINES, routeLine, routeRecord, SURFACE_IDS } from '../hooks/messaging.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const start = '<!-- messaging-matrix:start -->'
@@ -25,6 +25,41 @@ const targets = [
   ['Gemini', ['Web']],
   ['dot / Web Chats', ['dot', 'Claude.ai', 'ChatGPT', 'DeepSeek Web', 'Grok Web']],
 ]
+
+// The first table is for the person who uses the agents: one row for each thing they open, named as they would name it (#852).
+// `closed` names the surfaces that answer after the window is gone; `isAfterQuit` is a program that takes an answer only once it is quit.
+// `failed` is the issue of a release's live run that a sent answer did not pass while the program was open: a cell promises nothing
+// there, whatever an older note showed. It goes when a live run of a later release passes, together with the README's words.
+// `isAtTurnEnd`: its hook at the end of a turn mostly hands over what was sent during the turn, before any next message.
+// `live`: a live run that no receiver names as its surface's evidence.
+const people = [
+  { opens: 'Claude Code in a terminal', host: 'Claude Code', surfaces: ['CLI'] },
+  { opens: 'Claude desktop app, Code tab', host: 'Claude Code', surfaces: ['Desktop Code'], failed: { release: '0.26.0', issue: 1842 } },
+  { opens: 'Claude desktop app, a chat', host: 'Claude Desktop', surfaces: ['Chat'] },
+  { opens: 'Codex in a terminal', host: 'Codex', surfaces: ['Daemon', 'CLI'], closed: ['CLI, window closed'], note: 'after a short wait when Codex\'s background service runs the session (seconds with a Codex window open, up to 10 minutes without), and with your next message when it does not. After you closed the window or left with `/exit`, only a session that this service ran takes an answer.' },
+  { opens: 'Codex desktop app', host: 'Codex', surfaces: ['Desktop App'], isAfterQuit: true, failed: { release: '0.26.0', issue: 1840 }, note: 'its card can say that your answer waits, for up to 30 minutes, until you quit the app. That is what failed in 0.26.0, so copy the answer. Closing the app\'s window does not quit it. After you quit it, a conversation that the board shows as ended takes no answer. After 0.26.0, on Windows, the question can wait for your answer while its card shows on the board page ([how](#codex-app-same-turn-answers)).' },
+  { opens: 'Antigravity desktop app', host: 'Antigravity', surfaces: ['2.0 Desktop App', 'IDE'], note: 'its "Antigravity IDE" entry is not a second program: on the Windows computer [checked on 2026-11-03](validation/2026-11-03-parity-0.24.2.md) both Start-menu entries open the same app.', failed: { release: '0.26.0', issue: 1838 } },
+  { opens: 'Antigravity in a terminal (`agy`)', host: 'Antigravity', surfaces: ['agy TUI'], isAtTurnEnd: true, live: ['docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md'], note: 'at once while `agy` keeps the turn that asked open: up to four hours while the board runs, until you send a message of your own there. After that, with your next message. An answer sent while it works goes in as that turn ends, or with your next message when the turn did not end by itself, for example because you stopped it.' },
+  { opens: 'OpenCode in a terminal', host: 'OpenCode', surfaces: ['CLI TUI'] },
+  { opens: 'OpenCode desktop app or web page', host: 'OpenCode', surfaces: ['Desktop App', 'Web UI'], note: 'its plugin reports it as the terminal, so the board treats it the same.' },
+  { opens: 'Cursor', host: 'Cursor', surfaces: ['IDE (Composer)'] },
+  { opens: 'Cursor in a terminal (`cursor-agent`)', host: 'Cursor', surfaces: ['cursor-agent CLI'] },
+  { opens: 'Grok Build in a terminal', host: 'Grok Build', surfaces: ['CLI'] },
+  { opens: 'Muse Code in a terminal', host: 'Muse Code', surfaces: ['CLI'] },
+  { opens: 'Hermes Agent in a terminal or a chat app', host: 'Hermes Agent', surfaces: ['CLI', 'Chat Gateway'] },
+  { opens: 'OpenClaw in a terminal', host: 'OpenClaw', surfaces: ['CLI'] },
+  { opens: 'OpenClaw\'s web pages and desktop app', host: 'OpenClaw', surfaces: ['Gateway', 'WebChat', 'Desktop Control UI'] },
+  { opens: 'DeepSeek Harness web page', host: 'DeepSeek Harness', surfaces: ['Web'] },
+  { opens: 'DeepSeek Harness in a terminal or its desktop app', host: 'DeepSeek Harness', surfaces: ['TUI', 'Cordis CLI', 'Desktop'] },
+  { opens: 'Gemini in a browser', host: 'Gemini', surfaces: ['Web'] },
+  { opens: 'dot, Claude.ai, ChatGPT, DeepSeek or Grok in a browser', host: 'dot / Web Chats', surfaces: ['dot', 'Claude.ai', 'ChatGPT', 'DeepSeek Web', 'Grok Web'] },
+]
+// Ways of delivering in which a program starts and owns the agent. Nobody opens them, so the first table only names them.
+const programs = [['Antigravity', 'Exclusive-owner Stream CLI (stdin)'], ['Codex', 'Exclusive-owner app-server'], ['Codex', 'Existing-owner proxy (active turn only)']]
+const arrives = {
+  now: 'At once', afterWait: 'After a short wait', stepEnd: 'When the step it is on ends', nextTurn: 'With your next message to it',
+  chatOpen: 'When you open that chat again', reopen: 'The board continues the conversation in the background', none: 'Copy it yourself',
+}
 
 const words = {
   en: {
@@ -135,7 +170,7 @@ export const receiverRows = (records, directory = root) => records.flatMap(recor
 }))
 
 const cell = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('|', '&#124;').replaceAll('[', '&#91;').replaceAll(']', '&#93;')
-const link = (path, file) => `[${cell(path)}](${file.startsWith('docs/') ? '../' : ''}${path.split('/').map(encodeURIComponent).join('/')})`
+const link = (path, file, text = cell(path)) => `[${text}](${file.startsWith('docs/') ? '../' : ''}${path.split('/').map(encodeURIComponent).join('/')})`
 
 // A route's line, and the note that showed it live when the file is there.
 // A route recorded for some surfaces only shows its note on those rows, and a surface's own note on that route
@@ -147,6 +182,43 @@ const routeCell = (route, file, directory, s, surface) => {
   return `${line} · ${hasEarlierRun(directory, note) ? link(note, file) : s.noRecord}`
 }
 
+// When an answer reaches a person's row in one state: only the routes that the board offers, those with a live note.
+const arrival = (rows, state, isAtTurnEnd = false) => {
+  const lines = new Set(rows.flatMap(row => {
+    const route = row.routes?.[state]
+    return route && route.surfaces.includes(row.surfaceId) && isNote(routeRecord(route, row.surfaceId)) ? [routeLine(route, row.surfaceId)] : []
+  }))
+  const said = ROUTE_LINES.filter(line => line !== 'none' && lines.has(line)).map(line => state === 'idle' && line === 'stepEnd' ? 'As it ends the reply that asked you' : arrives[line])
+  if (isAtTurnEnd && said.length) said.unshift('As its turn ends')
+  return said.length ? said.map((one, at) => at ? one[0].toLowerCase() + one.slice(1) : one).join(', or ') : arrives.none
+}
+
+const peopleTable = (rows, file) => {
+  const isNamed = row => [...people.flatMap(one => [...one.surfaces, ...one.closed ?? []].map(surface => [one.host, surface])), ...programs].some(([host, surface]) => host === row.host && surface === row.surface)
+  // A surface that no entry names still gets a row, so a new receiver is never missing here.
+  const others = rows.filter(row => !isNamed(row)).map(row => ({ opens: cell(`${row.host}: ${row.surface}`), host: row.host, surfaces: [row.surface] }))
+  const shown = [...people, ...others.filter((one, at) => others.findIndex(other => other.opens === one.opens) === at)]
+  const of = (host, surfaces) => rows.filter(row => row.host === host && surfaces.includes(row.surface))
+  return [
+    'When an answer that you give on the board reaches the agent, for each thing you open. "Copy it yourself" means: copy your answer from the card and paste it there. Where a live run of the current release failed, the card can still offer **Send**: copy the answer all the same. The [README](../README.md#supported-agents) says how to open the board in the main agents.', '',
+    '| You open | It waits for your answer | It is working | You closed it | Tried live |',
+    '| --- | --- | --- | --- | --- |',
+    ...shown.map(one => {
+      const open = of(one.host, one.surfaces), closed = of(one.host, one.closed ?? [])
+      const live = [...new Set([...[...open, ...closed].flatMap(row => row.evidence ?? []), ...one.live ?? []])].sort()
+      const failed = one.failed && `${arrives.none}: [it failed in ${one.failed.release}](https://github.com/WenyuChiou/agent-board/issues/${one.failed.issue})`
+      return '| ' + [
+        one.opens, failed ?? (one.isAfterQuit ? 'After you quit it' : arrival(open, 'idle')), failed ?? arrival(open, 'working', one.isAtTurnEnd),
+        arrival(one.isAfterQuit ? open : [...open, ...closed], one.isAfterQuit ? 'idle' : 'ended'),
+        live.map(path => link(path, file, /\d{4}-\d{2}-\d{2}/.exec(path)[0])).join(', ') || 'Not yet',
+      ].join(' | ') + ' |'
+    }), '',
+    ...people.flatMap(one => one.note ? [`- **${one.opens}**: ${one.note}`] : []),
+    '- A program can also start Codex or `agy` itself and pass messages to it. Nobody opens such a session, so it has no row here; the next table lists it.', '',
+    '### Every receiver, for contributors', '',
+  ]
+}
+
 export const renderMatrix = (records, file, directory = root) => {
   const s = words[file.includes('.zh-CN.') ? 'zh-CN' : file.includes('.zh-TW.') ? 'zh-TW' : 'en']
   const rows = receiverRows(records, directory)
@@ -155,7 +227,7 @@ export const renderMatrix = (records, file, directory = root) => {
   }
   rows.sort((a, b) => a.host.localeCompare(b.host, 'en') || a.surface.localeCompare(b.surface, 'en') || String(a.source).localeCompare(String(b.source), 'en'))
   return [
-    start, '', s.intro, '',
+    start, '', ...s === words.en ? peopleTable(rows, file) : [], s.intro, '',
     '| ' + s.headers.join(' | ') + ' |',
     '| ' + s.headers.map(() => '---').join(' | ') + ' |',
     ...rows.map(row => '| ' + [
