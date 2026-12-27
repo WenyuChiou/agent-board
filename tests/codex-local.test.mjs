@@ -16295,19 +16295,21 @@ test('antigravity: setup-agent keeps the content and order of third-party hooks 
 
 // An agy hook has three seconds, two of them for the board script. One that needs longer on a slow runner queues its event for the
 // next hook, as it should (#2858). Fires one hook: `isLate` says that this happened, and only a hook that really took its two seconds
-// may do so.
-const fireAgy = async (f, command, payload) => {
-  const queued = () => hookLog(f).split(/\r?\n/).filter(line => / antigravity REPORTER_QUEUED$/.test(line)).length
-  const before = queued(), started = performance.now()
+// may do so. No recovery helper starts meanwhile, so nothing but the hook itself writes to the log.
+const lateLines = f => hookLog(f).split(/\r?\n/).filter(line => / antigravity REPORTER_QUEUED$/.test(line)).length
+const fireAgy = async (f, progress, command, payload) => {
+  holdAutomaticRecovery({ ...f, progress })
+  const before = lateLines(f), started = performance.now()
   const result = await fireCommand(f, command, JSON.stringify(payload))
-  const isLate = queued() > before
+  const isLate = lateLines(f) > before
   if (isLate) assert.ok(performance.now() - started > 1950, `the hook queued its event before its time was up: ${hookLog(f)}`)
   return { ...result, isLate }
 }
-// After an agy turn: applies what a late hook left in the queue, then asks that the session's record names each event once and in
-// order, and that the log is empty. After a late hook the log may name it, and a recovery helper that left work for the next one
-// (what starts and ends that helper has tests of its own).
-const settleAgyHooks = (f, progress, script, conversationId, events, isLate) => {
+// After an agy turn with `late` late hooks: the log names those and nothing else, and only then may an event still wait in the queue.
+// Applies what waits, then asks that the session's record names each event once and in order.
+const settleAgyHooks = (f, progress, script, conversationId, events, late) => {
+  assert.deepEqual([lateLines(f), hookLog(f).split(/\r?\n/).filter(Boolean).length], [late, late], hookLog(f))
+  if (late === 0) assert.deepEqual(pendingFiles(f), [])
   if (pendingFiles(f).length > 0) {
     const pass = spawnSync(process.execPath, [script, '--home', f.home, '--data-dir', f.root, '--progress-file', progress, '--recover-hooks'], { env: { ...f.env, ...noPassLimit(f) }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
     assert.equal(pass.status, 0, hookFailure(pass))
@@ -16315,8 +16317,6 @@ const settleAgyHooks = (f, progress, script, conversationId, events, isLate) => 
   assert.deepEqual(pendingFiles(f), [])
   const record = join(f.root, 'sessions', createHash('sha256').update(`antigravity:${conversationId}`).digest('hex') + '.json')
   assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).activity.map(one => one.event), events)
-  if (!isLate) return assert.equal(hookLog(f), '')
-  assert.deepEqual(hookLog(f).split(/\r?\n/).filter(line => line !== '' && !/ antigravity (?:REPORTER_QUEUED|HOOK_RECOVERY_NEEDED)$/.test(line)), [])
 }
 
 test('Antigravity reports its own waiting question with the command bound by native hooks', async () => {
@@ -16334,7 +16334,7 @@ test('Antigravity reports its own waiting question with the command bound by nat
     const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))[connector === 'connect' ? 'agent-board' : 'agent-board-local']
     const conversationId = 'synthetic-agy-question-session'
     const payload = { conversationId, session_id: 'synthetic-foreign-session', invocationNum: 0, transcriptPath: 'PRIVATE_TRANSCRIPT_DO_NOT_OPEN', prompt: 'PRIVATE_PROMPT', toolCall: { args: 'PRIVATE_TOOL' } }
-    const fire = event => fireAgy(f, hooks[event][0].command, payload)
+    const fire = event => fireAgy(f, progress, hooks[event][0].command, payload)
     const started = await fire('SessionStart')
     assert.equal(started.status, 0, hookFailure(started))
     const context = nativeReportContext(started, `${connector} ${lang}`, () => hookLog(f))
@@ -16355,16 +16355,16 @@ test('Antigravity reports its own waiting question with the command bound by nat
     assert.equal(report.status, 0, hookFailure(report))
     const block = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex').slice(0, 8)
     assert.equal(JSON.parse(report.stdout).block, block)
-    let isLate = later.isLate
+    let late = Number(later.isLate)
     for (const event of ['PostInvocation', 'Stop']) {
       const result = await fire(event)
       assert.equal(result.status, 0, hookFailure(result))
       assert.deepEqual(JSON.parse(result.stdout), {})
-      isLate ||= result.isLate
+      late += Number(result.isLate)
     }
     // Setup installs its script in the data folder, the connector beside the progress file. The second PreInvocation says nothing
     // new, so the record keeps one.
-    settleAgyHooks(f, progress, connector === 'setup' ? f.script : join(dirname(progress), 'agent-board.mjs'), conversationId, ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'], isLate)
+    settleAgyHooks(f, progress, connector === 'setup' ? f.script : join(dirname(progress), 'agent-board.mjs'), conversationId, ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'], late)
     const text = readFileSync(progress, 'utf8')
     const own = text.match(new RegExp(`<!-- auto session=${block} [^\\n]*-->[\\s\\S]*?<!-- /auto session=${block} -->`))?.[0]
     assert.ok(own, text)
@@ -16382,16 +16382,16 @@ test('antigravity: one synthetic agy turn reaches the board through the connecte
   legacyConnect(f, progress)
   const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))['agent-board']
   const conversationId = 'synthetic-agy-turn'
-  let isLate = false
+  let late = 0
   for (const [event, [hook]] of Object.entries(hooks)) {
-    const result = await fireAgy(f, hook.command, { conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' })
+    const result = await fireAgy(f, progress, hook.command, { conversationId, workspacePaths: ['PRIVATE_WORKSPACE'], prompt: 'PRIVATE_PROMPT' })
     assert.equal(result.status, 0, `${event} ${hookFailure(result)}`)
-    isLate ||= result.isLate
+    late += Number(result.isLate)
     // A start hook that ran late answers nothing, and agy goes on without the board's words.
     if (event === 'SessionStart' && !result.isLate) assert.equal(typeof JSON.parse(result.stdout).injectSteps?.[0]?.systemMessage?.systemMessage, 'string')
     else assert.equal(result.stdout.trim(), '{}', event)
   }
-  settleAgyHooks(f, progress, join(dirname(progress), 'agent-board.mjs'), conversationId, Object.keys(hooks), isLate)
+  settleAgyHooks(f, progress, join(dirname(progress), 'agent-board.mjs'), conversationId, Object.keys(hooks), late)
   const text = readFileSync(progress, 'utf8')
   const marker = text.split(/\r?\n/).find(line => line.includes('agent=antigravity'))
   assert.ok(marker, text)
