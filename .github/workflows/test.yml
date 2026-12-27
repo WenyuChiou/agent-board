@@ -237,7 +237,7 @@ jobs:
         include: ${{ fromJSON(needs.impact.outputs.messaging_matrix) }}
     runs-on: ${{ matrix.os }}
     # Split board and messaging so Windows keeps its existing ten-minute budget; messaging is split
-    # in two on Ubuntu and in three on Windows (#1445).
+    # in three on both (#1445, #1912).
     # A Windows messaging job has two minutes more, one for each of the sampler's two steps, so they never take time its tests had (#1249).
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 12 || 10 }}
     steps:
