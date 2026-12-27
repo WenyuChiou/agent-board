@@ -867,9 +867,13 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
 }
 
-// What a press reads back, without the receiver's nonce. A message to a closed Codex terminal session says so, as the board's
-// snapshot does, so the note reads the background turn's words (#2037), also for a second answer that is refused (#2489).
-const pressReceipt = (message: Message) => ({ ...shownMessage(message), ...(message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) })
+// What a press reads back, without the receiver's nonce. A message the board runs in a closed Codex session says so, for the app and
+// the terminal, as the board's snapshot does: the note then reads as the card (#2037), also for a refused second answer (#2489).
+const pressReceipt = (message: Message) => ({
+  ...shownMessage(message),
+  ...(message.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}),
+  ...(message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}),
+})
 
 // The server's startup boundary retains the message alone, so preserve a safe errno there.
 export const createMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {

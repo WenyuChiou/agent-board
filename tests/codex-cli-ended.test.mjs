@@ -1237,13 +1237,16 @@ test('codex-cli-ended: a second page that answers the same question reads the st
   let late = 0
   const now = Date.now
   t.mock.method(Date, 'now', () => now() + late)
-  for (const [lang, s] of LANGUAGES) await withWorld(async world => {
+  // The board runs a turn in a session that is closed in the Codex terminal, and in one that the Codex app has let go of.
+  const APP = SURFACE_IDS.codexApp, { idle } = ROUTES[0].routes
+  const routes = [{ ...ROUTES[0], routes: { ...ROUTES[0].routes, idle: { ...idle, surfaces: [...idle.surfaces, APP], surfaceLines: { ...idle.surfaceLines, [APP]: 'reopen' } } } }]
+  for (const [lang, s] of LANGUAGES) for (const [surface, waits] of [[CLI, s.statusWhenBackground], [APP, s.statusWhenReopen]]) await withWorld(async world => {
     late = 0
     world.row(THREAD, 'waiting', { steps: '- [?] Teal or blue?' })
     world.history(THREAD)
     const board = await new Promise((resolve, reject) => {
       startServer({
-        port: 0, messagesDirectory: join(world.dir, 'messages'), routes: ROUTES, s, ping: {}, idleMs: 0, view: () => observedView(world, s),
+        port: 0, messagesDirectory: join(world.dir, 'messages'), routes, s, ping: {}, idleMs: 0, view: () => observedView(world, s),
         pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000, paste: () => ({ isAdded: false, note: '' }), failure: () => null,
         onReady: url => { resolve(new URL(url)); return true }, onStop: () => reject(new Error('stopped before ready')),
       })
@@ -1259,25 +1262,24 @@ test('codex-cli-ended: a second page that answers the same question reads the st
         assert.equal(status, 200, `${action}: ${JSON.stringify(json)}`)
         return json
       }
-      const { id: connection, secret } = await asReceiver('register', { agent: 'codex', session: THREAD, surface: CLI, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })
+      const { id: connection, secret } = await asReceiver('register', { agent: 'codex', session: THREAD, surface, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })
       const askOf = async () => (await call('/api/board')).json.model.asks[0]
       const ask = await askOf()
       const press = async id => {
         const { status, json } = await call('/api/act', { key: ask.key, type: 'message', id, text: 'Teal', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
         return { status, note: json.note, id: json.receipt?.id }
       }
-      const refused = async () => ({ status: 409, note: s.statusAnswerOpen((await askOf()).receipt.shown.line), id: 'AB-END-FIRST' })
       const first = await press('AB-END-FIRST')
       assert.equal(first.status, 200)
-      assert.ok(first.note.includes(s.statusWhenBackground), first.note)
-      assert.deepEqual(await press('AB-END-SECOND'), { status: 409, note: s.statusAnswerOpen(first.note), id: 'AB-END-FIRST' }, `${lang}: queued`)
+      assert.ok(first.note.includes(waits), first.note)
+      assert.deepEqual(await press('AB-END-SECOND'), { status: 409, note: s.statusAnswerOpen(first.note), id: 'AB-END-FIRST' }, `${lang}, ${surface}: queued`)
       const { messages: [{ id, nonce }] } = await asReceiver('poll', { connection, secret, turn: 'session', receive: true })
       await asReceiver('receipt', { connection, secret, id, nonce, status: 'starting' })
       // The resumed turn goes on and its receiver keeps polling: the card says that it runs, and so does the refusal.
       for (late = 10_000; late < 40_000; late += 10_000) await asReceiver('poll', { connection, secret, turn: 'session', receive: false })
-      const running = await refused()
-      assert.ok(running.note.includes(s.statusResumeRunning), running.note)
-      assert.deepEqual(await press('AB-END-THIRD'), running, `${lang}: running`)
+      const { state, line } = (await askOf()).receipt.shown
+      assert.equal(state, 'delivered', line)
+      assert.deepEqual(await press('AB-END-THIRD'), { status: 409, note: s.statusAnswerOpen(line), id: 'AB-END-FIRST' }, `${lang}, ${surface}: running`)
     } finally { await call('/api/close', {}) }
   })
 })
