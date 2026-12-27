@@ -23572,19 +23572,36 @@ test('setup names a progress file that is a link to nothing and writes nothing (
   const notes = join(f.home, 'synthetic notes'), board = join(notes, 'progress.md'), gone = join(f.home, 'synthetic gone')
   mkdirSync(notes)
   symlinkSync(gone, board, process.platform === 'win32' ? 'junction' : 'file')
+  const paths = () => readdirSync(f.home, { recursive: true }).sort(), before = paths(), link = readlinkSync(board)
   // A second run is told the same: the way out is the file it names, not another try.
   for (let run = 0; run < 2; run++) {
     const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
     assert.notEqual(result.status, 0, result.stdout)
     assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
     assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stdout + result.stderr)
-    assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
-    assert.equal(existsSync(gone), false)
-    assert.equal(lstatSync(board).isSymbolicLink(), true)
+    assert.deepEqual(paths(), before)
+    assert.equal(readlinkSync(board), link)
   }
   // With the link out of the way, the same command sets up and makes the file.
   unlinkSync(board)
   const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
   assert.equal(result.status, 0, result.stderr)
   assert.equal(lstatSync(board).isFile(), true)
+}))
+
+test('a progress file that a report makes while setup plans is no conflict (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), preload = join(f.home, 'report-first.cjs')
+  // The first look at the path itself finds the file a report made a moment before.
+  f.save(preload, `const fs = require('node:fs'), look = fs.lstatSync
+fs.lstatSync = (file, ...rest) => {
+  if (file === ${JSON.stringify(board)} && !fs.existsSync(file)) fs.writeFileSync(file, '')
+  return look(file, ...rest)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  f.env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`
+  const result = f.install('--agent', 'codex', '--progress-file', board)
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(result.stdout).conflicts, [])
+  assert.equal(existsSync(board), true)
 }))

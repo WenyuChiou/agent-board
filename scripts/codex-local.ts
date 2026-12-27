@@ -2605,7 +2605,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // For doctor and Settings a missing progress.md is no broken setup: the next report makes it again.
   if (!remove && local?.inspectSetup === undefined && readLocal(progress) === null) {
     // A link to nothing also reads as missing, but setup makes no file in a link's place: it names the link (#1712).
-    if (isTaken(progress)) conflicts.push(progress)
+    const board = take(progress)
+    if (board.kind === 'link' && board.bytes === null && !conflicts.includes(progress)) conflicts.push(progress)
     before.set(progress, NO_PATH)
     changes.push({ file: progress, action: 'create' })
   }
