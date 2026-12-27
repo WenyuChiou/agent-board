@@ -352,11 +352,13 @@ test('open rows of one project say which folder or pull request each is, and a p
       if (width !== 1440) for (const title of ['Translate the pages', 'Print the labels']) {
         const long = page.locator('#board .row').filter({ hasText: title })
         await long.locator('.row-btn').click()
-        const lines = await long.locator('.r-meta').evaluate(meta => ['.r-proj', '.r-place'].map(selector => {
-          const range = document.createRange(); range.selectNodeContents(meta.querySelector(selector))
-          return new Set([...range.getClientRects()].map(one => Math.round(one.top))).size
+        assert.equal(await long.locator('.row-btn').getAttribute('aria-expanded'), 'true', `${where} ${title}: open`)
+        const names = await long.locator('.r-meta').evaluate(meta => ['.r-proj', '.r-place'].map(selector => {
+          const name = meta.querySelector(selector), box = name.getBoundingClientRect(), range = document.createRange(); range.selectNodeContents(name)
+          return { isWhole: box.width > 0 && range.getBoundingClientRect().right <= box.right + 0.01, lines: new Set([...range.getClientRects()].map(one => Math.round(one.top))).size }
         }))
-        assert.ok(lines[0] === 1 && lines[1] <= 2, `${where} ${title}: ${lines.join(' and ')} lines`)
+        assert.ok(names.every(one => one.isWhole), `${where} ${title}: both names are there and whole, ${JSON.stringify(names)}`)
+        assert.ok(names[0].lines === 1 && names[1].lines <= 2, `${where} ${title}: ${JSON.stringify(names)}`)
       }
       // What the row says, the search finds.
       for (const [words, title] of [['#128', 'Convert the images'], ['nightly-import', 'Import the orders']]) {
