@@ -1234,15 +1234,15 @@ const observedView = (world, s) => {
 }
 
 test('codex-cli-ended: a second page that answers the same question reads the status line of the first answer (#2489)', async t => {
-  let late = 0
-  const now = Date.now
-  t.mock.method(Date, 'now', () => now() + late)
+  // The clock moves only where the test moves it, so a slow computer ends no connection's time.
+  let at = Date.now()
+  t.mock.method(Date, 'now', () => at)
   // The board runs a turn in a session that is closed in the Codex terminal, and in one that the Codex app has let go of.
   const APP = SURFACE_IDS.codexApp, { idle } = ROUTES[0].routes
   const routes = [{ ...ROUTES[0], routes: { ...ROUTES[0].routes, idle: { ...idle, surfaces: [...idle.surfaces, APP], surfaceLines: { ...idle.surfaceLines, [APP]: 'reopen' } } } }]
   for (const [lang, s] of LANGUAGES) for (const [surface, waits] of [[CLI, s.statusWhenBackground], [APP, s.statusWhenReopen]]) await withWorld(async world => {
-    late = 0
-    world.row(THREAD, 'waiting', { steps: '- [?] Teal or blue?' })
+    const steps = '- [?] Teal or blue?'
+    world.row(THREAD, 'waiting', { steps })
     world.history(THREAD)
     const board = await new Promise((resolve, reject) => {
       startServer({
@@ -1264,22 +1264,30 @@ test('codex-cli-ended: a second page that answers the same question reads the st
       }
       const { id: connection, secret } = await asReceiver('register', { agent: 'codex', session: THREAD, surface, turn: 'session', scope: 'session', unclaimed: true, marksStart: true })
       const askOf = async () => (await call('/api/board')).json.model.asks[0]
-      const ask = await askOf()
       const press = async id => {
+        const ask = await askOf()
         const { status, json } = await call('/api/act', { key: ask.key, type: 'message', id, text: 'Teal', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
         return { status, note: json.note, id: json.receipt?.id }
       }
+      // Another answer to the question is refused, with the line that its card shows for the first one.
+      const refused = async (id, state) => {
+        const { shown } = (await askOf()).receipt
+        assert.equal(shown.state, state, `${lang}, ${surface}: ${shown.line}`)
+        assert.deepEqual(await press(id), { status: 409, note: s.statusAnswerOpen(shown.line), id: 'AB-END-FIRST' }, `${lang}, ${surface}: ${state}`)
+        return shown.line
+      }
       const first = await press('AB-END-FIRST')
       assert.equal(first.status, 200)
-      assert.ok(first.note.includes(waits), first.note)
-      assert.deepEqual(await press('AB-END-SECOND'), { status: 409, note: s.statusAnswerOpen(first.note), id: 'AB-END-FIRST' }, `${lang}, ${surface}: queued`)
+      const queued = await refused('AB-END-SECOND', 'queued')
+      assert.ok(queued.includes(waits), queued)
       const { messages: [{ id, nonce }] } = await asReceiver('poll', { connection, secret, turn: 'session', receive: true })
       await asReceiver('receipt', { connection, secret, id, nonce, status: 'starting' })
       // The resumed turn goes on and its receiver keeps polling: the card says that it runs, and so does the refusal.
-      for (late = 10_000; late < 40_000; late += 10_000) await asReceiver('poll', { connection, secret, turn: 'session', receive: false })
-      const { state, line } = (await askOf()).receipt.shown
-      assert.equal(state, 'delivered', line)
-      assert.deepEqual(await press('AB-END-THIRD'), { status: 409, note: s.statusAnswerOpen(line), id: 'AB-END-FIRST' }, `${lang}, ${surface}: running`)
+      for (let n = 0; n < 3; n++) { at += 10_000; await asReceiver('poll', { connection, secret, turn: 'session', receive: false }) }
+      await refused('AB-END-THIRD', 'delivered')
+      // The session reports again with the question still in it.
+      world.row(THREAD, 'waiting', { steps, updated: at })
+      await refused('AB-END-FOURTH', 'answered')
     } finally { await call('/api/close', {}) }
   })
 })

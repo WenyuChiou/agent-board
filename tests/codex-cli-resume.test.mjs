@@ -659,7 +659,7 @@ test('codex-cli-resume: a window closed while the daemon route holds the answer 
   f.send(conn, 'AB-CLI-CLOSING')
   // The daemon route has asked the board for its messages twice since, and neither route started a turn with the answer. It may
   // hold the answer at this moment while it checks, so its status is not read here (#2489).
-  await waitFor(() => f.seen.slice(from).filter(one => one.action === 'poll' && one.body.connection === conn.id).length > 1, 10_000, 'two looks of the daemon route at its messages')
+  await waitFor(() => f.seen.slice(from).filter(one => one.action === 'poll' && one.body.connection === conn.id && one.body.receive !== false && one.result !== undefined).length > 1, 10_000, 'two looks of the daemon route at its messages')
   assert.deepEqual([d.starts(), runs.length], [0, 0])
   // The daemon unloads the thread: its receiver lets go, and the resume receiver takes the answer over.
   unlinkSync(person)

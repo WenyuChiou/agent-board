@@ -29,8 +29,7 @@ import { boardVersion } from '../hooks/board-version'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
 import type { DrawnCodexQuestion } from './codex-app-wait'
-import { nextStatusDeadline } from '../hooks/message-status'
-import { receiptStatus } from '../hooks/receipt-view'
+import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
 import { folderAt, watchBoard } from './board-watch'
 import { IDLE_RETRY_MS, idleStep } from './board-idle'
 import type { IdleWatch } from './board-idle'
@@ -1910,7 +1909,7 @@ export const startServer = (o: ServeOptions): void => {
         // A message sent, and what came of it, in the one status line the terminal board and --json read from its stored
         // receipt, the same words for every agent and route (#1843, B4).
         const statusNote = (receipt: ReturnType<typeof messaging.act>): string =>
-          'status' in receipt ? receiptStatus(receipt as Parameters<typeof receiptStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
+          'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
             const receipt = messaging.act('send', input, Date.now(), undefined, isStopping)
@@ -1920,7 +1919,15 @@ export const startServer = (o: ServeOptions): void => {
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
-            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), receipt: first })
+            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) {
+              // The line is the one the question's card shows for that answer, read from the card itself: the card also knows of a
+              // turn that runs in the background, of the session's later report and of a receiver that holds the answer (#2489).
+              const now = Date.now(), group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: [] }
+              const shown = serveModel(o.view(), o.pending(false), o.s, sending, false, messaging.snapshot(now), o.allowResume, group, o.routes)
+                .asks.find(one => one.questionId === input.answers)?.receipt
+              const line = shown !== undefined && 'id' in first && shown.id === first.id ? shown.shown?.line : undefined
+              return json(res, 409, { note: o.s.statusAnswerOpen(line ?? statusNote(first)), receipt: first })
+            }
             const code = (error as { code?: unknown } | null)?.code
             if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
