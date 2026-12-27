@@ -12,7 +12,7 @@ import { installCommand, installContext, stopCommand } from './setup-command.mjs
 import { findProgram, permitStarts, selectCodex, useDataFolder } from './child-start.mjs'
 import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, reportFromBlock, settleAnswered, typedAnswer, withoutAnswered, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, reportFromBlock, settleAnswered, typedAnswer, withoutAnswered, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport, isToldDone } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -53,7 +53,7 @@ import { defaultMessagesDirectory } from './runtime-folder'
 import { folderIdentity, matchesFolderIdentity } from './folder-identity'
 import { appendJournal, journalLine, journalPath } from '../hooks/journal'
 import { currentPart } from '../hooks/retention'
-import { lastQuestion } from '../hooks/digest'
+import { isQuestionToldDone, lastQuestion } from '../hooks/digest'
 import { antigravityMarkedLines, antigravityProcessClaim, isSessionAntigravityTranscript, MARK_PREFIX, resolveAntigravityTitle } from './antigravity-meta'
 
 type Json = Record<string, unknown>
@@ -227,7 +227,7 @@ export const isPlain = (bytes: Buffer): boolean => Buffer.from(bytes.toString('u
 // Antigravity hooks name their own transcript but do not carry the reply text.
 // agy 1.5.2 names transcript_full.jsonl, which has the same line shape as transcript.jsonl.
 // Bind the read strictly to this hook's own conversation folder (#1467).
-const antigravityQuestion = (path: unknown, conversationId: string, home: string): string | null => {
+const antigravityReply = (path: unknown, conversationId: string, home: string): string | null => {
   if (!isSessionAntigravityTranscript(path, conversationId, home)) return null
   try {
     if (!lstatSync(path).isFile()) return null
@@ -258,7 +258,7 @@ const antigravityQuestion = (path: unknown, conversationId: string, home: string
           else if (entry.content === undefined) reply = null
         }
       }
-      return reply === null ? null : lastQuestion(reply)
+      return reply
     } finally { closeSync(fd) }
   } catch { return null }
 }
@@ -1348,10 +1348,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const message = typeof raw.last_assistant_message === 'string' ? raw.last_assistant_message : typeof raw.lastAssistantMessage === 'string' ? raw.lastAssistantMessage : typeof hermesReply === 'string' ? hermesReply : ''
       const hasResponse = agent === 'codex' && raw.hook_event_name === 'Stop' && message.trim() !== ''
         || agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' && typeof raw.text === 'string' && raw.text.trim() !== ''
-      const question = mode === '--codex-event' && (agent === 'codex' || agent === 'openclaw') && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
-        : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
-          : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
-            : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
+      const reply = mode === '--codex-event' && (agent === 'codex' || agent === 'openclaw') && raw.hook_event_name === 'Stop' ? String(raw.last_assistant_message ?? '')
+        : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? String(raw.text ?? '')
+          : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? message
+            : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityReply(raw.transcriptPath, session, home) : null
+      const question = reply === null ? null : lastQuestion(reply)
+      // The closing line itself tells this question as done (#2498): the board's record decides whether it is.
+      const isToldInReply = reply !== null && question !== null && isQuestionToldDone(reply, question)
       // A typed answer closes a reported question only when the turn ends on a reply that is in hand and asks nothing
       // (#2680): not a reply the board does not read (Gemini's, Muse's, an idle event that came without it), nor one with a
       // question mark in it, which may repeat the question. Read here, since a queued event keeps no reply.
@@ -1386,10 +1389,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           // The daemon's unload of a thread (#2037), told from an in-process end by what is in the hook's environment.
           ...(agent === 'codex' && payload.hook_event_name === 'SessionEnd' && Boolean(env[CODEX_DAEMON_ENV]) ? { daemon_end: true } : {}),
           ...(question === null ? {} : { question }),
+          ...(isToldInReply ? { question_told: true } : {}),
           ...approvalWords,
         } : {
           ...(antigravityTitle === null ? {} : antigravityTitle),
           ...(question === null ? {} : { question }),
+          ...(isToldInReply ? { question_told: true } : {}),
         },
       }
     }
@@ -1517,7 +1522,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // Set once this call's own report or event is on the board: a refusal after that is no reason to keep it (#1384).
     let isBoardWritten = false
     const apply = (entry: Pending, isRawReplay = false): CodexReport => {
-      const { mode, agent, session, now, at, status, event, folder = '', folderDigest, folderCanonicalDigest, isBoardPrompt, isDelivery = false, payload, run } = entry
+      const { mode, agent, session, now, at, status, event, folder = '', folderDigest, folderCanonicalDigest, isBoardPrompt, isDelivery = false, payload: received, run } = entry
       const displayAt = Date.parse(now)
       const sourceAt = at ?? displayAt
       const observedAt = Date.now()
@@ -1608,6 +1613,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         const board = mended?.bytes ?? bytes
         const text = board.toString('utf8')
         const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
+        // A question that the closing line itself tells as done asks nothing when the record says the same (#2498).
+        const payload = isToldDone(received, previous?.steps) ? { ...received, question: undefined } : received
         const clock = previous === null ? now : new Date(Math.max(displayAt, Date.parse(previous.updated))).toISOString()
         const given = reportPlan(payload, previous, agent)
         // A reply that ends on a question waits for the person, even after the agent reported its own steps done.

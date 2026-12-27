@@ -22854,6 +22854,161 @@ test('a turn that ends on a new question after a report of thirty-nine steps sho
   assert.deepEqual(needsYou(f), ['Which folder should I use?'])
 }))
 
+// How each local AI's turn starts and ends on a reply (#2498).
+const repliesOf = (f, agent, id) => {
+  const sent = result => assert.equal(result.status, 0, result.stderr)
+  const status = (state, extra) => sent(f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: id, sessionId: id, ...extra }))
+  const event = extra => sent(f.command(['--codex-event', '--agent', agent], { session_id: id, conversation_id: id, ...extra }))
+  if (agent === 'antigravity') {
+    const file = join(f.home, '.gemini', 'antigravity', 'brain', id, 'transcript.jsonl')
+    const hook = (state, name) => sent(f.command(['--agent-status', '--agent', agent, '--state', state, '--event', name], { conversationId: id, transcriptPath: file }))
+    return {
+      start: () => hook('working', 'PreInvocation'),
+      // Antigravity's hook after the last model call comes behind the report of that turn.
+      end: (turn, reply) => {
+        f.save(file, [{ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: turn }, { source: 'MODEL', type: 'PLANNER_RESPONSE', content: reply }].map(one => JSON.stringify(one)).join('\n') + '\n')
+        hook('working', 'PostInvocation')
+        hook('waiting', 'Stop')
+      },
+    }
+  }
+  if (agent === 'cursor') return { start: turn => event({ generation_id: turn, hook_event_name: 'beforeSubmitPrompt' }), end: (turn, reply) => event({ generation_id: turn, hook_event_name: 'afterAgentResponse', text: reply }) }
+  if (agent === 'codex' || agent === 'openclaw') return { start: turn => event({ turn_id: turn, hook_event_name: 'UserPromptSubmit' }), end: (turn, reply) => event({ turn_id: turn, hook_event_name: 'Stop', last_assistant_message: reply }) }
+  return { start: () => status('working', { hook_event_name: 'UserPromptSubmit' }), end: (_, reply) => status('waiting', { last_assistant_message: reply }) }
+}
+const TOLD_DONE = 'Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done.'
+const openLines = f => taskLines(f).filter(one => one.startsWith('- [?] '))
+const doneReport = (f, agent, id, ...steps) => {
+  const result = f.command(['--codex-report', '--agent', agent, '--session', id], { title: 'Synthetic pets', state: 'done', steps: steps.map(one => `- [x] ${one}`) })
+  assert.equal(result.status, 0, result.stderr)
+}
+
+test('a closing line that tells how a question went on to done asks it no second time (#2498)', () => fixture(f => {
+  f.install('--apply')
+  for (const agent of ['antigravity', 'codex', 'cursor', 'grok', 'hermes', 'openclaw', 'opencode']) {
+    const { start, end } = repliesOf(f, agent, `synthetic-told-${agent}`)
+    start('turn-1')
+    end('turn-1', 'Which pet should the sample use?\n\nCats or dogs?')
+    assert.deepEqual(openLines(f), ['- [?] Cats or dogs?'], agent)
+    start('turn-2')
+    doneReport(f, agent, `synthetic-told-${agent}`, 'Build the sample')
+    end('turn-2', `The sample uses cats.\n\n${TOLD_DONE}`)
+    assert.deepEqual(openLines(f), [], agent)
+    assert.equal(needsYou(f).length, 0, agent)
+    // The same words on a line of their own ask again.
+    start('turn-3')
+    end('turn-3', 'One question is open again:\n\n- [?] Cats or dogs?')
+    assert.equal(openLines(f).length, 1, agent)
+    assert.match(openLines(f)[0], /Cats or dogs\?$/, agent)
+    start('turn-4')
+    doneReport(f, agent, `synthetic-told-${agent}`, 'Build the sample')
+    end('turn-4', 'All done.')
+  }
+}))
+
+test('the ways an AI writes out the road of a question to done ask nothing (#2498)', () => fixture(f => {
+  f.install('--apply')
+  const { start, end } = repliesOf(f, 'codex', session)
+  const told = [
+    ['Cats or dogs?', '`working` → `waiting (- [?] Cats or dogs?)` → `done`'],
+    ['Cats or dogs?', 'Agent Board: working -> waiting ([?] Cats or dogs?) -> working -> done.'],
+    ['Use `foo` or `bar`?', '- working → waiting (`- [?] Use `foo` or `bar`?`) → done.'],
+    ['Cats or dogs? — the sample needs one', TOLD_DONE],
+    ['貓還是狗？', '任務狀態：working → waiting（- [?] 貓還是狗？）→ done。'],
+    ['猫还是狗？', '任务状态：working→waiting（- [?] 猫还是狗？）→done'],
+  ]
+  told.forEach(([step, reply], at) => {
+    start(`turn-${at}`)
+    doneReport(f, 'codex', session, 'Build the sample', step)
+    end(`turn-${at}`, reply)
+    assert.deepEqual(openLines(f), [], reply)
+    // The same Stop once more changes nothing.
+    const board = readFileSync(f.progress, 'utf8')
+    end(`turn-${at}`, reply)
+    assert.equal(readFileSync(f.progress, 'utf8'), board, reply)
+  })
+}))
+
+test('the road of a question to done settles that one question only, and only when no words before it deny it (#2498)', () => fixture(f => {
+  f.install('--apply')
+  const replies = [
+    ['Deploy?', 'waiting (- [?] Deploy?) → done.', 0],
+    ['Deploy?', 'waiting (- [?] Still open: [```prod```] Deploy?) → done.', 1],
+    ['Deploy?', 'waiting (- [?] Still open: [prod] Deploy?) → done.', 1],
+    ['Cats or dogs?', 'I cannot yet make this transition: waiting (- [?] Cats or dogs?) → done.', 1],
+    // A very long line is read as fast as any other.
+    ['Cats or dogs?', `waiting (- [?]${' '.repeat(500_000)}Cats or dogs?) -> blocked.`, 1],
+  ]
+  for (const [at, [step, reply, asked]] of replies.entries()) {
+    const id = `synthetic-road-${at}`, before = openLines(f).length
+    const { start, end } = repliesOf(f, 'codex', id)
+    start('turn-1')
+    doneReport(f, 'codex', id, 'Build the sample', step)
+    end('turn-1', reply)
+    assert.equal(openLines(f).length - before, asked, reply.slice(0, 80))
+  }
+}))
+
+test('a queued Stop whose closing line tells its question as done keeps no more of the reply, and asks nothing once it is applied (#2498)', () => fixture(f => {
+  f.install('--apply')
+  holdAutomaticRecovery(f)
+  const { start } = repliesOf(f, 'codex', session)
+  const queued = (turn, reply) => {
+    const locked = lockedProgress(f)
+    assert.equal(f.event('Stop', turn, { last_assistant_message: reply }, locked.env).status, 0)
+    unlinkSync(locked.marker)
+    const files = pendingFiles(f)
+    assert.equal(files.length, 1)
+    return readFileSync(join(f.root, 'pending', files[0]), 'utf8')
+  }
+  const applied = turn => {
+    assert.equal(f.command(['--recover-hooks'], undefined, noPassLimit(f)).status, 0)
+    assert.deepEqual(pendingFiles(f), [])
+    assert.ok(sessionRecord(f, session).events.includes(`Stop:${turn}`))
+  }
+  start('turn-1')
+  doneReport(f, 'codex', session, 'Cats or dogs?')
+  assert.doesNotMatch(queued('turn-1', `The private draft is blue.\n\n${TOLD_DONE}`), /private|Transitioned|→/)
+  applied('turn-1')
+  assert.deepEqual(openLines(f), [])
+  assert.match(readFileSync(f.progress, 'utf8'), / state=done /)
+  start('turn-2')
+  doneReport(f, 'codex', session, 'Cats or dogs?')
+  assert.doesNotMatch(queued('turn-2', TOLD_DONE.replace('Cats', 'The private draft is blue. Cats')), /private|Transitioned|→/)
+  applied('turn-2')
+  assert.equal(openLines(f).length, 1)
+}))
+
+test('a closing line that does not tell a finished question as done still asks (#2498)', () => fixture(f => {
+  f.install('--apply')
+  const asked = [
+    // The record says something else: the step is open or was never reported, or another step is open.
+    ['working', ['- [?] Cats or dogs?'], TOLD_DONE],
+    ['working', ['- [x] Cats or dogs?', '- [~] Build the sample'], TOLD_DONE],
+    ['done', ['- [x] Build the sample'], TOLD_DONE],
+    ['done', ['- [x] Use C?'], 'Transitioned the Agent Board task through working → waiting (- [?] Use C#?) → done.'],
+    ['done', ['- [x] Cats or dogs?'], 'Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs? Say which) → done.'],
+    // The line says something else: it does not end on done, or something else is asked.
+    ['done', ['- [x] Cats or dogs?'], 'Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?).'],
+    ['done', ['- [x] Cats or dogs?'], 'The task goes to waiting (- [?] Cats or dogs?) → done once you answer.'],
+    ['done', ['- [x] Cats or dogs?'], 'For the second sample, please answer again: - [?] Cats or dogs?'],
+    ['done', ['- [x] Cats or dogs?'], 'For the second sample I cannot make this transition yet: waiting (- [?] Cats or dogs?) → done.'],
+    ['done', ['- [x] Cats or dogs?'], 'The task has not yet gone through working → waiting (- [?] Cats or dogs?) → done.'],
+    ['done', ['- [x] Cats or dogs?'], 'Should I push? The task went working → waiting (- [?] Cats or dogs?) → done.'],
+    ['done', ['- [x] Cats or dogs?'], 'Transitioned the Agent Board task through working → waiting (- [?] Cats or dogs?) → done. Should I push?'],
+    ['done', ['- [x] Cats or dogs?'], `Should I push?\n\n${TOLD_DONE}`],
+  ]
+  asked.forEach(([state, steps, reply], at) => {
+    const id = `synthetic-asked-${at}`, before = openLines(f).length
+    const { start, end } = repliesOf(f, 'codex', id)
+    start('turn-1')
+    const sent = f.command(['--codex-report', '--agent', 'codex', '--session', id], { title: 'Synthetic pets', state, steps })
+    assert.equal(sent.status, 0, sent.stderr)
+    end('turn-1', reply)
+    assert.ok(openLines(f).length > before, reply)
+  })
+}))
+
 test('a report with --json that names no conversation is refused in plain words and changes no row', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const cwd = join(f.home, 'demo'), other = 'test-codex-session-456'
