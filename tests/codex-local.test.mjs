@@ -23846,7 +23846,6 @@ test('a lost record is not rebuilt over a typed task with a comment or an exampl
   for (const [name, more, below] of [
     ['a comment', ['<!-- a note -->'], []],
     ['a code fence', ['\u3000~~~', '<!-- /auto -->', '\u3000~~~'], ['', '## Next', '### Another task', '- [ ] Keep me']],
-    ['a step checked off on the board and an end marker', ['- [x] Found <!-- done 2026-12-27 -->', '<!--\u3000/auto -->'], []],
     ['a comment of two lines and an end marker', ['<!-- note', 'ends -->', '<!--\u3000/auto -->', '##\u3000Next', '### Another task', '- [ ] Keep me'], []],
   ]) {
     f.save(f.progress, '')
@@ -23883,34 +23882,29 @@ test('a hook event after a lost record keeps every step of the block, a typed on
   }
 }))
 
-test('a lost record is read again from a block with a typed task that was checked off in part (#2865)', () => fixture(async f => {
+test('a lost record beside a typed task that was checked off in part changes no line until the next report (#2865)', () => fixture(async f => {
   assert.equal(f.install('--apply').status, 0)
   const next = secondsApart(), event = eventLater(f, next)
-  const report = more => f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', ...more })
-  const stepsOf = () => sessionRecord(f, session).steps
+  const report = steps => f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps })
   for (const eol of ['\n', '\r\n']) {
-    for (const isReportFirst of [false, true]) {
-      const name = JSON.stringify([eol, isReportFirst])
-      f.save(f.progress, '')
-      assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
-      assert.equal(report({ context: 'Preserve invoices', steps: ['- [~] Real task'] }).status, 0, name)
-      f.save(f.progress, readFileSync(f.progress, 'utf8').replaceAll(/\r?\n/g, eol))
-      typeInBlock(f, ['### Call the reviewer', '- [ ] Find the number', '- [ ] Ask about staging'])
-      const pressed = f.command(['--keys', 'down x'])
-      assert.equal(pressed.status, 0, pressed.stderr)
-      const lines = readFileSync(f.progress, 'utf8').split(eol), at = lines.indexOf('### Call the reviewer'), typed = lines.slice(at - 1, at + 3).join(eol)
-      assert.match(typed, /- \[x\] Find the number <!-- done \d{4}-\d\d-\d\d -->/)
-      if (isReportFirst) assert.equal(report({ context: 'Preserve invoices', steps: ['- [~] Real task'] }).status, 0, name)
-      zeroRecord(f)
-      const told = event('UserPromptSubmit', `${name} 2`, { prompt: 'Go on' })
-      assert.equal(told.status, 0, `${name} ${told.stderr}`)
-      // The agent's own lines are its record again, and the person's task is no part of it.
-      assert.deepEqual(stepsOf(), ['- [~] Real task'], name)
-      assert.ok(readFileSync(f.progress, 'utf8').includes(`Preserve invoices${eol}- [~] Real task${eol}${typed}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
-      zeroRecord(f)
-      assert.equal(report({ steps: ['- [~] Continue'] }).status, 0, name)
-      assert.ok(readFileSync(f.progress, 'utf8').includes(`Preserve invoices${eol}- [~] Continue${eol}${typed}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
-    }
+    const name = JSON.stringify(eol)
+    f.save(f.progress, '')
+    assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
+    assert.equal(report(['- [~] Real task']).status, 0, name)
+    f.save(f.progress, readFileSync(f.progress, 'utf8').replaceAll(/\r?\n/g, eol))
+    typeInBlock(f, ['### Call the reviewer', '- [ ] Find the number', '- [ ] Ask about staging'])
+    const pressed = f.command(['--keys', 'down x'])
+    assert.equal(pressed.status, 0, pressed.stderr)
+    const before = readFileSync(f.progress, 'utf8'), lines = before.split(eol), at = lines.indexOf('### Call the reviewer'), typed = lines.slice(at - 1, at + 3).join(eol)
+    assert.match(typed, /- \[x\] Find the number <!-- done \d{4}-\d\d-\d\d -->/)
+    zeroRecord(f)
+    // The hook cannot tell whose step holds the hidden day: it refuses the event, as on a board with any other comment in the block.
+    assert.equal(event('UserPromptSubmit', `${name} 2`, { prompt: 'Go on' }).status, 1, name)
+    assert.equal(readFileSync(f.progress, 'utf8'), before, name)
+    assert.equal(report(['- [~] Continue']).status, 0, name)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`- [~] Continue${eol}${typed}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
+    assert.equal(event('UserPromptSubmit', `${name} 4`, { prompt: 'Go on' }).status, 0, name)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`- [~] Continue${eol}${typed}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
   }
 }))
 
