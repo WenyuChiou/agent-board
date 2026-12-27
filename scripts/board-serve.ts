@@ -1919,7 +1919,19 @@ export const startServer = (o: ServeOptions): void => {
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
-            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), receipt: first })
+            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) {
+              // The line is the one the question's card shows for that answer, read from the card itself: the card also knows of a
+              // turn that runs in the background, of the session's later report and of a receiver that holds the answer (#2489).
+              // The refusal is known by now: a card that cannot be read at this moment leaves it the stored status line.
+              let line: string | undefined
+              try {
+                const now = Date.now(), group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: [] }
+                const shown = serveModel(o.view(), o.pending(false), o.s, sending, false, messaging.snapshot(now), o.allowResume, group, o.routes)
+                  .asks.find(one => one.questionId === input.answers)?.receipt
+                if (shown !== undefined && 'id' in first && shown.id === first.id) line = shown.shown?.line
+              } catch {}
+              return json(res, 409, { note: o.s.statusAnswerOpen(line ?? statusNote(first)), receipt: first })
+            }
             const code = (error as { code?: unknown } | null)?.code
             if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
