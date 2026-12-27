@@ -111,6 +111,54 @@ test('the block lands under its project, is replaced in place, and comes out cle
   expect(removeAutoBlock(fresh, '2be48af2-6193-5040')).toBe('# 專案進度\n')
 })
 
+test('a task a person typed inside the block of Claude Code stays when the block is written again or taken away (#2865)', () => {
+  const typed = ['### Call the reviewer', '- [ ] Ask about staging', '> Before Friday.'].join('\n')
+  const written = upsertAutoBlock('', sampleMirror())
+  const before = written.replace('<!-- /auto', () => `\n${typed}\n<!-- /auto`)
+  const personal = (text: string) => parseProgress(text).flatMap(project => project.tasks.filter(task => task.auto === null).map(task => [project.name, task.title, task.steps.map(step => step.text), task.notes]))
+  const mine = [['persona_framework', 'Call the reviewer', ['Ask about staging'], ['Before Friday.']]]
+  expect(personal(before)).toEqual(mine)
+
+  // Only the lines of the session change: the typed ones keep their place and every character, the blank line above them included.
+  const waiting = { ...sampleMirror(), state: 'waiting' } as const
+  const next = upsertAutoBlock(before, waiting)
+  expect(next).toBe(upsertAutoBlock('', waiting).replace('<!-- /auto', () => `\n${typed}\n<!-- /auto`))
+  expect(upsertAutoBlock(next, waiting)).toBe(next)
+
+  for (const text of [before, next]) {
+    const left = removeAutoBlock(text, '2be48af2-6193-5040')
+    expect(personal(left)).toEqual(mine)
+    expect(left).toContain(typed)
+    expect(left).not.toContain('auto session=')
+  }
+})
+
+test('a removed block leaves a typed task only where every other line still reads the same (#2865)', () => {
+  const personal = (text: string) => parseProgress(text).flatMap(project => project.tasks.filter(task => task.auto === null).map(task => [project.name, task.title, task.steps.map(step => step.text)]))
+  const cut = '<!-- auto session=aaaa1111 agent=codex state=working updated=2026-12-27T00:00:00Z -->'
+  const block = (session: string, lines: readonly string[]) => [`<!-- auto session=${session} agent=claude state=working updated=2026-12-27T00:00:00Z -->`, ...lines, `<!-- /auto session=${session} -->`]
+  const agent = ['### Its task', '- [~] Work'], own = ['### Mine', '- [ ] Personal'], mine = ['Demo', 'Mine', ['Personal']]
+  const left = (lines: readonly string[]) => personal(removeAutoBlock(`${['## Demo', ...lines].join('\n')}\n`, 'bbbb2222'))
+  // A step without a heading right below would join the typed task, and a marker cut off right above would take it for its own.
+  expect(left([...block('bbbb2222', [...agent, ...own]), '- [ ] Loose'])).toEqual([['Demo', '', ['Loose']]])
+  expect(left([cut, ...block('bbbb2222', [...agent, ...own])])).toEqual([])
+  // Two blocks of one session go together, and the typed task of each stays.
+  expect(left([...block('bbbb2222', [...agent, ...own]), ...block('bbbb2222', [...agent, '### Mine too'])])).toEqual([mine, ['Demo', 'Mine too', []]])
+  // A step typed above the agent's own heading: that heading does not come back as the person's.
+  expect(left(block('bbbb2222', ['- [ ] Added', ...agent]))).toEqual([])
+  // A marker of another session among the typed lines would make every later report take the section for cut off: they go too.
+  const stray = [...block('bbbb2222', [...agent, ...own, '<!-- /auto session=aaaa1111 -->'])]
+  expect(left(stray)).toEqual([])
+  const again = upsertAutoBlock(['## persona_framework', ...upsertAutoBlock('', sampleMirror()).split('\n').slice(3, -2), ...own, '<!-- /auto session=aaaa1111 -->', '<!-- /auto session=2be48af2 -->', ''].join('\n'), sampleMirror())
+  expect(personal(again)).toEqual([])
+  expect(again).not.toContain('aaaa1111')
+  // A comment among them ends a cut-off marker above the block, and a task below would no longer say who wrote it.
+  const signed = `${['## Demo', cut, '### First', '- [~] Work', '', '<!-- question=', ...block('bbbb2222', [...agent, '<!-- a note -->### Mine', '- [ ] Personal']), '-->## Demo', '### Other <!-- session=aaaa1111 agent=codex -->', '- [?] Review?'].join('\n')}\n`
+  for (const text of [signed, removeAutoBlock(signed, 'bbbb2222')]) expect(parseProgress(text).flatMap(project => project.tasks).at(-1)).toMatchObject({ title: 'Other', writer: 'aaaa1111', writerAgent: 'codex' })
+  // The section held nothing else: it stays for the typed task.
+  expect(left([...block('bbbb2222', [...agent, ...own]), '', '## Next', '### Other', '- [ ] Elsewhere'])).toEqual([mine, ['Next', 'Other', ['Elsewhere']]])
+})
+
 test('a Codex block set to working says Codex is working, not Claude', () => {
   const s = STRINGS.en
   const mirror = { ...sampleMirror(), agent: 'codex', state: 'waiting' as const, resume: 'codex-session-123', turnOrder: NOW * 2 }

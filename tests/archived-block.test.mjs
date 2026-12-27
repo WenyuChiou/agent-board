@@ -46,6 +46,12 @@ test('#2548: the archive side and the session side make one key for a block unde
   assert.deepEqual(noteOf(fileOf(ONE).replace('- [x] First step', '- [x] First step <!-- done 2026-12-10 -->')), mirrorNote(ONE))
 })
 
+test('a task that a person typed into a block is no part of the note, so the archived block stays archived (#2865)', () => {
+  const typed = fileOf(ONE).replace('<!-- /auto', () => '\n### Mine\n- [ ] Personal\n<!-- /auto')
+  assert.deepEqual(noteOf(typed), mirrorNote(ONE))
+  assert.ok(hasNote(addNotes(empty, archivedNotesOf(typed, '# Progress\n\n## alpha\n'), NOW), ONE))
+})
+
 test('#2548: a note ends when its session writes a changed block, so a return to the first body is written', () => {
   const first = mirrorNote(ONE)
   const changed = mirrorOf({ tasks: [step('First step'), step('Second step', 'pending')], state: 'working' })
