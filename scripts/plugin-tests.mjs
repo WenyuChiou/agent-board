@@ -69,12 +69,19 @@ export const selectPartFiles = (files, part = '', weights = PLUGIN_FILE_WEIGHTS_
   return buckets[index - 1].files
 }
 
-export const listTestFiles = (root = '.', dir = '') => {
+// With `unread`, a folder that cannot be read is put there and the search goes on; without it the error is thrown.
+export const listTestFiles = (root = '.', dir = '', unread) => {
   const found = []
-  for (const entry of readdirSync(dir ? `${root}/${dir}` : root, { withFileTypes: true })) {
+  let entries
+  try { entries = readdirSync(dir ? `${root}/${dir}` : root, { withFileTypes: true }) } catch (error) {
+    if (!unread) throw error
+    unread.push({ folder: dir || root, reason: error.code ?? error.message })
+    return found
+  }
+  for (const entry of entries) {
     if (entry.name === 'node_modules' || entry.name === '.git') continue
     const path = dir ? `${dir}/${entry.name}` : entry.name
-    if (entry.isDirectory()) found.push(...listTestFiles(root, path))
+    if (entry.isDirectory()) found.push(...listTestFiles(root, path, unread))
     else if (/\.test\.tsx?$/.test(entry.name)) found.push(path)
   }
   return found.sort()
@@ -120,11 +127,14 @@ export const runChild = (file, command = 'claude', platform = process.platform, 
     const child = one.shell
       ? spawn(one.command, { stdio: ['ignore', 'pipe', 'pipe'], shell: true, env })
       : spawn(one.command, one.args, { stdio: ['ignore', 'pipe', 'pipe'], env })
-    let output = ''
-    child.stdout.on('data', chunk => { output += chunk })
-    child.stderr.on('data', chunk => { output += chunk })
-    child.on('error', error => done({ code: 1, output: `${output}${error.message}\n` }))
-    child.on('close', code => done({ code: code ?? 1, output }))
+    // The two streams are kept apart, so a warning that arrives between two pieces of the report's line does not cut it
+    // (#1425), and each is decoded as a whole, so a letter split between two pieces stays one letter (#1428).
+    let report = '', warnings = ''
+    child.stdout.setEncoding('utf8').on('data', text => { report += text })
+    child.stderr.setEncoding('utf8').on('data', text => { warnings += text })
+    const output = () => `${report}${report === '' || report.endsWith('\n') ? '' : '\n'}${warnings}`
+    child.on('error', error => done({ code: 1, output: `${output()}${error.message}\n` }))
+    child.on('close', code => done({ code: code ?? 1, output: output() }))
   })
 
 const sameFile = (a, b) => typeof a === 'string' && a.replace(/\\/g, '/').replace(/^\.\//, '') === b.replace(/^\.\//, '')
@@ -157,7 +167,9 @@ export const main = async (argv = process.argv.slice(2), run = runChild, part = 
     console.error(`plugin-tests: ${error.message}`)
     return 1
   }
-  const allFiles = argv.length ? argv : listTestFiles()
+  const unread = []
+  const allFiles = argv.length ? argv : listTestFiles('.', '', unread)
+  for (const one of unread) console.error(`plugin-tests: cannot read the folder ${one.folder} (${one.reason}), so the test files in it do not run`)
   const files = selectPartFiles(allFiles, part)
   if (!files.length) {
     console.error(`plugin-tests: no test files found${parsedPart.total > 1 ? ` for part ${parsedPart.index}/${parsedPart.total}` : ''}`)
@@ -173,7 +185,7 @@ export const main = async (argv = process.argv.slice(2), run = runChild, part = 
   const failed = results.filter(result => failureReason(result.file, result) !== null)
   const label = parsedPart.total > 1 ? `plugin-tests (part ${parsedPart.index}/${parsedPart.total})` : 'plugin-tests'
   console.log(`${label}: ${results.length - failed.length}/${results.length} files passed, ${AT_ONCE} at a time, ${((Date.now() - started) / 1000).toFixed(1)} s${failed.length ? `; failed: ${failed.map(r => r.file).join(', ')}` : ''}`)
-  return failed.length ? 1 : 0
+  return failed.length || unread.length ? 1 : 0
 }
 
 if (process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1])) {
