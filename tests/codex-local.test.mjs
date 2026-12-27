@@ -23568,19 +23568,24 @@ test('the installed Codex Stop hook keeps the acknowledgement and logs only why 
   await settledAtNextStop(f, nonce)
 }))
 
+// Every path in the home with its bytes or the target of its link, so a run that writes anything at all shows.
+const everything = f => readdirSync(f.home, { recursive: true }).sort().map(name => {
+  const path = join(f.home, name), stat = lstatSync(path)
+  return [name, stat.isSymbolicLink() ? readlinkSync(path) : stat.isFile() ? readFileSync(path, 'utf8') : 'folder']
+})
+
 test('setup names a progress file that is a link to nothing and writes nothing (#1712)', () => fixture(f => {
   const notes = join(f.home, 'synthetic notes'), board = join(notes, 'progress.md'), gone = join(f.home, 'synthetic gone')
   mkdirSync(notes)
   symlinkSync(gone, board, process.platform === 'win32' ? 'junction' : 'file')
-  const paths = () => readdirSync(f.home, { recursive: true }).sort(), before = paths(), link = readlinkSync(board)
+  const before = everything(f)
   // A second run is told the same: the way out is the file it names, not another try.
   for (let run = 0; run < 2; run++) {
     const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
     assert.notEqual(result.status, 0, result.stdout)
     assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
     assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stdout + result.stderr)
-    assert.deepEqual(paths(), before)
-    assert.equal(readlinkSync(board), link)
+    assert.deepEqual(everything(f), before)
   }
   // With the link out of the way, the same command sets up and makes the file.
   unlinkSync(board)
@@ -23597,26 +23602,51 @@ const planned = (f, board) => {
   return JSON.parse(result.stdout).conflicts
 }
 
-test('a report that makes the progress file while setup plans is no conflict and no error (#1712)', () => fixture(f => {
-  const board = join(f.home, 'synthetic progress.md'), text = '# Synthetic board\n'
-  const make = `fs.writeFileSync(file, ${JSON.stringify(text)})`, drop = 'fs.unlinkSync(file)'
+test('a report that makes the progress file while setup plans never makes setup fail with an error of its own (#1712)', () => fixture(f => {
+  const board = join(f.home, 'synthetic progress.md'), text = '# Synthetic board\n', name = JSON.stringify(board)
+  mkdirSync(f.root, { recursive: true })
   linkToNothing(f, board)
   assert.deepEqual(planned(f, board), [board])
   unlinkSync(board)
-  // Each happens between setup's failed read of the file and its look at the path itself.
-  for (const [isLinked, step] of [[false, make], [true, `${drop}; ${make}`], [true, drop]]) {
-    if (isLinked) linkToNothing(f, board)
-    const conflicts = withFs(f, 'report-between.cjs', `const read = fs.readFileSync
+  const make = `fs.writeFileSync(${name}, ${JSON.stringify(text)})`, drop = `fs.unlinkSync(${name})`
+  // Between setup's failed read of the file and its look at the path, or between that look and whatever comes next.
+  const afterRead = step => `const read = fs.readFileSync
 let done = false
 fs.readFileSync = (file, ...rest) => {
   try { return read(file, ...rest) } catch (error) {
-    if (!done && file === ${JSON.stringify(board)}) { done = true; ${step} }
+    if (!done && file === ${name}) { done = true; ${step} }
     throw error
   }
-}`, () => planned(f, board))
-    assert.deepEqual(conflicts, [], step)
-    assert.equal(existsSync(board) ? readFileSync(board, 'utf8') : null, step === drop ? null : text, step)
-    if (step !== drop) unlinkSync(board)
+}`
+  const afterLook = step => `const look = fs.lstatSync
+let done = false
+fs.lstatSync = (file, ...rest) => {
+  const seen = look(file, ...rest)
+  if (!done && file === ${name} && seen.isSymbolicLink()) { done = true; ${step} }
+  return seen
+}`
+  // What the preview names, how an apply ends, and what is at the path afterwards. The one that sets up comes last.
+  const own = ['report-between.cjs', 'synthetic progress.md'], others = () => everything(f).filter(([path]) => !own.includes(path))
+  for (const [isLinked, body, conflicts, end, left] of [
+    [false, afterRead(make), [], 'busy', text],
+    [true, afterRead(`${drop}; ${make}`), [], 'busy', text],
+    [true, afterLook(`${drop}; ${make}`), [board], 'busy', text],
+    [true, afterLook(drop), [board], 'named', null],
+    [true, afterRead(drop), [], 'sets up', null],
+  ]) for (const isApply of [false, true]) {
+    if (isLinked) linkToNothing(f, board)
+    const before = others()
+    const result = withFs(f, own[0], body, () => f.install('--agent', 'codex', '--progress-file', board, ...isApply ? ['--apply'] : []))
+    const said = `${end} ${body} ${result.stderr}${result.stdout}`
+    if (!isApply) assert.equal(result.status, 0, said)
+    else if (end === 'busy') assert.ok(isBusy(result), said)
+    else assert.equal(result.status !== 0, end === 'named', said)
+    if (!isApply || end !== 'busy') assert.deepEqual(JSON.parse(result.stdout).conflicts, conflicts, said)
+    if (!isApply || end !== 'sets up') assert.deepEqual(others(), before, said)
+    const now = existsSync(board) ? readFileSync(board, 'utf8') : null
+    if (isApply && end === 'sets up') assert.notEqual(now, null, said)
+    else assert.equal(now, left, said)
+    if (now !== null) unlinkSync(board)
   }
 }))
 
@@ -23626,16 +23656,19 @@ test('a named progress link whose place a file takes before the check stops setu
   linkToNothing(f, board)
   assert.deepEqual(planned(f, board), [board])
   const apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  let before
   // The check before a conflict is reported takes the install lock: a report comes in just then.
   const result = withFs(f, 'report-at-check.cjs', `const open = fs.openSync
 let done = false
 fs.openSync = (file, ...rest) => {
   if (!done && String(file).endsWith('install.lock')) { done = true; fs.unlinkSync(${JSON.stringify(board)}); fs.writeFileSync(${JSON.stringify(board)}, ${JSON.stringify(text)}) }
   return open(file, ...rest)
-}`, apply)
+}`, () => {
+    before = everything(f).map(one => one[0] === 'synthetic progress.md' ? [one[0], text] : one)
+    return apply()
+  })
   assert.ok(isBusy(result), result.stderr + result.stdout)
-  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
-  assert.equal(readFileSync(board, 'utf8'), text)
+  assert.deepEqual(everything(f), before)
   assert.equal(apply().status, 0)
   assert.equal(readFileSync(board, 'utf8'), text)
 }))
@@ -23643,16 +23676,18 @@ fs.openSync = (file, ...rest) => {
 test('a progress link is named only once no other setup holds the lock (#1712)', () => fixture(f => {
   const board = join(f.home, 'synthetic progress.md'), lock = join(f.root, 'install.lock')
   linkToNothing(f, board)
-  const link = readlinkSync(board), apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  const apply = () => f.install('--agent', 'codex', '--progress-file', board, '--apply')
   // A live setup's lock, held for longer than this run waits.
   f.save(lock, JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'synthetic-held-lock' }))
+  const before = everything(f)
   assert.ok(isBusy(apply()))
+  assert.deepEqual(everything(f), before)
   unlinkSync(lock)
+  const freed = everything(f)
   const free = apply()
   assert.notEqual(free.status, 0)
   assert.deepEqual(JSON.parse(free.stdout).conflicts, [board], free.stderr)
-  assert.equal(readlinkSync(board), link)
-  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+  assert.deepEqual(everything(f), freed)
 }))
 
 test('a progress link to the install lock is named as a conflict and leaves no lock behind (#1712)', t => fixture(f => {
