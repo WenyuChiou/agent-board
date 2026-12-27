@@ -441,6 +441,14 @@ export const typedFrom = (lines: readonly string[], span: Pick<BlockSpan, 'start
 // in a later write. The hidden day that the board itself puts at the end of a step that was checked off is no such mark.
 const hasMark = (typed: readonly string[]): boolean => typed.some(line => /<!--|-->|```|~~~/.test(withoutStamp(line)))
 
+// Where the typed lines start when one of their steps was checked off on the board. The board puts its day only on a step of a
+// person's own task, so nothing from there on is the agent's, also for a reader that has only the file to go by. null otherwise.
+export const tickedFrom = (lines: readonly string[], span: Pick<BlockSpan, 'start' | 'end' | 'isClosed'>): number | null => {
+  const from = typedFrom(lines, span)
+  const typed = from === null ? [] : lines.slice(from, span.end)
+  return typed.some(line => stampOf(line) !== null) && !hasMark(typed) ? from : null
+}
+
 // Whether a file may be written with the lines a person typed into a block still in it (#2865). `text` is the file before the
 // write, `kept` and `left` are the file after it with and without those lines. `kept` must say what `left` says (its projects,
 // every block with its lines, every task) and the typed tasks as they read in `text`, and nothing else.

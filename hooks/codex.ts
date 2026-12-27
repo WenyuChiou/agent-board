@@ -2,7 +2,7 @@ import type { Strings } from './i18n'
 import { STRINGS } from './strings'
 import type { LocalAgent } from './local-agents'
 import { baseName, escapeOptionsJson, NO_OPTIONS, optionsOf, parseAttrs, parseProgress, QUESTION, RESUME, validOptions } from './parse'
-import { mayKeepTyped, scanBlocks, sectionOfProject, seenOf, typedFrom } from './blocks'
+import { mayKeepTyped, scanBlocks, sectionOfProject, seenOf, tickedFrom, typedFrom } from './blocks'
 import { cutLine } from './step-words'
 import { CONTROLS } from './redact'
 import type { BlockSpan } from './blocks'
@@ -560,16 +560,17 @@ export const blockHostOf = (text: string, owner: string, agent: string, session:
 // file it had just replaced full of zeros, cut off or empty. Without it every later report and event of the conversation
 // failed for good. A fresh record in its place would put the hook's own line over the task's steps at the next event.
 // null when the conversation has no block of its own that can be read whole. 'unclear' when it has one that cannot be taken
-// over line for line: with a line in a code fence or a comment, or with more steps than a report may hold.
+// over line for line: with a line in a code fence or a comment, or with more steps than a report may hold. A typed task with a
+// step that was checked off on the board is a person's: the block is read down to it.
 export const reportFromBlock = (text: string, owner: string, agent: LocalAgent, session: string): CodexReport | 'unclear' | null => {
   const lines = text.split(/\r?\n/)
   const found = localBlockSpans(lines, owner, agent, session)
   const span = found?.length === 1 ? found[0] : undefined
   if (span === undefined || !span.isClosed || !Number.isFinite(span.updated)) return null
-  const seen = seenOf(lines)
-  if (lines.slice(span.start, span.end).some((one, index) => one !== seen[span.start + index])) return 'unclear'
+  const seen = seenOf(lines), end = tickedFrom(lines, span) ?? span.end
+  if (lines.slice(span.start, end).some((one, index) => one !== seen[span.start + index])) return 'unclear'
   const attrs = parseAttrs(lines[span.start] ?? '')
-  const [heading = '', ...body] = lines.slice(span.start + 1, span.end)
+  const [heading = '', ...body] = lines.slice(span.start + 1, end)
   const report: CodexReport = {
     session, ...(agent === 'codex' ? {} : { agent }), turn: null, state: span.state, title: /^### (.+)$/.exec(heading)?.[1] ?? '', project: span.project, steps: [],
     updated: new Date(span.updated).toISOString(), events: [], retiredTurns: [],
@@ -660,7 +661,7 @@ export const claimText = (claim: AgentClaim | null): string => claim === null ? 
 // `claim` is the OpenCode (#1595), Codex (#1092) or Linux Antigravity CLI (#1589) process the block names: only those blocks
 // carry it, and only in progress.md. `hostOnly` marks a Windows `agy` CLI block. A caller that gives the file's bytes, one
 // character each, gives `decode` too: the words they stand for. `isRebuilt`: the report's steps were read from this block
-// (`reportFromBlock`), those of a typed task among them, so it is replaced whole.
+// (`reportFromBlock`), those of a typed task among them, so it is replaced whole, but for a task that was checked off in part.
 export const putCodexBlock = (text: string, report: CodexReport, owner: string, isProjectChanged = false, contextLine?: string, encode: (value: string) => string = value => value, claim: AgentClaim | null = null, hostOnly: string | null = null, decode: (value: string) => string = value => value, isRebuilt = false): string => {
   if (!/^[a-f0-9]{64}$/.test(owner)) throw new Error('INVALID_OWNER')
   const id = owner.slice(0, 8)
@@ -718,18 +719,21 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
     const project = isProjectChanged ? parseProgress(`## ${existing.project}`)[0] : undefined
     // What a person typed below the agent's own lines stays where it is (#2865). It is looked for in the text as the board reads
     // it: in the file's bytes a wide space after `###` is no space. Both readings must find this same block, before and after.
-    const words = !isRebuilt && existing.isClosed && lines.slice(existing.start, existing.end).filter(line => line.includes('###')).length > 1 ? decode(text) : null
-    const read = words?.split('\n'), same = read === undefined ? undefined : localBlockSpans(read, owner, agent, report.session)?.[0]
-    const from = read === undefined || same?.start !== existing.start || same.end !== existing.end ? null : typedFrom(read, same)
+    const words = isRebuilt || existing.isClosed && lines.slice(existing.start, existing.end).filter(line => line.includes('###')).length > 1 ? decode(text) : null
+    const read = words?.split(/\r?\n/), same = read === undefined ? undefined : localBlockSpans(read, owner, agent, report.session)?.[0]
+    const ticked = isRebuilt && read !== undefined && same !== undefined ? tickedFrom(read, same) : null
+    const from = read === undefined || !existing.isClosed || same?.start !== existing.start || same.end !== existing.end ? null : isRebuilt ? ticked : typedFrom(read, same)
     // Compare names as the parser reads them: it drops a heading's trailing `#`.
     const isMoved = isProjectChanged && project?.name !== (parseProgress(`## ${report.project}`)[0]?.name ?? report.project)
     const written = (typed: string): string => isMoved ? append(text.slice(0, offset(existing.start)) + typed + text.slice(offset(last + 1)))
       : text.slice(0, offset(existing.start)) + own.join(eol) + eol + typed + closing + text.slice(end)
-    next = written('')
+    const whole = next = written('')
     if (from !== null) {
       const kept = written(text.slice(offset(from), offset(existing.end))), isTyped = (line: number): boolean => line >= from && line < existing.end
       if (mayKeepTyped(text, isTyped, next, kept, true) && mayKeepTyped(decode(text), isTyped, decode(next), decode(kept))) next = kept
     }
+    // The rebuilt record does not hold a task that was checked off in part, so an event that cannot leave it in place writes nothing.
+    if (ticked !== null && next === whole) throw new SyntaxError('unreadable session record')
   } else {
     next = append(text)
   }
