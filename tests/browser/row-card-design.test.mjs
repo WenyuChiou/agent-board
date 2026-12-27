@@ -49,11 +49,31 @@ const modelOf = s => serveModel(buildView(parseProgress(source()), [], null, NOW
   now: NOW, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [],
 })
 
-const open = async (browser, lang, options, change = () => undefined) => {
+// Five folders of one repository, one of another and two of a third, all at work. One folder is named by an id.
+const FOLDERS = [
+  ['claude', '/work/demo-shop', '', 'Update the price list', 'Check the November prices'],
+  ['claude', '/work/demo-shop-phone-menu', '', 'Fix the phone menu', 'Resize the buttons'],
+  ['cursor', '/work/demo-shop-images', ' pr=128 ci=pending', 'Convert the images', 'Convert the gallery'],
+  ['grok', '/work/a-long-named-synthetic-worktree-for-the-nightly-import', '', 'Import the orders', 'Read the second sample file of the synthetic batch'],
+  ['codex', '/work/demo-shop-1a2b3c4', '', 'Try the new layout', 'Compare the two drafts'],
+  ['claude', '/work/demo-site', '', 'Rewrite the front page', 'Check the wording'],
+  ['opencode', '/work/synthetic-warehouse-stock-service-labels', '', 'Print the labels', 'Read the label sizes'],
+  ['hermes', '/work/synthetic-warehouse-stock-service-nightly', '', 'Count the stock', 'Read the shelf list'],
+]
+const LONG_REPO = 'synthetic-warehouse-stock-service'
+const repoOfFolder = dir => dir === '/work/demo-site' ? 'demo-site' : dir.includes(LONG_REPO) ? LONG_REPO : 'demo-shop'
+const foldersModel = s => {
+  const text = FOLDERS.map(([agent, dir, pr, title, step], n) => `## ${repoOfFolder(dir)}\n<!-- auto session=abcd200${n} agent=${agent} state=working dir=${encodeURIComponent(dir)}${pr} updated=${at(2)} -->\n### ${title}\n- [x] Read the files\n- [~] ${step}\n<!-- /auto session=abcd200${n} -->\n`).join('\n')
+  return serveModel(buildView(parseProgress(text), [], null, NOW, 0, {}, s, [], {}), [], s, new Set(), false, undefined, false, {
+    now: NOW, repoOf: repoOfFolder, versions: { board: 'synthetic', package: null }, unreadable: [],
+  })
+}
+
+const open = async (browser, lang, options, change = () => undefined, build = modelOf) => {
   const s = STRINGS[lang]
   const context = await browser.newContext({ reducedMotion: 'reduce', ...options })
   const page = await context.newPage()
-  const model = modelOf(s)
+  const model = build(s)
   for (const ask of model.asks) ask.send = 'send'
   change(model, s)
   await page.route('**/*', async route => {
@@ -275,6 +295,61 @@ test('at 375 px a row is 44 px or more, its step is cut first and project and AI
         assert.ok(row.step && row.step.width >= 24, `${lang} ${row.title}: the step is still there, ${row.step?.width}`)
       }
       for (const card of seen.cards) for (const button of card.buttons) assert.ok(button.height >= 44 && button.left >= card.box.left && button.right <= card.box.right + 0.5, `${lang} ${button.words}`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('open rows of one project say which folder or pull request each is, and a project with one row says nothing more (#1893)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const width of [375, 800, 1440]) for (const colorScheme of ['light', 'dark']) {
+      const where = `${lang} ${width} ${colorScheme}`
+      const { page, context } = await open(browser, lang, { viewport: { width, height: 900 }, colorScheme }, undefined, foldersModel)
+      const seen = await page.evaluate(READ)
+      assert.ok(seen.sideways <= 0, `${where}: no sideways scroll`)
+      const partsOf = title => seen.rows.find(row => row.title === title)
+      assert.deepEqual(partsOf('Fix the phone menu').words.slice(0, 2), ['demo-shop', 'phone-menu'], where)
+      assert.deepEqual(partsOf('Convert the images').words.slice(0, 2), ['demo-shop', '#128'], where)
+      assert.deepEqual(partsOf('Import the orders').words.slice(0, 2), ['demo-shop', 'a-long-named-synthetic-worktree-for-the-nightly-import'], where)
+      for (const title of ['Fix the phone menu', 'Convert the images', 'Import the orders']) assert.deepEqual(partsOf(title).parts, ['r-proj', 'r-place', 'r-ai', 'r-step'], `${where} ${title}`)
+      // The folder with the project's own name, one named by an id, and the only row of its project.
+      for (const title of ['Update the price list', 'Try the new layout', 'Rewrite the front page']) assert.deepEqual(partsOf(title).parts, ['r-proj', 'r-ai', 'r-step'], `${where} ${title}`)
+      for (const row of seen.rows) {
+        assert.ok(row.metaHeight <= 19 && row.box.height <= 48, `${where} ${row.title}: still two lines, ${row.box.height}`)
+        assert.ok(row.isNameWhole, `${where} ${row.title}: the AI name is whole`)
+        // On a phone a folder takes the step's place; a number leaves room for both.
+        const isStepLeftOut = width === 375 && ['Fix the phone menu', 'Import the orders', 'Print the labels', 'Count the stock'].includes(row.title)
+        assert.ok(row.step && (isStepLeftOut ? row.step.width === 0 : row.step.width >= 24), `${where} ${row.title}: the step, ${row.step?.width}`)
+      }
+      const places = await page.locator('#board .r-place').evaluateAll(nodes => nodes.map(node => {
+        // The browser draws the three dots for a hundredth of a pixel, which scrollWidth does not show.
+        const cut = one => { const range = document.createRange(); range.selectNodeContents(one); return range.getBoundingClientRect().right - one.getBoundingClientRect().right > 0.01 }
+        const project = node.previousElementSibling
+        return { title: node.title, text: node.textContent, width: node.getBoundingClientRect().width, isCut: cut(node), isMuted: getComputedStyle(node).color === getComputedStyle(node.parentNode).color, project: project.textContent, projectWidth: project.getBoundingClientRect().width, isProjectCut: cut(project) }
+      }))
+      if (process.env.AB_SHOW) { console.log(where, JSON.stringify(places)); await page.screenshot({ path: `${process.env.AB_SHOW}/place-${lang}-${width}-${colorScheme}.png` }) }
+      assert.equal(places.length, 5, where)
+      for (const one of places) {
+        // The tooltip has the folder's whole name.
+        assert.equal(one.title, FOLDERS.map(([, dir]) => dir.split('/').pop()).find(name => name === one.text || name === `${one.project}-${one.text}`) ?? one.text, where)
+        // Only a long folder is cut, and then enough of it stays.
+        assert.ok(one.isMuted && (!one.isCut || one.text.length > 24 && one.width >= 80), `${where} ${one.text}: can be read, ${one.width}`)
+        assert.ok(one.project === LONG_REPO ? one.projectWidth >= 80 : !one.isProjectCut, `${where} ${one.text}: so can its project, ${one.projectWidth}`)
+      }
+      // The opened row has both.
+      const opened = page.locator('#board .row').filter({ hasText: 'Fix the phone menu' })
+      await opened.locator('.row-btn').click()
+      await opened.locator('.r-step').first().waitFor({ state: 'visible' })
+      assert.ok(await opened.locator('.r-place').isVisible(), where)
+      // On a wide page its details open beside the list and name the same folder.
+      if (width === 1440) assert.match(await page.locator('#detail-rail .d-meta').textContent(), /^demo-shop · phone-menu · [^·\[]+$/, where)
+      // What the row says, the search finds.
+      for (const [words, title] of [['#128', 'Convert the images'], ['nightly-import', 'Import the orders']]) {
+        await page.fill('#search', words)
+        await page.waitForFunction(() => [...document.querySelectorAll('#board .r-title')].filter(one => one.offsetParent !== null).length === 1)
+        assert.deepEqual(await page.locator('#board .r-title:visible').allTextContents(), [title], `${where} ${words}`)
+      }
       await context.close()
     }
   } finally { await browser.close() }

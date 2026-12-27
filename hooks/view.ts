@@ -221,6 +221,8 @@ export type TaskRow = {
   due: { date: string; left: string; tone: Tone } | null
   // Another session's pull request, in words (`PR #12 · CI 失敗`), or ''.
   pr: string
+  // That pull request's number, for the row that names it beside its project (#1893).
+  prNumber?: number
   // The agent whose block this is, when it is not Claude (`codex`), else ''.
   agent: string
   // For an ended session: the command that reopens it, ready to paste.
@@ -1571,6 +1573,7 @@ export const buildView = (
             : null,
         due: null,
         pr: autoPr(task.auto, s),
+        ...(task.auto?.pr == null ? {} : { prNumber: task.auto.pr }),
         agent: agentOf(task),
         ...(task.auto?.state === 'ended' ? { isRecordedEnded: true as const } : {}),
         // The process check proved the session's process gone (#1092, #1595): it is closed, as one whose block says ended.

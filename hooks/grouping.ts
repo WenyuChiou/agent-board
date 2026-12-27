@@ -100,6 +100,8 @@ export type Tagged = {
   age: number | null
 }
 
+// `#<n>` of the pull request, else the folder's name: what the row says beside its project, and the whole of it.
+export type GroupedPlace = { text: string; whole: string; isNumber: boolean }
 export type GroupedTask = Tagged & {
   key: string
   title: string
@@ -110,6 +112,8 @@ export type GroupedTask = Tagged & {
   hasCard: boolean
   // A wait-on-others step folded out of Needs you stands for it on the page, so Other work leaves it out.
   waitsOnOthers?: true
+  // What tells its row from the other open rows of its project (#1893).
+  place?: GroupedPlace
   source: GroupingRow | GroupingDone | GroupingAsk
 }
 
@@ -226,6 +230,22 @@ const folderName = (dir: string): string => {
   const last = dir.split(/[\\/]+/).filter(part => part !== '').pop() ?? ''
 
   return /^[A-Za-z]:$/.test(last) ? '' : last
+}
+
+// A folder that starts with its project's own name says only the rest beside it: `demo-shop-phone-menu` in `demo-shop`.
+const besideProject = (repo: string, folder: string): string => {
+  const rest = folder.slice(repo.length)
+
+  return folder.toLowerCase().startsWith(repo.toLowerCase()) && /^[-_. ]+[^-_. ]/.test(rest) ? rest.replace(/^[-_. ]+/, '') : folder
+}
+
+// The page leaves these ids out of its labels (`clean` in its script), so a folder with one in its name is not named; an
+// underscore parts words here too.
+const hasId = (name: string): boolean => {
+  const text = name.replace(/_/g, ' ')
+
+  return /\b[\da-f]{8}-(?:[\da-f]{4}-){3}/i.test(text) || /\bsession\s*[=:]\s*[\da-f]{8,}/i.test(text)
+    || (text.match(/\b[\da-f]{7,}\b/gi) ?? []).some(one => one.length === 40 || /\d/.test(one) && /[a-f]/i.test(one))
 }
 
 const newestFirst = <T extends { at: number }>(list: readonly T[]): T[] =>
@@ -557,6 +577,26 @@ export const groupBoard = (model: GroupingInput, now: number, repoOf: RepoOf, s:
     const tagged = tag({ agent: ask.agent, isOwn: ask.isOwn === true }, ask.project, ask.dir, at)
     const waitsOnOthers = !hasCard
     tasks.push({ ...tagged, key: `waiting:${waitId}`, title: ask.task, shelf: 'open', isIdle: false, hasCard, ...(waitsOnOthers ? { waitsOnOthers: true as const } : {}), source: ask })
+  }
+  // Two or more open rows of one project name their folders, or their pull requests, where these differ (#1893). A carded task
+  // has no row, and a hand-kept one no folder.
+  const together = new Map<string, Array<{ task: GroupedTask; place: string; isNumber: boolean }>>()
+  for (const task of tasks) {
+    if (task.shelf !== 'open' || task.hasCard || task.waitsOnOthers || task.isOwn) continue
+    const { dir, prNumber } = task.source as GroupingRow
+    const folder = folderName(dir ?? '')
+    const isNumber = prNumber !== undefined
+    const place = isNumber ? `#${prNumber}` : folder === task.repo || hasId(folder) ? '' : folder
+    together.set(task.repo, [...(together.get(task.repo) ?? []), { task, place, isNumber }])
+  }
+  for (const rows of together.values()) {
+    const names = new Set(rows.map(one => one.place))
+    if (names.size < 2) continue
+    // Two folders can have the same rest (`app-menu` and `menu` in `app`): then every row says the whole name.
+    const isShort = new Set([...names].map(name => besideProject(rows[0]!.task.repo, name))).size === names.size
+    for (const { task, place, isNumber } of rows) {
+      if (place !== '') task.place = { text: isShort ? besideProject(task.repo, place) : place, whole: place, isNumber }
+    }
   }
   // A finished task whose agent the model did not say is under no agent: it counts in All only.
   const repeats = new Map<string, number>()
