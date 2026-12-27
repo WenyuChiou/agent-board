@@ -752,8 +752,8 @@ test('a doneRecently entry in the json output carries the message status of its 
 })
 
 test('the step at work of a long list is the one the json output, the terminal board and the page name', async () => {
-  const waiting = ['Ask for the address', 'Tell the customers', 'Move the mail', 'Close the old shop', 'Pay the last bill', 'Write the notes']
-  const list = at => ['- [x] Copy the pictures', ...waiting.map((text, index) => `- [${index === at ? '~' : ' '}] ${text}`), '- [ ] Open the new shop'].join('\n')
+  const waiting = ['Ask for the address', 'Tell the customers', 'Move the mail', 'Close the old shop', 'Pay the last bill', 'Write the notes', 'Open the new shop']
+  const list = at => ['- [x] Copy the pictures', ...waiting.map((text, index) => `- [${index === at ? '~' : ' '}] ${text}`)].join('\n')
   for (let at = 0; at < waiting.length; at++) {
     const source = `## synthetic-shop\n${block('a1009001', 'codex', 'working', 'Move the shop', list(at), NOW - MINUTE)}`
     for (const s of Object.values(STRINGS)) {
@@ -765,6 +765,34 @@ test('the step at work of a long list is the one the json output, the terminal b
       // One line for the finished step, five open steps in the order of the file, and the rest as a count.
       const shown = waiting.filter((text, index) => index < (at < 5 ? 5 : 4) || index === at)
       assert.deepEqual(steps.map(step => step.text), [s.foldedDone(1), ...shown, s.foldedRest(2)], `${s.lang} list, step ${at + 2}`)
+    }
+  }
+})
+
+test('a stuck step of a long list puts its task under what needs you, wherever it stands', () => {
+  const texts = ['Ask for the address', 'Tell the customers', 'Move the mail', 'Close the old shop', 'Pay the last bill', 'Write the notes', 'Test the till', 'Open the new shop']
+  // Which open step is at work (null: none is marked), which one is stuck, and the five the list shows.
+  for (const [work, stuck, shown] of [
+    [2, 3, [0, 1, 2, 3, 4]],
+    [5, 4, [0, 1, 2, 4, 5]],
+    [1, 6, [0, 1, 2, 3, 6]],
+    [6, 1, [0, 1, 2, 3, 6]],
+    [6, 7, [0, 1, 2, 6, 7]],
+    [null, 7, [0, 1, 2, 3, 7]],
+  ]) {
+    const list = texts.map((text, index) => (index === stuck ? `- [!] ${text} — No answer yet` : `- [${index === work ? '~' : ' '}] ${text}`))
+    const source = `## synthetic-shop\n${block('a1009002', 'codex', 'working', 'Move the shop', ['- [x] Copy the pictures', ...list].join('\n'), NOW - MINUTE)}`
+    for (const s of Object.values(STRINGS)) {
+      const view = viewOf(source, s), where = `${s.lang}, at work ${work}, stuck ${stuck}`
+      const document = documentOf(view, s)
+      assert.deepEqual([document.counts.stuck, document.needs.map(one => [one.kind, one.note])], [1, [['stuck', 'No answer yet']]], `${where}: json`)
+      const model = serveModel(view, [], s, new Set(), false, undefined, false, groupOptions())
+      assert.deepEqual(model.view.needs.cards.map(card => card.kind), ['stuck'], `${where}: page`)
+      const row = model.groups[0].rows[0]
+      assert.deepEqual(row.steps.map(step => step.text), [s.foldedDone(1), ...shown.map(index => texts[index]), s.foldedRest(3)], `${where}: list`)
+      assert.deepEqual(row.steps.filter(step => step.isCurrent).map(step => step.text), [texts[work ?? 0]], `${where}: at work`)
+      const lines = boardText(view, [], s, { width: 120, isColor: false }).split('\n')
+      assert.ok(lines.some(line => line.includes(texts[stuck])), `${where}: terminal`)
     }
   }
 })

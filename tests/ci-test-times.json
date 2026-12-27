@@ -819,7 +819,7 @@
       "the watch board keeps drawing while a three second runtime ACL check runs, and refreshes never overlap": 6701,
       "three --serve run at once on a new board all report one page, round after round, and none says the question list is read-only or locked (#693)": 36656,
       "ticking and tidying from the page write progress.md the way the pane does, and a pasted block is merged into it": 1112,
-      "ticking the next step from the page still works when the step list folded it out of view": 928,
+      "ticking the next step of a long list from the page ticks that step, also when it stands past the first five": 928,
       "ticking twin steps from the page ticks each line it showed": 887,
       "tidy --agent grok leaves other agents' blocks alone": 980,
       "tidy --older 14 refuses a row that changed during the sweep": 959,

@@ -3542,7 +3542,7 @@ withLocalLock(${JSON.stringify(board.path + '.agent-board-lock')}, () => {
   }
 })
 
-test('ticking the next step from the page still works when the step list folded it out of view', { timeout: 30_000 }, async () => {
+test('ticking the next step of a long list from the page ticks that step, also when it stands past the first five', { timeout: 30_000 }, async () => {
   const board = await page(`
 ## home
 ### Long haul
