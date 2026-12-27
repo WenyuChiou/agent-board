@@ -345,15 +345,16 @@ const sectionRange = (raws: readonly string[], project: string, exact = false): 
   const lines = seenOf(raws)
   const read = (name: string): string => exact ? name.trim().toLowerCase() : name.trim().replace(/\s+/g, ' ').toLowerCase()
   const names = lines.map(line => read(PROJECT.exec(line)?.[1] ?? ''))
+  const given = read(exact ? project : project.replace(/\s#+\s*$/, ''))
   // A heading reads back without the `#` at its end, so `demo C#` is the heading `## demo C#`.
-  const target = read(exact ? project : PROJECT.exec(`## ${project.trim()}`)?.[1] ?? project)
+  const target = exact ? given : read(PROJECT.exec(`## ${given}`)?.[1] ?? given)
   // The name without a note behind it. One that starts with a bracket (`（未分類）`, `(PFC) notes`) has none, so it is
   // matched whole, or every such heading would be taken for one project.
-  const name = (target.split(/[(（·—]/)[0] ?? '').trim()
+  const name = (given.split(/[(（·—]/)[0] ?? '').trim()
   const whole = target === '' ? -1 : names.indexOf(target)
   // `demo` is also `## demo (shop)` and `## demo notes`, and `demo (shop)` is also `## demo`. `demo site` is neither
   // `## demo` nor `## demo shop`.
-  const heading = whole >= 0 || exact || name === '' ? whole : names.findIndex(one => one === name || one.startsWith(target) && /^[\s(（·—]/.test(one.slice(target.length)))
+  const heading = whole >= 0 || exact || name === '' ? whole : names.findIndex(one => one === name || one.startsWith(given) && /^[\s(（·—]/.test(one.slice(given.length)))
   if (heading < 0) return null
   const next = lines.findIndex((line, index) => index > heading && PROJECT.test(line))
 
@@ -556,13 +557,15 @@ const removeAround = (text: string, blocks: ReadonlyArray<{ span: BlockSpan; fro
   const around = blocks.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
   const isTyped = (line: number): boolean => blocks.some(({ span, from }) => from !== null && line >= from && line < span.end)
   // Compared before an emptied section goes: the typed task may be all that is left in its own.
-  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))) return null
+  const untidied = removeSpans(text, around, false)
+  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), untidied)) return null
   const kept = removeSpans(text, around), rest = linesOf(left).filter(line => line.trim() !== '')
-  // A section that stays can make another empty one removable: no line may go that stays without the typed task.
+  // A section that stays can make another empty one removable. No line may go that stays without the typed task: then the
+  // emptied sections stay as well.
   let found = 0
   for (const line of linesOf(kept)) if (line === rest[found]) found += 1
 
-  return found === rest.length ? kept : null
+  return found === rest.length ? kept : untidied
 }
 
 // `typedFrom` of a block that leaves: null too when its typed lines hold a mark that must go with it.

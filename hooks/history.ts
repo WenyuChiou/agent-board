@@ -132,18 +132,17 @@ export const sweepHistory = (text: string, now: number, days: number, s: Strings
     let summaryAt = -1
     let before: HistoryLine | null = null
     for (let index = task.line + 1; index <= end && before === null; index += 1) {
-      const shown = seen[index] ?? ''
-      if (shown === HIDDEN || !(lines[index] ?? '').includes(shown.trim())) continue
-      before = historyLineOf(shown)
+      if (seen[index] === HIDDEN) continue
+      before = historyLineOf(seen[index] ?? '')
       if (before !== null) summaryAt = index
     }
+    // A person wrote a comment on the summary line: it is not written again, so the task keeps its steps (#2876).
+    if (summaryAt >= 0 && lines[summaryAt] !== seen[summaryAt]) continue
     const dates = moving.map(one => one.day).sort()
     const from = [...dates, ...(before === null ? [] : [fullDay(before.from, now)])].sort()[0] ?? today
     const to = [...dates, ...(before === null ? [] : [fullDay(before.to, now)])].sort().at(-1) ?? today
     const at = summaryAt >= 0 ? summaryAt : firstStep.line
-    const summary = s.historyLine((before?.count ?? 0) + moving.length, from.slice(5), to.slice(5))
-    // Only the board's own words change on a summary line: a comment that a person wrote on it stays (#2876).
-    replaced.set(at, summaryAt >= 0 ? (lines[at] ?? '').replace((seen[at] ?? '').trim(), () => summary) : summary)
+    replaced.set(at, s.historyLine((before?.count ?? 0) + moving.length, from.slice(5), to.slice(5)))
     for (const one of moving) removed.add(one.line)
     // The summary line takes the place of a step it replaces.
     removed.delete(at)
