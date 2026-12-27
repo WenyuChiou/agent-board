@@ -23567,3 +23567,24 @@ test('the installed Codex Stop hook keeps the acknowledgement and logs only why 
   assert.doesNotMatch(hookLog(f), /MAILBOX/)
   await settledAtNextStop(f, nonce)
 }))
+
+test('setup names a progress file that is a link to nothing and writes nothing (#1712)', () => fixture(f => {
+  const notes = join(f.home, 'synthetic notes'), board = join(notes, 'progress.md'), gone = join(f.home, 'synthetic gone')
+  mkdirSync(notes)
+  symlinkSync(gone, board, process.platform === 'win32' ? 'junction' : 'file')
+  // A second run is told the same: the way out is the file it names, not another try.
+  for (let run = 0; run < 2; run++) {
+    const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
+    assert.notEqual(result.status, 0, result.stdout)
+    assert.doesNotMatch(result.stderr + result.stdout, /another setup was running/)
+    assert.deepEqual(JSON.parse(result.stdout).conflicts, [board], result.stdout + result.stderr)
+    assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+    assert.equal(existsSync(gone), false)
+    assert.equal(lstatSync(board).isSymbolicLink(), true)
+  }
+  // With the link out of the way, the same command sets up and makes the file.
+  unlinkSync(board)
+  const result = f.install('--agent', 'codex', '--progress-file', board, '--apply')
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(lstatSync(board).isFile(), true)
+}))
