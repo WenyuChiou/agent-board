@@ -7,7 +7,7 @@ import { stamped, stampOf, withoutStamp } from './done-stamp'
 import { localDay } from './journal'
 import { splitLines } from './lines'
 import { fallbackTitle, isAnswered, questionToken, refusesList, retainedCancelledOf } from './mirror'
-import { AUTO_END, AUTO_START, autoOf, doneKey, escapeOptionsJson, isCutMarker, isTaskComplete, NO_OPTIONS, optionsComment, parseAttrs, parseProgress, projectHead, readable, RESUME, STALE_MS } from './parse'
+import { AUTO_END, AUTO_START, autoOf, doneKey, escapeOptionsJson, isCutMarker, isTaskComplete, NO_OPTIONS, optionsComment, parseAttrs, parseProgress, readable, RESUME, STALE_MS } from './parse'
 import type { QuickEntry } from './quick'
 import type { StepRef, TaskRef } from './view'
 import { sha256 } from './sha256'
@@ -59,13 +59,14 @@ const cleanProject = (project: string): string => project.replace(/<!--|-->/g, '
 // left with nothing goes under the uncategorized heading rather than a `## ` the reader skips.
 const headingOf = (project: string, s: Strings): string => cleanProject(project) || s.uncategorized
 
-// The section a project's heading starts, by the cleaned name, else by the name as an earlier
-// version wrote it (`## a-->b`), so a second heading is not added beside it.
+// The section a project's heading starts: the heading with the whole name wherever it stands, before one that says more
+// behind it. By the cleaned name, else by the name as an earlier version wrote it (`## a-->b`), so a second heading is not
+// added beside it.
 const projectSection = (lines: readonly string[], project: string, heading: string): { heading: number; end: number } | null =>
-  sectionRange(lines, heading) ?? (heading !== project.trim() ? sectionRange(lines, project) : null)
+  sectionOfProject(lines, project) ?? sectionRange(lines, heading) ?? (heading !== project.trim() ? sectionRange(lines, project) : null)
 
 // The section a block the board writes joins (hooks/codex.ts): the same heading, letter case aside.
-// Never the first-word match a hand-kept task gets, or `my project` would join `## my other`.
+// Never a heading that says more behind the name, as a hand-kept task may get.
 export const sectionOfProject = (lines: readonly string[], project: string): { heading: number; end: number } | null => {
   const heading = cleanProject(project) || project.trim()
   return sectionRange(lines, heading, true) ?? (heading !== project.trim() ? sectionRange(lines, project, true) : null)
@@ -342,18 +343,17 @@ const trimBlankEdges = (lines: string[], at: number): void => {
 
 const sectionRange = (raws: readonly string[], project: string, exact = false): { heading: number; end: number } | null => {
   const lines = seenOf(raws)
-  const head = projectHead(project)
-  // A name that starts with a bracket (`（未分類）`, `(PFC) notes`) has no first word to match
-  // by, so it is matched whole, or every such heading would be taken for one project.
-  const heading = lines.findIndex(line => {
-    const match = PROJECT.exec(line)
-    if (match?.[1] === undefined) return false
-    const cand = match[1].trim()
-    const target = project.trim()
-    if (cand.toLowerCase() === target.toLowerCase()) return true
-    if (exact) return false
-    return head === '' ? cand === target : projectHead(cand) === head
-  })
+  const read = (name: string): string => exact ? name.trim().toLowerCase() : name.trim().replace(/\s+/g, ' ').toLowerCase()
+  const names = lines.map(line => read(PROJECT.exec(line)?.[1] ?? ''))
+  // A heading reads back without the `#` at its end, so `demo C#` is the heading `## demo C#`.
+  const target = read(exact ? project : PROJECT.exec(`## ${project.trim()}`)?.[1] ?? project)
+  // The name without a note behind it. One that starts with a bracket (`（未分類）`, `(PFC) notes`) has none, so it is
+  // matched whole, or every such heading would be taken for one project.
+  const name = (target.split(/[(（·—]/)[0] ?? '').trim()
+  const whole = target === '' ? -1 : names.indexOf(target)
+  // `demo` is also `## demo (shop)` and `## demo notes`, and `demo (shop)` is also `## demo`. `demo site` is neither
+  // `## demo` nor `## demo shop`.
+  const heading = whole >= 0 || exact || name === '' ? whole : names.findIndex(one => one === name || one.startsWith(target) && /^[\s(（·—]/.test(one.slice(target.length)))
   if (heading < 0) return null
   const next = lines.findIndex((line, index) => index > heading && PROJECT.test(line))
 
