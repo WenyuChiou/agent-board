@@ -1,7 +1,7 @@
 import type { ProgressMirror } from '../types'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { linesOf, matchesSpan, renderAutoBlock, scanBlocks, shortId, writtenResume } from './blocks'
+import { linesOf, matchesSpan, renderAutoBlock, scanBlocks, shortId, typedFrom, writtenResume } from './blocks'
 import type { BlockSpan } from './blocks'
 import { parseAttrs } from './parse'
 import type { UndoRecord } from './undo'
@@ -40,8 +40,9 @@ export const noteFor = (who: { agent?: string | undefined; session: string; resu
 // What the session would write now, and what the board read off the disk: the same function with the same fields.
 export const mirrorNote = (mirror: ProgressMirror, s: Strings = ZH_TW): NoteKey =>
   noteFor({ agent: mirror.agent, session: shortId(mirror.sessionId), resume: writtenResume(mirror) }, blockBody(mirror, s))
-export const spanNote = (lines: readonly string[], span: Pick<BlockSpan, 'session' | 'agent' | 'resume' | 'start' | 'end'>): NoteKey =>
-  noteFor(span, lines.slice(span.start + 1, span.end))
+// A task that a person typed into the block is no part of what the session writes (#2865).
+export const spanNote = (lines: readonly string[], span: Pick<BlockSpan, 'session' | 'agent' | 'resume' | 'start' | 'end' | 'isClosed'>): NoteKey =>
+  noteFor(span, lines.slice(span.start + 1, typedFrom(lines, span) ?? span.end))
 
 export const archivedNotesPath = (progressPath: string): string => `${progressPath.replace(/\.md$/i, '')}-archived-sessions.json`
 

@@ -422,6 +422,44 @@ export const matchesSpan = (span: Pick<BlockSpan, 'session' | 'agent' | 'resume'
   return true
 }
 
+// Where the lines a person typed into an agent's block start: at its second `###`, which is a hand-kept task (#1832), with the
+// blank lines above it. Whoever writes the block again leaves them, and all below them, where they are (#2865). null when there
+// are none, and when the block does not start with its own heading: which of two headings is the agent's is then not known.
+export const typedFrom = (lines: readonly string[], span: Pick<BlockSpan, 'start' | 'end' | 'isClosed'>): number | null => {
+  const inside = lines.slice(span.start + 1, span.end)
+  if (!span.isClosed || inside.filter(line => line.includes('###')).length < 2) return null
+  const seen = seenOf(lines).slice(span.start + 1, span.end)
+  const own = inside.findIndex(line => line.trim() !== '')
+  if (!TASK.test(seen[own] ?? '')) return null
+  let from = seen.findIndex((line, at) => at > own && TASK.test(line))
+  if (from < 0) return null
+  while (inside[from - 1]?.trim() === '') from -= 1
+  return span.start + 1 + from
+}
+
+// Typed lines with a comment or a code mark go with the block, as before: such a mark can change how the lines below it read, also
+// in a later write. The hidden day that the board itself puts at the end of a step that was checked off is no such mark.
+const hasMark = (typed: readonly string[]): boolean => typed.some(line => /<!--|-->|```|~~~/.test(withoutStamp(line)))
+
+// Whether a file may be written with the lines a person typed into a block still in it (#2865). `text` is the file before the
+// write, `kept` and `left` are the file after it with and without those lines. `kept` must say what `left` says (its projects,
+// every block with its lines, every task) and the typed tasks as they read in `text`, and nothing else.
+// `isBytes`: the files are in bytes, where a heading with a wide space is none, so only their projects and blocks are compared.
+export const mayKeepTyped = (text: string, isTyped: (line: number) => boolean, left: string, kept: string, isBytes = false): boolean => {
+  const typed = new Set(linesOf(text).filter((_, line) => isTyped(line)))
+  if (hasMark([...typed])) return false
+  const blocks = (file: string): string => {
+    const lines = linesOf(file)
+    return JSON.stringify([parseProgress(file).map(project => project.name),
+      scanBlocks(lines).map(span => [span.project, span.isClosed, lines.slice(span.start, span.end + 1).filter(line => !typed.has(line))])])
+  }
+  const tasks = (file: string, isShown: (line: number) => boolean = () => true): string[] =>
+    parseProgress(file).flatMap(project => project.tasks.filter(task => isShown(task.line))
+      .map(task => JSON.stringify([project.name, { ...task, line: 0, steps: task.steps.map(step => ({ ...step, line: 0 })) }])))
+
+  return blocks(kept) === blocks(left) && (isBytes || tasks(kept).sort().join('\n') === [...tasks(left), ...tasks(text, isTyped)].sort().join('\n'))
+}
+
 export const upsertAutoBlock = (text: string, mirror: ProgressMirror, s: Strings = ZH_TW): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
@@ -436,9 +474,13 @@ export const upsertAutoBlock = (text: string, mirror: ProgressMirror, s: Strings
 
   if (existing !== undefined) {
     const end = existing.isClosed ? existing.end : existing.start
-    lines.splice(existing.start, end - existing.start + 1, ...block)
+    const written = (typed: readonly string[]): string =>
+      [...lines.slice(0, existing.start), ...block.slice(0, -1), ...typed, ...block.slice(-1), ...lines.slice(end + 1)].join(eol) + eol
+    const from = typedFrom(lines, existing), left = written([])
+    if (from === null) return left
+    const kept = written(lines.slice(from, end))
 
-    return lines.join(eol) + eol
+    return mayKeepTyped(text, line => line >= from && line < end, left, kept) ? kept : left
   }
 
   return placeUnder(lines, mirror.project, block, eol, s)
@@ -490,7 +532,7 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
   }
 }
 
-export const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
+export const removeSpans = (text: string, spans: readonly BlockSpan[], isTidied = true): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
   // Every span leaves before any blank lines are collapsed (review of #2512): a hand-kept span can end with the blank lines
@@ -500,16 +542,30 @@ export const removeSpans = (text: string, spans: readonly BlockSpan[]): string =
   sorted.forEach((span, at) => { lines.splice(span.start, sizes[at]) })
   // Where each span was, once the earlier spans are gone too: the latest first, so a collapse never moves a place still to come.
   sorted.forEach((span, at) => trimBlankEdges(lines, Math.min(span.start - sizes.slice(at + 1).reduce((sum, size) => sum + size, 0), lines.length)))
-  dropEmptySections(lines, new Set(spans.map(span => span.project)))
+  if (isTidied) dropEmptySections(lines, new Set(spans.map(span => span.project)))
   while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
 
   return lines.length === 0 ? '' : lines.join(eol) + eol
 }
 
 export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string => {
-  const spans = scanBlocks(linesOf(text)).filter(span => matchesSpan(span, target, agent, resume))
+  const lines = linesOf(text)
+  const spans = scanBlocks(lines).filter(span => matchesSpan(span, target, agent, resume))
+  if (spans.length === 0) return text
+  // A task that a person typed into the block stays at its place, without the markers (#2865). Each block is asked on its own.
+  const typed = spans.map(span => ({ span, from: typedFrom(lines, span) }))
+    .map(({ span, from }) => ({ span, from: from !== null && hasMark(lines.slice(from, span.end)) ? null : from }))
+  const around = typed.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
+  const isTyped = (line: number): boolean => typed.some(({ span, from }) => from !== null && line >= from && line < span.end)
+  const left = removeSpans(text, spans)
+  // Compared before an emptied section goes: the typed task may be all that is left in its own.
+  if (around.length === spans.length || !mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))) return left
+  const kept = removeSpans(text, around), rest = linesOf(left).filter(line => line.trim() !== '')
+  // A section that stays can make another empty one removable: no line may go that stays without the typed task.
+  let found = 0
+  for (const line of linesOf(kept)) if (line === rest[found]) found += 1
 
-  return spans.length === 0 ? text : removeSpans(text, spans)
+  return found === rest.length ? kept : left
 }
 
 export const extractAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string | null => {
@@ -665,32 +721,35 @@ export const archivableAsking = (text: string, now: number, keep?: string): Aski
 
 // A block owns only its first heading (or first step when untitled); any later `###`
 // inside the markers is parsed by `parseProgress` as a separate hand-kept task (#1832).
-const hasExtraTask = (visible: readonly (string | null)[], span: BlockSpan): boolean => {
+const ownEnd = (visible: readonly (string | null)[], span: BlockSpan): number => {
   let seenOwn = false
   for (let at = span.start + 1; at < span.end; at += 1) {
     const line = visible[at] ?? ''
     if (TASK.test(line)) {
-      if (seenOwn) return true
+      if (seenOwn) return at
       seenOwn = true
     } else if (STEP.test(line)) {
       seenOwn = true
     }
   }
-  return false
+  return span.end
 }
+const hasExtraTask = (visible: readonly (string | null)[], span: BlockSpan): boolean => ownEnd(visible, span) < span.end
 
+// Judged by the agent's own task alone, as the board picks the copy it shows (hooks/runs.ts).
 const twinPeers = (spans: readonly BlockSpan[], target: BlockSpan, visible: readonly (string | null)[]) => {
   if (target.resume == null) return []
   const agent = (target.agent || 'claude').toLowerCase()
   return spans.filter(other => other.resume === target.resume && (other.agent || 'claude').toLowerCase() === agent).map(span => {
     let count = 0, complete = true
-    for (let at = span.start + 1; at < span.end; at += 1) {
+    const end = ownEnd(visible, span)
+    for (let at = span.start + 1; at < end; at += 1) {
       const m = STEP.exec(visible[at] ?? '')?.[2]
       if (m === undefined) continue
       count += 1
       if (m !== 'x' && m !== 'X' && m !== '-') complete = false
     }
-    return { span, auto: { ...span, agent: (span.agent || 'claude').toLowerCase(), resume: span.resume ?? null }, isComplete: count > 0 && complete, hasWaitingStep: isAsking(visible, span), order: span.start }
+    return { span, auto: { ...span, agent: (span.agent || 'claude').toLowerCase(), resume: span.resume ?? null }, isComplete: count > 0 && complete, hasWaitingStep: isAsking(visible, end < span.end ? { ...span, end: end - 1 } : span), order: span.start }
   })
 }
 

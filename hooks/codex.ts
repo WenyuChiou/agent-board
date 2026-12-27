@@ -2,7 +2,7 @@ import type { Strings } from './i18n'
 import { STRINGS } from './strings'
 import type { LocalAgent } from './local-agents'
 import { baseName, escapeOptionsJson, NO_OPTIONS, optionsOf, parseAttrs, parseProgress, QUESTION, RESUME, validOptions } from './parse'
-import { scanBlocks, sectionOfProject, seenOf } from './blocks'
+import { mayKeepTyped, scanBlocks, sectionOfProject, seenOf, typedFrom } from './blocks'
 import { cutLine } from './step-words'
 import { CONTROLS } from './redact'
 import type { BlockSpan } from './blocks'
@@ -523,7 +523,7 @@ export const boardConfirmedReport = (text: string, previous: CodexReport, owner:
   const at = Date.parse(attrs.updated ?? '')
   if (!Number.isFinite(at) || at < Date.parse(previous.updated)) return previous
   const steps = previous.steps.map(step => step.replace(/^(- \[)[ ~?>!](\] .*)$/, '$1x$2'))
-  const actual = lines.slice(span.start + 1, span.end)
+  const actual = lines.slice(span.start + 1, typedFrom(lines, span) ?? span.end)
   const bodyStart = previous.context !== undefined ? 2 : 1
   const hasMatchingContext = previous.context === undefined || actual.length >= 2 && Object.values(STRINGS).some(one => one.contextNote(previous.context!) === actual[1])
   if (!hasMatchingContext || actual[0] !== `### ${previous.title}`) return previous
@@ -658,8 +658,10 @@ export const claimText = (claim: AgentClaim | null): string => claim === null ? 
 
 // The full digest prevents an eight-character collision or a pasted block from acquiring ownership.
 // `claim` is the OpenCode (#1595), Codex (#1092) or Linux Antigravity CLI (#1589) process the block names: only those blocks
-// carry it, and only in progress.md. `hostOnly` marks a Windows `agy` CLI block.
-export const putCodexBlock = (text: string, report: CodexReport, owner: string, isProjectChanged = false, contextLine?: string, encode: (value: string) => string = value => value, claim: AgentClaim | null = null, hostOnly: string | null = null): string => {
+// carry it, and only in progress.md. `hostOnly` marks a Windows `agy` CLI block. A caller that gives the file's bytes, one
+// character each, gives `decode` too: the words they stand for. `isRebuilt`: the report's steps were read from this block
+// (`reportFromBlock`), those of a typed task among them, so it is replaced whole.
+export const putCodexBlock = (text: string, report: CodexReport, owner: string, isProjectChanged = false, contextLine?: string, encode: (value: string) => string = value => value, claim: AgentClaim | null = null, hostOnly: string | null = null, decode: (value: string) => string = value => value, isRebuilt = false): string => {
   if (!/^[a-f0-9]{64}$/.test(owner)) throw new Error('INVALID_OWNER')
   const id = owner.slice(0, 8)
   const agent = report.agent ?? 'codex'
@@ -676,7 +678,8 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
   const marker = `<!-- auto session=${id} agent=${agent} source=${agent}-local owner=${owner} state=${report.state} updated=${report.updated}${replied}${resume}${run}${ended}${liveness} -->`
   const eol = text.includes('\r\n') ? '\r\n' : '\n'
   const note = contextLine ?? (report.context === undefined ? undefined : STRINGS['zh-TW'].contextNote(report.context))
-  const block = [marker, `### ${report.title}`, ...(note === undefined ? [] : [note]), ...stepLines(report, owner, true, report.approval, encode), `<!-- /auto session=${id} -->`].join(eol)
+  const own = [marker, `### ${report.title}`, ...(note === undefined ? [] : [note]), ...stepLines(report, owner, true, report.approval, encode)], closing = `<!-- /auto session=${id} -->`
+  const block = [...own, closing].join(eol)
   // Use the board's scanner: Markdown examples are not task ownership, and a
   // missing close must never reach past the next project or another agent's block.
   // Keep raw CR bytes in these lines so offsets preserve even mixed line endings.
@@ -713,10 +716,20 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
     // Only a report that changes the project moves the block (#246). Any other write keeps
     // its place, so a block someone moved, or a heading the parser reads differently, stays.
     const project = isProjectChanged ? parseProgress(`## ${existing.project}`)[0] : undefined
+    // What a person typed below the agent's own lines stays where it is (#2865). It is looked for in the text as the board reads
+    // it: in the file's bytes a wide space after `###` is no space. Both readings must find this same block, before and after.
+    const words = !isRebuilt && existing.isClosed && lines.slice(existing.start, existing.end).filter(line => line.includes('###')).length > 1 ? decode(text) : null
+    const read = words?.split('\n'), same = read === undefined ? undefined : localBlockSpans(read, owner, agent, report.session)?.[0]
+    const from = read === undefined || same?.start !== existing.start || same.end !== existing.end ? null : typedFrom(read, same)
     // Compare names as the parser reads them: it drops a heading's trailing `#`.
-    next = isProjectChanged && project?.name !== (parseProgress(`## ${report.project}`)[0]?.name ?? report.project)
-      ? append(text.slice(0, offset(existing.start)) + text.slice(offset(last + 1)))
-      : text.slice(0, offset(existing.start)) + block + text.slice(end)
+    const isMoved = isProjectChanged && project?.name !== (parseProgress(`## ${report.project}`)[0]?.name ?? report.project)
+    const written = (typed: string): string => isMoved ? append(text.slice(0, offset(existing.start)) + typed + text.slice(offset(last + 1)))
+      : text.slice(0, offset(existing.start)) + own.join(eol) + eol + typed + closing + text.slice(end)
+    next = written('')
+    if (from !== null) {
+      const kept = written(text.slice(offset(from), offset(existing.end))), isTyped = (line: number): boolean => line >= from && line < existing.end
+      if (mayKeepTyped(text, isTyped, next, kept, true) && mayKeepTyped(decode(text), isTyped, decode(next), decode(kept))) next = kept
+    }
   } else {
     next = append(text)
   }

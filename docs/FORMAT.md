@@ -210,7 +210,7 @@ leave these local bindings to the host integration. The local writer checks each
 
 Between the markers, in this order:
 
-1. `### title`, one line, exactly one per block. It names the outcome in plain words. Put it directly under the start marker. A block can hold a second `###`, but the pane reads it as a separate hand-kept task, without the block's state.
+1. `### title`, one line, exactly one per block. It names the outcome in plain words. Put it directly under the start marker. A block can hold a second `###`, but the pane reads it as a separate hand-kept task, without the block's state. The installed writers leave such a task where it is, with every line below it, when they write or remove the block. They take it along when those lines hold a comment or a code fence, and when another line of the file would then read differently.
 2. Optional `> ` lines. By habit the first is a status line for people (the pane's writer puts the state, branch and pull request there, in the pane's language: `等你回覆 · fix/webhook-retry · PR #482 · CI 跑中` in zh-TW; see [Language](#language)). The pane does not read it.
 3. Optional `> Context: …` (or `> 背景：…`), the background line.
 4. Steps, one line each, in the order they will be done. Nesting is allowed; the pane's own writer writes a flat list.
@@ -227,7 +227,7 @@ Put the block under the `## project` heading of its repository, after what is al
 Agents use the report command; these write rules apply to writer implementations and to the manual fallback only when the command is missing.
 
 1. One block per session. Reuse the same `session` id for the whole session.
-2. Rewrite only between your own markers. Replace the whole block each time; it is derived state.
+2. Rewrite only between your own markers. Replace the whole block each time; it is derived state. Only a second `###` in it is not yours: leave that heading and the lines below it as they are.
 3. Never edit, move or delete another session's block, or anything outside your own markers. Leave every other line as it is.
 4. Keep both markers. A block without an end marker still reads (up to the first blank line, a second `###`, the next block or the next `##`), but it is never archived, and when a writer updates or removes that session's block it replaces or removes only the opening marker line, leaving the lines below it and everything after them as plain text. One that a `##` heading, a block start or a block end follows, or any block with no end marker once `progress.md` has stayed unchanged for 10 seconds, was cut off by a write that never finished: the questions on the board are read without waiting for it, its own questions stay as they were until it has its end marker again (none is counted as answered or gone, and none is recorded anew), its `[?]` steps still wait on the person (each shown by its saved question when one was recorded, otherwise as written and not yet recorded), and the pane, page and board script note it in the folded Board health section or at the bottom, naming the agent and date rather than a line number or session id. A block whose end marker was itself cut is named by the warning about a cut marker instead. While the file is still changing, one followed by nothing but other text (a step after a blank line, a fence, a comment) or at the end of the file may still be being written, and the questions wait for it.
 5. Update `updated=` on every write. Update `state=` whenever it changes.

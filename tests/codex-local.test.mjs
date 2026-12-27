@@ -23755,3 +23755,277 @@ test('a disk that refuses to take a file leaves the old one, and the next setup 
   assert.equal(next.status, 0, next.stderr + next.stdout)
   assert.equal(readFileSync(f.script, 'utf8'), state.wanted.script)
 }))
+
+// The marker that closes a block is a comment, so in a preview the place under the agent's last step looks free, and a person
+// may type a task of their own there. docs/FORMAT.md (Body): such a second `###` is a hand-kept task (#2865).
+const TYPED = ['### Call the reviewer', '- [ ] Ask about staging', '> Before Friday.']
+const typeInBlock = (f, typed = TYPED, below = []) => {
+  const text = readFileSync(f.progress, 'utf8'), eol = text.includes('\r\n') ? '\r\n' : '\n'
+  assert.equal(text.split('<!-- /auto').length, 2, text)
+  f.save(f.progress, text.replace('<!-- /auto', () => `${['', ...typed].join(eol)}${eol}<!-- /auto`) + below.map(line => line + eol).join(''))
+}
+// Every task as the board reads it: its project, its title, whether it is an agent's, and its steps and notes.
+const tasksRead = async text => {
+  const { parseProgress } = await importTs('../hooks/parse.ts')
+  return parseProgress(text).flatMap(project => project.tasks.map(task => [project.name, task.title, task.auto === null ? 'person' : 'agent', task.steps.map(step => step.raw.trim()), task.notes]))
+}
+const typedIn = project => [project, 'Call the reviewer', 'person', ['- [ ] Ask about staging'], ['Before Friday.']]
+
+test('a task typed inside the block of an agent stays in the file through its next reports (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  for (const eol of ['\n', '\r\n']) {
+    f.save(f.progress, '')
+    assert.equal(f.report().status, 0)
+    const [[project]] = await tasksRead(readFileSync(f.progress, 'utf8'))
+    f.save(f.progress, readFileSync(f.progress, 'utf8').replaceAll('\n', eol))
+    typeInBlock(f)
+    const typed = `${eol}${eol}${TYPED.join(eol)}${eol}<!-- /auto`
+    for (const [state, steps] of [['working', ['- [x] Real task', '- [~] Next task']], ['done', ['- [x] Real task', '- [x] Next task']]]) {
+      assert.equal(f.report(state, steps).status, 0)
+      const text = readFileSync(f.progress, 'utf8')
+      assert.deepEqual(await tasksRead(text), [[project, 'Task', 'agent', steps, []], typedIn(project)])
+      assert.ok(text.includes(`${steps[1]}${typed}`), text)
+    }
+  }
+}))
+
+test('a task typed inside the block of an agent keeps its open steps after one is checked off on the board (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  for (const eol of ['\n', '\r\n']) {
+    f.save(f.progress, '')
+    assert.equal(f.report().status, 0)
+    f.save(f.progress, readFileSync(f.progress, 'utf8').replaceAll('\n', eol))
+    typeInBlock(f, ['### Call the reviewer', '- [ ] Find the number', '- [ ] Ask about staging'])
+    const pressed = f.command(['--keys', 'down x'])
+    assert.equal(pressed.status, 0, pressed.stderr)
+    // The board puts a hidden day at the end of a step that a person checks off.
+    const lines = readFileSync(f.progress, 'utf8').split(eol), at = lines.indexOf('### Call the reviewer')
+    assert.match(lines[at + 1], /^- \[x\] Find the number <!-- done \d{4}-\d\d-\d\d -->$/)
+    const typed = lines.slice(at, at + 3)
+    assert.equal(f.report('working', ['- [x] Real task', '- [~] Next task']).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`- [~] Next task${eol}${eol}${typed.join(eol)}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
+    // The report that moves its block leaves the checked step where it is, too.
+    const moved = f.command(['--codex-report'], { title: 'Task', state: 'working', steps: ['- [~] Next task'], project: 'Elsewhere' })
+    assert.equal(moved.status, 0, moved.stderr)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(typed.join(eol)), readFileSync(f.progress, 'utf8'))
+  }
+}))
+
+test('a typed task with wide spaces is read by a report as the board reads it (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.report().status, 0)
+  const [[project]] = await tasksRead(readFileSync(f.progress, 'utf8'))
+  typeInBlock(f, ['###\u3000我的任務', '- [ ] 先問一下', '', '###\u3000再一個', '- [ ]\u3000再問一次'], ['', '### 下面的任務', '- [ ] 留在這裡'])
+  const typed = text => text.slice(text.indexOf('###\u3000'))
+  const before = typed(readFileSync(f.progress, 'utf8'))
+  assert.equal(f.report('working', ['- [x] Real task']).status, 0)
+  assert.equal(typed(readFileSync(f.progress, 'utf8')), before)
+  assert.deepEqual(await tasksRead(readFileSync(f.progress, 'utf8')), [
+    [project, 'Task', 'agent', ['- [x] Real task'], []],
+    [project, '我的任務', 'person', ['- [ ] 先問一下'], []],
+    [project, '再一個', 'person', ['- [ ]\u3000再問一次'], []],
+    [project, '下面的任務', 'person', ['- [ ] 留在這裡'], []],
+  ])
+}))
+
+test('a report after a lost record leaves a task typed inside the block where it was typed (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart()
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [~] Real task'] }).status, 0)
+  const [[project]] = await tasksRead(readFileSync(f.progress, 'utf8'))
+  typeInBlock(f)
+  zeroRecord(f)
+  assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [x] Real task'] }).status, 0)
+  assert.deepEqual(await tasksRead(readFileSync(f.progress, 'utf8')), [[project, 'Task', 'agent', ['- [x] Real task'], []], typedIn(project)])
+}))
+
+test('a lost record is not rebuilt over a typed task with a comment or an example in it (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
+  // With a wide space in a marker or before a code fence, the board and a reader of single bytes see the end of the block at two places.
+  for (const [name, more, below] of [
+    ['a comment', ['<!-- a note -->'], []],
+    ['a code fence', ['\u3000~~~', '<!-- /auto -->', '\u3000~~~'], ['', '## Next', '### Another task', '- [ ] Keep me']],
+    ['a comment of two lines and an end marker', ['<!-- note', 'ends -->', '<!--\u3000/auto -->', '##\u3000Next', '### Another task', '- [ ] Keep me'], []],
+  ]) {
+    f.save(f.progress, '')
+    assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
+    assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [~] Real task'] }).status, 0, name)
+    typeInBlock(f, [...TYPED, ...more], below)
+    const before = readFileSync(f.progress, 'utf8')
+    zeroRecord(f)
+    assert.equal(event('UserPromptSubmit', `${name} 2`, { prompt: 'Go on' }).status, 1, name)
+    assert.equal(readFileSync(f.progress, 'utf8'), before, name)
+  }
+}))
+
+test('a hook event after a lost record keeps every step of the block, a typed one among them (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
+  for (const [name, isOwnEmpty, typed] of [
+    ['a typed task', false, ['### Mine', '- [ ] My step']],
+    ['a wide space in a heading', false, ['###\u3000Mine', '- [ ] My step']],
+    // The hook looks for the end in the file's bytes, where a wide space is no space, and writes up to the second marker.
+    ['a wide space in an end marker', false, ['### Mine', '- [ ] My step', '<!--\u3000/auto -->']],
+    ['a cut comment above a marker with a wide space', false, ['<!-- question=', '### Mine', '- [ ] My step', '<!--\u3000/auto session=bbbb2222 -->']],
+    ['no step of the agent', true, ['### Mine', '- [ ] My step']],
+  ]) {
+    f.save(f.progress, '')
+    assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
+    assert.equal(f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps: ['- [~] Real task'] }).status, 0, name)
+    const [[project]] = await tasksRead(readFileSync(f.progress, 'utf8'))
+    typeInBlock(f, typed)
+    if (isOwnEmpty) f.save(f.progress, readFileSync(f.progress, 'utf8').replace(/^- \[~\] Real task\r?\n/m, ''))
+    zeroRecord(f)
+    assert.equal(event('UserPromptSubmit', `${name} 2`, { prompt: 'Go on' }).status, 0, name)
+    assert.deepEqual(await tasksRead(readFileSync(f.progress, 'utf8')), [[project, 'Task', 'agent', [...isOwnEmpty ? [] : ['- [~] Real task'], '- [ ] My step'], []]], name)
+  }
+}))
+
+test('a lost record beside a typed task that was checked off in part changes no line until the next report (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  const next = secondsApart(), event = eventLater(f, next)
+  const report = steps => f.command(['--codex-report', ...next()], { title: 'Task', state: 'working', steps })
+  for (const eol of ['\n', '\r\n']) {
+    const name = JSON.stringify(eol)
+    f.save(f.progress, '')
+    assert.equal(event('UserPromptSubmit', `${name} 1`).status, 0, name)
+    assert.equal(report(['- [~] Real task']).status, 0, name)
+    f.save(f.progress, readFileSync(f.progress, 'utf8').replaceAll(/\r?\n/g, eol))
+    typeInBlock(f, ['### Call the reviewer', '- [ ] Find the number', '- [ ] Ask about staging'])
+    const pressed = f.command(['--keys', 'down x'])
+    assert.equal(pressed.status, 0, pressed.stderr)
+    const before = readFileSync(f.progress, 'utf8'), lines = before.split(eol), at = lines.indexOf('### Call the reviewer'), typed = lines.slice(at - 1, at + 3).join(eol)
+    assert.match(typed, /- \[x\] Find the number <!-- done \d{4}-\d\d-\d\d -->/)
+    zeroRecord(f)
+    // The hook cannot tell whose step holds the hidden day: it refuses the event, as on a board with any other comment in the block.
+    assert.equal(event('UserPromptSubmit', `${name} 2`, { prompt: 'Go on' }).status, 1, name)
+    assert.equal(readFileSync(f.progress, 'utf8'), before, name)
+    assert.equal(report(['- [~] Continue']).status, 0, name)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`- [~] Continue${eol}${typed}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
+    assert.equal(event('UserPromptSubmit', `${name} 4`, { prompt: 'Go on' }).status, 0, name)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`- [~] Continue${eol}${typed}${eol}<!-- /auto`), readFileSync(f.progress, 'utf8'))
+  }
+}))
+
+test('a report that moves its block to another project leaves a typed task where it was typed (#2865)', () => fixture(async f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.report().status, 0)
+  const [[project]] = await tasksRead(readFileSync(f.progress, 'utf8'))
+  typeInBlock(f)
+  assert.equal(f.command(['--codex-report'], { project: 'Synthetic other', title: 'Task', state: 'working', steps: ['- [~] Real task'] }).status, 0)
+  assert.deepEqual(await tasksRead(readFileSync(f.progress, 'utf8')), [typedIn(project), ['Synthetic other', 'Task', 'agent', ['- [~] Real task'], []]])
+}))
+
+// Codex's reporter from the source: a block of one conversation, and its next report into any text around it.
+const typedBoard = async () => {
+  const { boardConfirmedReport, putCodexBlock } = await importTs('../hooks/codex.ts')
+  const latin1 = text => Buffer.from(text).toString('latin1'), utf8 = text => Buffer.from(text, 'latin1').toString()
+  const id = 'typed-task-fixture', owner = createHash('sha256').update(`codex:${id}`).digest('hex')
+  const report = { session: id, agent: 'codex', turn: null, state: 'working', title: 'Task', project: 'Demo', steps: ['- [~] Real task'], updated: '2026-12-27T00:00:00Z' }
+  // As a hook writes it: the file's bytes, one character each, and the words they stand for.
+  const write = (text, more = { steps: ['- [x] Real task'] }) => utf8(putCodexBlock(latin1(text), { ...report, ...more }, owner, more.project !== undefined, undefined, latin1, null, null, utf8))
+  return { block: more => putCodexBlock('', { ...report, ...more }, owner).trim().split('\n').slice(1), write, confirmed: text => boardConfirmedReport(text, report, owner) }
+}
+const CUT = '<!-- auto session=aaaa1111 agent=codex state=working updated=2026-12-27T00:00:00Z -->'
+const MINE = ['### Mine', '- [ ] My step', '> A note.']
+const BELOW = ['- [ ] Stays below', '', '### Below', '- [ ] Its own step', '']
+
+test('a report changes only the lines of the agent when a person typed below them (#2865)', async () => {
+  const { block, write } = await typedBoard(), own = block(), done = block({ steps: ['- [x] Real task'] })
+  const textOf = (lines, before, inside, after) => ['## Demo', '### Above', '- [ ] Stays above', ...before, ...lines.slice(0, -1), ...inside, lines.at(-1), ...after].join('\n')
+  for (const [name, before, inside, after] of [
+    ['at the end of the file', [], ['', ...MINE], []],
+    ['a step without a heading right below the block', [], MINE, BELOW],
+    ['two tasks and a line of text', [], [...MINE, '', '### Mine too', '# A line'], BELOW],
+    ['wide spaces', [], ['###\u3000我的任務', '- [ ]\u3000先問'], BELOW],
+    ['right after a block that was cut off', [CUT], MINE, BELOW],
+    ['a block below that is cut off', [], MINE, ['- [ ] Stays below', CUT, '### Cut off', '- [~] Its step', '']],
+    ['a comment and an example that stay open', [], MINE, ['### Below', '```', '<!-- still open', '']],
+  ]) assert.equal(write(textOf(own, before, inside, after)), textOf(done, before, inside, after), name)
+})
+
+test('typed lines with a comment or a code fence go with the block, as before (#2865)', async () => {
+  const { block, write } = await typedBoard(), own = block()
+  for (const typed of [[...MINE, '<!-- a note -->'], ['<!-- a note -->### Mine', '- [ ] My step'], [...MINE, '<!-- a note', 'on two lines -->'], [...MINE, '```', 'An example', '```'], [...MINE, '\u3000~~~', '\u3000~~~'], [...MINE, '<!--/auto session=bbbb2222 -->']]) {
+    const text = write(['## Demo', ...own.slice(0, -1), ...typed, own.at(-1), ''].join('\n'))
+    assert.equal(text, ['## Demo', ...block({ steps: ['- [x] Real task'] }), ''].join('\n'), typed.join())
+  }
+  // A comment among the typed lines ends the cut-off marker above the block, and the heading it hides below is not found: the
+  // moved block would go to the end of the file, into an example that only the board sees, or into a comment.
+  for (const open of ['\u3000~~~', '<!-- open']) {
+    const text = ['## Demo', '<!-- question=', ...own.slice(0, -1), '<!-- a note -->### Mine', '- [ ] My step', own.at(-1), '-->## Later', '## End', open, ''].join('\n')
+    assert.deepEqual(await tasksRead(write(text, { project: 'Later', steps: ['- [~] New step'] })), [['Later', 'Task', 'agent', ['- [~] New step'], []]], open)
+  }
+  // Without the end marker below it, a cut-off marker opens a comment that ends in front of a heading, and the block would be put
+  // under that heading: into an example that only the board sees, or into a comment.
+  for (const after of [['\u3000~~~', '## End', '\u3000~~~'], ['<!-- open', '-->## End']]) {
+    const text = ['## Demo', ...own.slice(0, -1), ...MINE, '<!-- question=', own.at(-1), '-->## Later', ...after, ''].join('\n')
+    assert.deepEqual(await tasksRead(write(text, { project: 'Later', steps: ['- [~] New step'] })), [['Later', 'Task', 'agent', ['- [~] New step'], []]], after[0])
+  }
+  // Such a marker makes the section look cut off, so a moved block and every later report would go to the end of the file, into
+  // what nobody closed there. With a wide space the example is open only for the board, not in the file's bytes.
+  for (const open of ['~~~', '<!-- open', '\u3000~~~']) {
+    const text = ['## Demo', ...own.slice(0, -1), ...MINE, '<!-- /auto session=bbbb2222 -->', own.at(-1), '', '## Later', open].join('\n')
+    // In its place the block is written as before, too: the next report of the project finds an even section.
+    assert.doesNotMatch(write(text), /bbbb2222|### Mine/, open)
+    const next = write(text, { project: 'demo', steps: ['- [~] New step'] })
+    assert.deepEqual(await tasksRead(next), [['Demo', 'Task', 'agent', ['- [~] New step'], []]], open)
+    assert.ok(next.endsWith(`## Later\n${open}`), next)
+  }
+})
+
+test('a block that moves takes the typed lines along when a note below would join them (#2865)', async () => {
+  const { block, write } = await typedBoard(), own = block()
+  // The marker that was cut off hides the note, until the start marker of the moved block stands behind it.
+  const moved = typed => write(['## Demo', ...own.slice(0, -1), ...typed, own.at(-1), '<!-- aut', '> note', '-->## Later', ''].join('\n'), { project: 'demo', steps: ['- [~] New step'] })
+  assert.equal(moved(MINE), moved([]))
+})
+
+test('a block without a clear own part is written as before (#2865)', async () => {
+  const { block, write } = await typedBoard(), own = block(), done = block({ steps: ['- [x] Real task'] })
+  const whole = (lines, after = BELOW) => ['## Demo', ...lines, ...after].join('\n')
+  // A step above the agent's heading: the old lines of the agent do not stay as a task of the person.
+  assert.equal(write(whole([own[0], '- [ ] Added', ...own.slice(1)])), whole(done))
+  // A comment that the agent's old lines leave open: without them the typed line would read differently.
+  assert.equal(write(whole([...own.slice(0, -1), '<!-- a note', '-->### Mine', '- [ ] My step', own.at(-1)])), whole(done))
+  // No closing marker: only the marker line is the agent's.
+  assert.equal(write(whole([...own.slice(0, -1), ...MINE])), whole([...done, ...own.slice(1, -1), ...MINE]))
+})
+
+test('archiving a conversation with two blocks takes the older one along when a person typed into the newer one (#2865)', async () => {
+  const { takeTask } = await importTs('../hooks/blocks.ts'), { parseProgress } = await importTs('../hooks/parse.ts'), { foldRuns } = await importTs('../hooks/runs.ts')
+  const now = Date.parse('2026-12-27T01:00:00Z'), resume = 'cccc3333-0000-4000-8000-000000000003'
+  const block = (session, state, minute, lines) => [`<!-- auto session=${session} agent=codex state=${state} updated=2026-12-27T00:${minute}:00Z resume=${resume} -->`, '### Task', ...lines, `<!-- /auto session=${session} -->`]
+  const text = ['## Demo', ...block('bbbb2222', 'done', 10, ['- [x] First']), '', ...block('aaaa1111', 'waiting', 20, ['- [x] First', ...MINE]), ''].join('\n')
+  // The board judges each block by the agent's own steps, and shows the newer one.
+  const [shown] = foldRuns(parseProgress(text), { now }).projects.flatMap(project => project.tasks).filter(task => task.auto !== null)
+  assert.equal(shown.auto.session, 'aaaa1111')
+  const taken = takeTask(text, { project: 'Demo', title: 'Task', line: shown.line, session: 'aaaa1111' }, now)
+  assert.deepEqual(taken.spans.map(span => span.session).sort(), ['aaaa1111', 'bbbb2222'])
+  assert.deepEqual(parseProgress(taken.text).flatMap(project => project.tasks), [])
+})
+
+test('a question on the last line of a block that was cut off still counts when a conversation is tidied (#2865)', async () => {
+  const { takeArchivable, takeTask } = await importTs('../hooks/blocks.ts')
+  const now = Date.parse('2026-12-27T00:35:00Z'), resume = 'cccc3333-0000-4000-8000-000000000003'
+  const block = (session, state, minute, title, step) => [`<!-- auto session=${session} agent=codex state=${state} updated=2026-12-27T00:${minute}:00Z resume=${resume} -->`, `### ${title}`, step]
+  const text = ['## Demo',
+    ...block('aaaa1111', 'working', 10, 'Working', '- [~] First'), '<!-- /auto session=aaaa1111 -->', '',
+    ...block('bbbb2222', 'done', 20, 'Finished', '- [x] First'), '<!-- /auto session=bbbb2222 -->', '',
+    ...block('dddd4444', 'waiting', 30, 'Asking', '- [?] Which one?'), ''].join('\n')
+  // The board shows the block that asks, so taking the finished one away takes nothing else along.
+  const tidied = takeArchivable(text, now, undefined, undefined, true)
+  assert.deepEqual([tidied.entries.length, tidied.text.includes('### Working'), tidied.text.includes('### Finished')], [1, true, false])
+  const taken = takeTask(text, { project: 'Demo', title: 'Finished', line: text.split('\n').indexOf('### Finished'), session: 'bbbb2222' }, now)
+  assert.deepEqual(taken.spans.map(span => span.session), ['bbbb2222'])
+})
+
+test('a task typed inside the block does not keep the board from telling the agent that its task is done (#2865)', async () => {
+  const { block, confirmed } = await typedBoard()
+  const done = block({ state: 'done', steps: ['- [x] Real task'], updated: '2026-12-27T00:05:00Z' })
+  for (const inside of [[], ['', ...MINE]]) {
+    const { state, steps } = confirmed(['## Demo', ...done.slice(0, -1), ...inside, done.at(-1), ''].join('\n'))
+    assert.deepEqual([state, steps], ['done', ['- [x] Real task']])
+  }
+})
