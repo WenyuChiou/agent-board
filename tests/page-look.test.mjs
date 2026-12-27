@@ -1587,7 +1587,7 @@ test('a working row on a `[>]` step shows what it waits on', async () => {
   const text = [
     block(1, 'Ship the menu', 'working', 6, '- [x] Write it', '- [>] Wait for CI — run 42', '- [ ] Merge'),
     block(2, 'Fix the search', 'working', 2, '- [>] Wait for Sam', '- [~] Write the test'),
-    // A long list folds the step at work away, so the first open one stands on the row.
+    // A long list shows the step at work, however late it stands among the open ones (#2880).
     block(4, 'Print the labels', 'working', 4, '- [>] Wait for the proof', '- [ ] Two', '- [ ] Three', '- [ ] Four', '- [ ] Five', '- [~] Cut them', '- [ ] Pack'),
     // The session ended there: nothing says that the step still moves.
     block(3, 'Convert the images', 'ended', 90, '- [>] Wait for the upload'),
@@ -1611,7 +1611,7 @@ test('a working row on a `[>]` step shows what it waits on', async () => {
     assert.deepEqual(steps, {
       'Ship the menu': { step: '◐ Wait for CI — run 42', full: 'Wait for CI — run 42', mark: ['◐', 'img', words, words] },
       'Fix the search': { step: 'Write the test', full: 'Write the test', mark: undefined },
-      'Print the labels': { step: 'Wait for the proof', full: 'Wait for the proof', mark: undefined },
+      'Print the labels': { step: 'Cut them', full: 'Cut them', mark: undefined },
       'Convert the images': { step: 'Wait for the upload', full: 'Wait for the upload', mark: undefined },
     })
   }

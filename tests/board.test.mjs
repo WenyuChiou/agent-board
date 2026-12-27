@@ -3406,7 +3406,7 @@ test('a saved checkbox press refuses after another card moves its twin lines (#1
 for (const ordering of ['lock', 'retry', 'readback', 'replacement', 'folded-visible', 'folded-lock', 'card-lock', 'card-readback', 'untitled-lock']) test('a checkbox keeps its original twin through the actual write boundary: ' + ordering, { timeout: 30_000 }, async () => {
   const isLocked = ordering.endsWith('lock')
   const isCards = ordering.startsWith('card-')
-  const isHiddenNext = ordering === 'folded-lock'
+  const isLateNext = ordering === 'folded-lock'
   const isFoldedVisible = ordering === 'folded-visible'
   const isUntitled = ordering === 'untitled-lock'
   const faults = mkdtempSync(join(tmpdir(), 'board-checkbox-write-'))
@@ -3451,17 +3451,17 @@ syncBuiltinESMExports()
   let board, holder, holderExit, watcher
   try {
     const twins = '### Twin steps\n- [ ] Inspect the map\n- [ ] Inspect the map\n'
-    const manual = isUntitled ? '## Untitled project\n' + twins.replace('### Twin steps\n', '') : isCards ? twins.repeat(2) : isHiddenNext ? '### Twin steps\n' + Array.from({ length: 5 }, (_, i) => '- [ ] Ordinary step ' + i + '\n').join('') + '- [~] Inspect the map\n- [~] Inspect the map\n' : isFoldedVisible ? '### Twin steps\n- [x] Completed one\n- [x] Completed two\n' + '- [ ] Inspect the map\n'.repeat(6) : twins
+    const manual = isUntitled ? '## Untitled project\n' + twins.replace('### Twin steps\n', '') : isCards ? twins.repeat(2) : isLateNext ? '### Twin steps\n' + Array.from({ length: 5 }, (_, i) => '- [ ] Ordinary step ' + i + '\n').join('') + '- [~] Inspect the map\n- [~] Inspect the map\n' : isFoldedVisible ? '### Twin steps\n- [x] Completed one\n- [x] Completed two\n' + '- [ ] Inspect the map\n'.repeat(6) : twins
     board = await page('## home\n### Earlier card\n- [ ] Check the sample\n' + manual, env, [], undefined, BOARD_SCRIPT, (_dir, path) => { env.AGENT_BOARD_TEST_CHECKBOX_PROGRESS = path })
     const row = isUntitled ? (await board.rows()).find(one => one.project === 'Untitled project' && one.title === EN.unnamed) : isCards ? (await board.rows()).filter(one => one.title === 'Twin steps').at(-1) : await board.rowOf('Twin steps')
     const before = readFileSync(board.path, 'utf8')
-    const shifted = isUntitled ? before.replace('## Untitled project', '> Synthetic extra context\n## Untitled project') : isFoldedVisible ? before : isHiddenNext ? before.replace('- [ ] Check the sample\n', '') : before.replace('### Twin steps', '> Synthetic extra context\n### Twin steps')
+    const shifted = isUntitled ? before.replace('## Untitled project', '> Synthetic extra context\n## Untitled project') : isFoldedVisible ? before : isLateNext ? before.replace('- [ ] Check the sample\n', '') : before.replace('### Twin steps', '> Synthetic extra context\n### Twin steps')
     const replaced = before.replace('### Twin steps', '### Replacement task')
     const at = before.lastIndexOf('### Twin steps')
     const changedCard = before.slice(0, at) + before.slice(at).replace('### Twin steps\n', '### Twin steps\n> Changed selected card\n')
     const visible = row.steps.filter(step => step.text === 'Inspect the map' && typeof step.fileLine === 'number')
-    const body = { key: row.key, type: 'tick', text: 'Inspect the map', line: isHiddenNext ? row.nextFileLine : visible[1].fileLine, fp: row.tickFp }
-    if (isHiddenNext) assert.ok(row.steps.every(step => step.fileLine !== row.nextFileLine), 'the primary target is outside the folded display')
+    const body = { key: row.key, type: 'tick', text: 'Inspect the map', line: isLateNext ? row.nextFileLine : visible[1].fileLine, fp: row.tickFp }
+    if (isLateNext) assert.deepEqual(visible.map(step => step.fileLine), [row.nextFileLine], 'the list shows the primary target and folds its twin away')
     if (isLocked) {
       const worker = join(faults, 'holder.mjs')
       writeFileSync(worker, `import { withLocalLock } from ${JSON.stringify(new URL('../scripts/local-lock.ts', import.meta.url).href)}
@@ -3510,12 +3510,12 @@ withLocalLock(${JSON.stringify(board.path + '.agent-board-lock')}, () => {
       assert.equal(ordering.endsWith('readback') || isFoldedVisible, false, 'a landed tick or a fresh visible checkbox must remain a single completed action')
       assert.equal(after, shifted)
       assert.doesNotMatch(journal, /Inspect the map/)
-    } else if (isCards || isHiddenNext || isFoldedVisible || isUntitled) {
+    } else if (isCards || isLateNext || isFoldedVisible || isUntitled) {
       assert.equal(response.status, 200, response.body)
       const expected = shifted.split('\n')
       const header = isUntitled ? expected.indexOf('## Untitled project') : isCards ? expected.lastIndexOf('### Twin steps') : expected.indexOf('### Twin steps')
-      const target = header + (isHiddenNext ? 6 : isFoldedVisible ? 4 : 2)
-      const raw = isHiddenNext ? '- [~] Inspect the map' : '- [ ] Inspect the map'
+      const target = header + (isLateNext ? 6 : isFoldedVisible ? 4 : 2)
+      const raw = isLateNext ? '- [~] Inspect the map' : '- [ ] Inspect the map'
       assert.equal(expected[target], raw)
       const actual = after.split('\n')
       assert.match(actual[target], /^- \[x\] Inspect the map <!-- done \d{4}-\d\d-\d\d -->$/)
