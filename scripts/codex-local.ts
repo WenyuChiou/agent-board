@@ -2604,6 +2604,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   // For doctor and Settings a missing progress.md is no broken setup: the next report makes it again.
   if (!remove && local?.inspectSetup === undefined && readLocal(progress) === null) {
+    // A link to nothing also reads as missing, but setup makes no file in a link's place: it names the link (#1712).
+    if (isTaken(progress)) conflicts.push(progress)
     before.set(progress, NO_PATH)
     changes.push({ file: progress, action: 'create' })
   }
@@ -2622,7 +2624,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const real = realNameOf(file), list = realNameOf(pendingFile(one))
     return folderKey(file) === folderKey(pendingFile(one)) || realOf(file) !== null && realOf(file) === realOf(pendingFile(one)) || real !== null && list !== null && folderKey(real) === folderKey(list)
   }
-  if (!remove && localAgents.some(one => isPendingList(progress, one))) conflicts.push(progress)
+  if (!remove && !conflicts.includes(progress) && localAgents.some(one => isPendingList(progress, one))) conflicts.push(progress)
   // A .new copy is due, so setup would write its pending list first: a file there that is not a list stops it before that.
   const ownList = before.get(pendingFile(agent)) ?? NO_PATH
   const isCopyDue = keptText.some(one => changes.some(change => change.file === one.beside))
