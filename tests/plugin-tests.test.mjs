@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -176,4 +178,55 @@ test('main honors CI_TEST_PART and rejects invalid part values (#2173)', async (
     assert.equal(badCode, 1)
     assert.equal(calls, 0)
   }
+})
+
+test('a warning between two pieces of the report, cut inside a letter, leaves the report whole (#1425)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'plugin-tests-'))
+  try {
+    const file = 'tests/a.test.ts', title = 'réponse', child = join(root, 'child.mjs')
+    await writeFile(child, `const text = Buffer.from(${JSON.stringify(report(file, [{ ...pass, title }]))}), cut = text.indexOf(Buffer.from('é')) + 1
+process.stdout.write(text.subarray(0, cut))
+setTimeout(() => process.stderr.write('a warning\\n'), 150)
+setTimeout(() => process.stdout.write(text.subarray(cut)), 300)
+`)
+    const result = await runChild(file, `node "${child}"`, 'win32')
+    assert.equal(failureReason(file, result), null, result.output)
+    assert.ok(result.output.includes(title), result.output)
+    assert.match(result.output, /^a warning$/m)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a folder that cannot be read is named, the files elsewhere still run, and the run fails (#1428)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'plugin-tests-')), from = process.cwd(), read = fs.readdirSync
+  try {
+    for (const dir of ['tests/closed', 'tests/open']) await mkdir(join(root, dir), { recursive: true })
+    for (const name of ['tests/closed/a.test.ts', 'tests/open/b.test.ts']) await writeFile(join(root, name), '')
+    t.mock.method(fs, 'readdirSync', (path, ...rest) => {
+      if (String(path).endsWith('tests/closed')) throw Object.assign(new Error('made up'), { code: 'EACCES' })
+      return read(path, ...rest)
+    })
+    syncBuiltinESMExports()
+    const said = t.mock.method(console, 'error', () => {}), ran = []
+    process.chdir(root)
+    assert.equal(await runner.main([], async file => (ran.push(file), { code: 0, output: report(file, [pass]) }), ''), 1)
+    assert.deepEqual(ran, ['tests/open/b.test.ts'])
+    assert.match(said.mock.calls.map(call => call.arguments.join(' ')).join('\n'), /tests\/closed.*EACCES/)
+  } finally {
+    process.chdir(from)
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('with a program that is not there every file is tried and the run fails (#1428)', async () => {
+  const files = ['tests/a.test.ts', 'tests/b.test.ts', 'tests/c.test.ts'], results = []
+  assert.equal(await runner.main(files, async file => {
+    const result = await runChild(file, 'agent-board-no-such-program')
+    results.push([file, failureReason(file, result), result.output !== ''])
+    return result
+  }, ''), 1)
+  assert.deepEqual(results.sort(), files.map(file => [file, 'exit 1', true]))
 })
