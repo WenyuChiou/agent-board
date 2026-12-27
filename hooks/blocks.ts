@@ -346,15 +346,19 @@ const sectionRange = (raws: readonly string[], project: string, exact = false): 
   const read = (name: string): string => exact ? name.trim().toLowerCase() : name.trim().replace(/\s+/g, ' ').toLowerCase()
   const names = lines.map(line => read(PROJECT.exec(line)?.[1] ?? ''))
   const given = read(exact ? project : project.replace(/\s#+\s*$/, ''))
-  // A heading reads back without the `#` at its end, so `demo C#` is the heading `## demo C#`, and `C# ##` is `## C# ##`.
-  const target = exact ? given : read(PROJECT.exec(`## ${project.trim()}`)?.[1] ?? given)
+  const first = (isIt: (one: string, index: number) => boolean): number => names.findIndex((one, index) => one !== '' && isIt(one, index))
+  const whole = first(one => one === given)
+  // A heading reads back without the `#` at its end: `## C#` is the project `C`, and `## C# ##` is `C#`.
+  const target = read(PROJECT.exec(`## ${project.trim()}`)?.[1] ?? given)
   // The name without a note behind it. One that starts with a bracket (`（未分類）`, `(PFC) notes`) has none, so it is
   // matched whole, or every such heading would be taken for one project.
   const name = (given.split(/[(（·—]/)[0] ?? '').trim()
-  const whole = target === '' ? -1 : names.indexOf(target)
   // `demo` is also `## demo (shop)` and `## demo notes`, and `demo (shop)` is also `## demo`. `demo site` is neither
-  // `## demo` nor `## demo shop`.
-  const heading = whole >= 0 || exact || name === '' ? whole : names.findIndex(one => one === name || one.startsWith(given) && /^[\s(（·—]/.test(one.slice(given.length)))
+  // `## demo` nor `## demo shop`. `C#` is `## C#`, then `## C# notes`, then `## C`: a new `## C#` would read as `C` too.
+  const heading = exact ? whole : [whole,
+    first((one, index) => one === target && read((lines[index] ?? '').slice(2)) === given),
+    first(one => name !== '' && (one === name || one.startsWith(given) && /^[\s(（·—]/.test(one.slice(given.length)))),
+    first(one => one === target)].find(index => index >= 0) ?? -1
   if (heading < 0) return null
   const next = lines.findIndex((line, index) => index > heading && PROJECT.test(line))
 
@@ -451,7 +455,8 @@ export const mayKeepTyped = (text: string, isTyped: (line: number) => boolean, l
   if (hasMark([...typed])) return false
   const blocks = (file: string): string => {
     const lines = linesOf(file)
-    return JSON.stringify([parseProgress(file).map(project => project.name),
+    // Without the unnamed project of a file with no heading: it is there only while it has a task, and those are compared below.
+    return JSON.stringify([parseProgress(file).map(project => project.name).filter(name => name !== ''),
       scanBlocks(lines).map(span => [span.project, span.isClosed, lines.slice(span.start, span.end + 1).filter(line => !typed.has(line))])])
   }
   const tasks = (file: string, isShown: (line: number) => boolean = () => true): string[] =>

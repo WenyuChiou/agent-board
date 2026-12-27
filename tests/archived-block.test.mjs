@@ -76,6 +76,12 @@ test('a sweep takes the block of an agent and leaves the open task that a person
       assert.deepEqual(sweep(text), { text, entries: [] }, label)
     }
   }
+  // Also on a board with no project heading, where the block is all there is.
+  for (const [name, sweep] of Object.entries(sweeps)) {
+    const { text, entries } = sweep(`# Progress\n\n${agentBlock('done', 13, '', '### Pack for the trip', '- [ ] Book the flight')}\n`)
+    assert.equal(text, '# Progress\n\n### Pack for the trip\n- [ ] Book the flight\n', name)
+    assert.deepEqual(entries.map(entry => entry.split('\n').slice(1)), [['### Prepare the draft', '- [x] Write it']], name)
+  }
 })
 
 test('typed tasks stay together while one of them is open, also below the last block of a project and beside a copy that leaves (#2876)', () => {
