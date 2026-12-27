@@ -462,12 +462,14 @@ const suffixOf = (status: ProgressStepStatus, s: Strings): string => {
 }
 
 // Long lists keep the open steps in view: finished ones fold into one line, and past
-// `room` open steps the rest fold into a count.
+// `room` open steps the rest fold into a count. The step at work is never one of the
+// rest: each surface names it from this list.
 export const foldSteps = (steps: readonly ViewStep[], room = 6, s: Strings = ZH_TW): ViewStep[] => {
   if (steps.length <= room + 1) return [...steps]
   const done = steps.filter(step => step.status === 'done' || step.status === 'cancelled')
   const open = steps.filter(step => step.status !== 'done' && step.status !== 'cancelled')
-  const shown = open.slice(0, room)
+  const isLate = open.findIndex(step => step.isCurrent) >= room
+  const shown = open.filter((step, index) => index < (isLate ? room - 1 : room) || step.isCurrent)
   const rest = open.length - shown.length
 
   return [
