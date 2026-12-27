@@ -1636,13 +1636,19 @@ test('a native question lists its options as text and offers no reply box', asyn
     nodesUnder(dom.node('needs')).find(node => node.tag === 'button' && node.textContent === s.groupOlderCount(1)).click()
     const cards = Object.fromEntries(byClass(dom.node('needs'), 'card').map(card => [byClass(card, 'q')[0].textContent, card]))
     const seen = Object.fromEntries(Object.entries(cards).map(([question, card]) => {
-      // The page keeps the parts of another state in a block it marks as gone.
-      const isKeptBack = node => node !== card && (classList(node).includes('gone') || isKeptBack(node.parentNode))
-      const parts = nodesUnder(card).filter(node => !isKeptBack(node))
+      // The page keeps the parts of another state in a block it marks as gone, and those of a folded card in an inert one.
+      const isHidden = node => node !== card && (node.inert === true || classList(node).includes('gone') || isHidden(node.parentNode))
+      const shown = () => nodesUnder(card).filter(node => !isHidden(node))
+      const listOf = nodes => nodes.filter(node => classList(node).includes('native-options')).flatMap(list => list.childNodes.map(node => [node.tag, node.childNodes.length, node.visibleText]))
+      const tags = byClass(byClass(card, 'c-line2')[0], 'c-meta').flatMap(meta => byClass(meta, 'route-pill')).filter(tag => !isHidden(tag)).map(tag => tag.textContent)
+      assert.deepEqual(listOf(shown()), [], `${question}: folded`)
+      byClass(card, 'q-toggle')[0].click()
+      const parts = shown()
       return [question, {
-        tags: byClass(byClass(card, 'c-line2')[0], 'c-meta').flatMap(meta => byClass(meta, 'route-pill')).map(tag => tag.textContent),
-        listed: byClass(card, 'native-options').flatMap(list => list.childNodes.map(node => [node.tag, node.childNodes.length, node.textContent])),
-        // Every button, in the details as well, but the two that open them.
+        // On the folded card; the rest is read with the card open.
+        tags,
+        listed: listOf(parts),
+        // Every button but the two that open the card and its details.
         presses: parts.filter(node => node.tag === 'button' && !['q-toggle', 'card-detail-btn'].some(name => classList(node).includes(name))).map(node => node.textContent),
         boxes: nodesUnder(card).filter(node => ['textarea', 'input', 'select'].includes(node.tag)).length,
       }]
