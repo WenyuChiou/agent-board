@@ -345,9 +345,10 @@ const histDay = (() => {
   const date = new Date(HIST_NOW)
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 })()
-const histRun = (args, file, beside = {}) => chatRun(args, {
+const histRun = (args, file, beside = {}, preload = '') => chatRun(args, {
   file: () => file,
   beside,
+  preload,
   change: text => `Date.now = () => ${HIST_NOW}\n${text}`,
   inspect: dir => ({
     board: readFileSync(join(dir, 'progress.md'), 'utf8'),
@@ -362,6 +363,61 @@ test('an open hand-kept task moves steps done more than 7 days ago to the archiv
   assert.equal(ran.board, '## synthetic-project\n### Synthetic long task\n2 earlier steps archived (from 10-01 to 10-05)\n- [x] Recent one <!-- done 2026-10-14 -->\n- [ ] Still open\n')
   assert.ok(ran.archive.includes(`## synthetic-project · ${histDay}\n### Synthetic long task\n- [x] Old one <!-- done 2026-10-01 -->\n- [-] Old cancelled <!-- done 2026-10-05 -->`), ran.archive)
   assert.ok(!ran.archive.includes('Recent one'), ran.archive)
+})
+
+test('tidy leaves the open task a person typed into a finished block on the board, and takes a finished one along (#2876)', () => {
+  const board = mark => `## synthetic-project\n<!-- auto session=0123abcd agent=codex state=done updated=2026-10-15T20:00:00.000Z -->\n### Synthetic report\n- [x] Written\n\n### Pack for the trip\n- [${mark}] Book the flight${mark === 'x' ? ` <!-- done ${histDay} -->` : ''}\n<!-- /auto session=0123abcd -->\n\n### Another task\n- [ ] Still open\n`
+  const open = histRun(['--tidy'], board(' '))
+  assert.equal(open.status, 0, open.stderr)
+  assert.equal(open.board, '## synthetic-project\n\n### Pack for the trip\n- [ ] Book the flight\n\n### Another task\n- [ ] Still open\n')
+  assert.match(open.archive, /### Synthetic report\n- \[x\] Written\n/)
+  assert.doesNotMatch(open.archive, /Pack for the trip|Book the flight/)
+  const finished = histRun(['--tidy'], board('x'))
+  assert.equal(finished.status, 0, finished.stderr)
+  assert.ok(!finished.board.includes('Synthetic report') && !finished.board.includes('Pack for the trip') && finished.board.includes('### Another task\n- [ ] Still open\n'), finished.board)
+  assert.ok(finished.archive.includes('### Synthetic report\n- [x] Written\n\n### Pack for the trip\n- [x] Book the flight'), finished.archive)
+})
+
+test('a step typed into the block after the archive is saved and before the board is keeps the open task on the board, and the archive holds the report once (#2876)', () => {
+  const block = '## synthetic-project\n<!-- auto session=0123abcd agent=codex state=done updated=2026-10-15T20:00:00.000Z -->\n### Synthetic report\n- [x] Written\n### Pack for the trip\n- [ ] Book the flight\n<!-- /auto session=0123abcd -->\n'
+  const ran = histRun(['--tidy'], block, {}, `const fs = require('node:fs')
+const { basename, join } = require('node:path')
+const board = join(__dirname, 'progress.md'), rename = fs.renameSync
+let isTyped = false
+fs.renameSync = (from, to) => {
+  rename(from, to)
+  // The month's archive file itself, not the note that it is about to be written.
+  if (isTyped || !/^progress-archive-[0-9-]+[.]md$/.test(basename(String(to)))) return
+  isTyped = true
+  const text = fs.readFileSync(board, 'utf8')
+  if (!fs.readFileSync(to, 'utf8').includes('Synthetic report') || !text.includes('/auto session=0123abcd')) throw new Error('not between the two writes')
+  fs.writeFileSync(board, text.replace('Book the flight\\n', 'Book the flight\\n- [ ] Pack the charger\\n'))
+}
+require('node:module').syncBuiltinESMExports()`)
+  assert.equal(ran.status, 0, ran.stderr)
+  // The second step also shows that the save did come in between.
+  assert.equal(ran.board, '## synthetic-project\n### Pack for the trip\n- [ ] Book the flight\n- [ ] Pack the charger\n')
+  assert.equal(ran.archive.split('### Synthetic report\n').length, 2, ran.archive)
+  assert.doesNotMatch(ran.archive, /Pack for the trip/)
+})
+
+test('a sweep that folds a typed step into a history line keeps the comment a person wrote on that line (#2876)', () => {
+  const line = '1 earlier step archived (from 09-28 to 09-28)'
+  const block = '<!-- auto session=0123abcd agent=codex state=done updated=2026-10-15T20:00:00.000Z -->\n### Synthetic report\n- [x] Written\n### Pack for the trip\n- [x] Book the flight <!-- done 2026-10-01 -->\n- [ ] Pack\n<!-- /auto session=0123abcd -->\n'
+  for (const [before, after] of [[line, ''], [line, ' <!-- Keep invoice 47 -->'], ['<!-- Keep invoice 47 --> ' + line, ''], [line, ' <!-- Keep\ninvoice 47 -->']]) {
+    const ran = histRun(['--tidy'], `## synthetic-project\n${block}${before}${after}\n`)
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.equal(ran.board, `## synthetic-project\n### Pack for the trip\n- [ ] Pack\n${before.replace(line, '2 earlier steps archived (from 09-28 to 10-01)')}${after}\n`)
+    assert.match(ran.archive, /### Pack for the trip\n- \[x\] Book the flight/)
+  }
+})
+
+test('tidy that empties a project keeps a heading that holds more than its name, and drops a plain one (#2728)', () => {
+  const block = id => `<!-- auto session=${id} agent=codex state=done updated=2026-10-15T12:00:00Z -->\n### Synthetic finished work\n- [x] Done\n<!-- /auto session=${id} -->\n`
+  const ran = histRun(['--tidy'], `## noted <!-- due Friday -->\n${block('aaaa1111')}\n## <!-- ask Sam --> before\n${block('bbbb2222')}\n## plain\n${block('cccc3333')}\n## closed ##\n${block('dddd4444')}\n## kept\n### Mine\n- [ ] Open\n`)
+  assert.equal(ran.status, 0, ran.stderr)
+  assert.equal(ran.board, '## noted <!-- due Friday -->\n\n## <!-- ask Sam --> before\n\n## kept\n### Mine\n- [ ] Open\n')
+  assert.equal(ran.archive.match(/### Synthetic finished work/g)?.length, 4, ran.archive)
 })
 
 test('open, waiting and blocked steps and owner lines never move, however old', () => {

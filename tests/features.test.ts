@@ -5288,6 +5288,47 @@ test('a project heading an earlier version wrote, with a leading # or an arrow i
   expect(odd?.name).toBe(ZH_TW.uncategorized)
 })
 
+test('a hand-kept task, a session block and a pasted block land under the heading with the whole name they give, wherever it stands (#2878)', () => {
+  const task = (title: string) => `### ${title}\n- [ ] ${title}\n`
+  const board = (...headings: string[]) => `# Progress\n\n${headings.map((heading, index) => `## ${heading}\n\n${task(`Old ${index + 1}`)}`).join('\n')}`
+  const pasted = (project: string) => `## ${project}\n<!-- auto session=c0ffee12 agent=muse state=working updated=2020-01-01T00:00:00Z -->\n### New\n- [~] Draft\n<!-- /auto session=c0ffee12 -->\n`
+  const writers = (text: string, project: string) => {
+    const merged = mergeBlock(text, pasted(project), Date.parse('2020-01-01T00:01:00Z'), STRINGS.en)
+    return [
+      addManualTask(text, { project, title: 'New', due: null, steps: ['draft'] }, STRINGS.en),
+      upsertAutoBlock(text, { ...emptyMirror('aaaa1111-1', project, NOW), title: 'New', state: 'working' as const }, STRINGS.en),
+      'text' in merged ? merged.text : JSON.stringify(merged),
+    ]
+  }
+  const cases: [headings: string[], project: string, under: string][] = [
+    // Another heading above starts with the same word.
+    [['demo', 'demo site'], 'demo site', 'demo site'],
+    [['demo shop', 'demo'], 'demo', 'demo'],
+    [['Demo notes', 'DEMO'], 'demo', 'DEMO'],
+    [['demo', 'demo site (old)'], 'demo site', 'demo site (old)'],
+    // No heading has the name: it gets one of its own.
+    [['demo'], 'demo site', 'demo site'],
+    [['demo shop'], 'demo site', 'demo site'],
+    [['demo (shop)'], 'demo (site)', 'demo (site)'],
+    // As before: a heading that says more behind the name, and a name with a note where the heading has none.
+    [['demo (shop)'], 'demo', 'demo (shop)'],
+    [['demo notes'], 'demo', 'demo notes'],
+    [['demo'], 'demo (shop)', 'demo'],
+    [['demo (shop) notes'], 'demo (shop)', 'demo (shop) notes'],
+    [['demo-site'], 'demo', 'demo'],
+    // As before: the heading `## demo C#` reads back without its `#`, and a wide space is a space.
+    [['demo C'], 'demo C#', 'demo C'],
+    [['demo\u3000site'], 'demo site', 'demo\u3000site'],
+  ]
+  for (const [headings, project, under] of cases) for (const [index, next] of writers(board(...headings), project).entries()) {
+    const placed = parseProgress(next).filter(one => one.tasks.some(entry => entry.title === 'New')).map(one => one.name)
+    // Under that heading and no second one of the same name.
+    expect([project, headings, index, placed, next.match(/^## /gm)?.length]).toEqual([project, headings, index, [under], headings.length + (headings.includes(under) ? 0 : 1)])
+    // No other task moves.
+    expect(parseProgress(next).flatMap(one => one.tasks.filter(entry => entry.title !== 'New').map(entry => [one.name, entry.title]))).toEqual(headings.map((heading, at) => [heading, `Old ${at + 1}`]))
+  }
+})
+
 test('a project whose name starts with a bracket is matched whole, so the uncategorized heading never joins another one', () => {
   const file = '# 專案進度\n\n## (PFC) notes\n\n### Read\n- [ ] paper\n'
   const odd = upsertAutoBlock(file, { ...emptyMirror('aaaa1111-1', '<!--', NOW), title: 'Odd', state: 'working' as const })
