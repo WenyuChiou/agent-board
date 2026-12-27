@@ -1340,15 +1340,15 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
   // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
-  // keeps ten minutes: the board in seventeen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in four
+  // keeps ten minutes: the board in seventeen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in five
   // parts, since a part lasts about as long as its share of codex-local (#1130, #1764, #1912).
   const parts = (node, n, os = 'windows-latest') => Array.from({ length: n }, (_, i) => `{"os":"${os}","node":${node},"part":"${i + 1}/${n}"}`).join(',')
   const ubuntu = '{"os":"ubuntu-latest","node":22,"part":"1/1"}', ubuntu24 = '{"os":"ubuntu-latest","node":24,"part":"1/1"}'
-  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 17)}]' || '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 4, 'ubuntu-latest')},${parts(22, 17)},${parts(24, 17)}]') }}`))
+  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 5, 'ubuntu-latest')},${parts(24, 17)}]' || '[${parts(22, 5, 'ubuntu-latest')},${parts(24, 5, 'ubuntu-latest')},${parts(22, 17)},${parts(24, 17)}]') }}`))
   assert.ok(text.includes(`journeys_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
-  // The local exchange job runs in two parts on Ubuntu and three on Windows: with the Codex delivery tests the whole
-  // Ubuntu run took 92-94% of ten minutes and each Windows part of two up to 67% on main (#1445).
-  assert.ok(text.includes(`messaging_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || (${onPr} && '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 2, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
+  // The local exchange job runs in three parts on both systems: a Windows part of two took up to 67% of ten minutes on main
+  // (#1445), an Ubuntu part of two 73-77% (#1912).
+  assert.ok(text.includes(`messaging_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
   for (const group of ['board', 'messaging', 'tooling', 'npm', 'journeys']) {
     const block = text.split('\n  ' + group + ':\n')[1]?.split(/\n  [\w-]+:\n/)[0]
     assert.ok(block, group)
@@ -1540,7 +1540,7 @@ test('a selection with a self-parted file keeps today\'s board parts, since that
   }
   // messaging.test.mjs splits its own tests too, so the local exchange job keeps its parts.
   const { messaging } = partMatrices(selection([], { messaging: tests.messaging }), tests, prPairs)
-  assert.deepEqual(totalsOf(messaging, prPairs), [2, 3])
+  assert.deepEqual(totalsOf(messaging, prPairs), [3, 3])
 })
 
 test('a selected file the time table does not know keeps today\'s parts for its group (#1917)', async () => {
@@ -1573,7 +1573,7 @@ test('several board files get the fewest parts whose heaviest is no longer than 
       }
     })
   }
-  // Every measured board file at once needs more than one Windows part and fewer than today's ten.
+  // Every measured board file at once needs more than one Windows part and fewer than today's count.
   assert.ok(isShrunkPastOne, 'no selection needed between one part and today\'s count')
 })
 
@@ -1627,7 +1627,7 @@ test('the planner writes the part matrices for the workflow only when it is give
     run({ CI_NODE_PAIRS: JSON.stringify(prPairs) })
     const values = Object.fromEntries((await readFile(join(dir, 'output-1'), 'utf8')).trim().split('\n').map(row => [row.slice(0, row.indexOf('=')), row.slice(row.indexOf('=') + 1)]))
     assert.deepEqual(JSON.parse(values.board_matrix), prPairs.map(({ os, node }) => ({ os, node, part: '1/1' })))
-    assert.deepEqual(totalsOf(JSON.parse(values.messaging_matrix), prPairs), [2, 3])
+    assert.deepEqual(totalsOf(JSON.parse(values.messaging_matrix), prPairs), [3, 3])
     assert.deepEqual(totalsOf(JSON.parse(values.journeys_matrix), prPairs), [1, 3])
     run({})
     assert.doesNotMatch(await readFile(join(dir, 'output-0'), 'utf8'), /_matrix=/)
