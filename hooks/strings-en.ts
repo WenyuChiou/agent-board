@@ -1378,6 +1378,7 @@ export const EN: Strings = {
   // The status marks' names for screen readers (#2270); the visible label beside a mark stays.
   markNeeds: 'Needs your input',
   markWorking: 'Working',
+  pgStepRuns: 'Running, or waiting on someone else',
   markNew: 'New',
   markFailed: 'Failed or stuck',
   pgOverflow: (n: number): string => `+${n}`,
