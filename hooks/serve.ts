@@ -1534,7 +1534,7 @@ const PAGE_WORDS = [
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
-  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed', 'pgStepRuns',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgChangeAnswer', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
@@ -4311,7 +4311,17 @@ const PAGE_SCRIPT = String.raw`
     if (openTop.firstChild) inner.insertBefore(openTop, inner.firstChild);
     var isExpandable = inner.childNodes.length > 0;
     if (isExpandable) resultSlot(inner, key, row.fp, row.title || row.task);
-    var stepNode = detail ? el('span', 'r-step', detail) : null;
+    // A step that moves on its own (CI, a long job, someone else) has the mark it has in the opened row's list: nothing to
+    // do here now (#1893). Not where the step at work is folded away and the first open one stands in for it.
+    var isRunning = !!detail && section === 'working' && current.isCurrent && current.status === 'running';
+    var stepNode = detail ? el('span', 'r-step', isRunning ? '' : detail) : null;
+    if (isRunning) {
+      var runMark = el('span', 'mk s-running', GLYPH.running);
+      runMark.setAttribute('role', 'img');
+      runMark.setAttribute('aria-label', w('pgStepRuns'));
+      runMark.setAttribute('title', w('pgStepRuns'));
+      add(stepNode, runMark, el('span', '', ' ' + detail));
+    }
     if (stepNode && rawDetail) stepNode.setAttribute('title', rawDetail);
     var statusNode = status ? el('span', 'st' + (isUnsureRow ? ' t-quiet' : ''), status) : null;
     if (statusNode) statusNode.setAttribute('title', status);

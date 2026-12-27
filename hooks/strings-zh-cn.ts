@@ -1370,6 +1370,7 @@ export const ZH_CN: Strings = {
   // The status marks' names for screen readers (#2270); the visible label beside a mark stays.
   markNeeds: '需要你回应',
   markWorking: '进行中',
+  pgStepRuns: '在跑，或在等别人',
   markNew: '新的',
   markFailed: '失败或卡住',
   pgOverflow: (n: number): string => `+${n}`,
