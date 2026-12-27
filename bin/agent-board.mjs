@@ -424,6 +424,22 @@ if (!installed) {
 }
 const prelude = doctorScript?.path === installed ? earlyHead : headOf(installed)
 if (prelude !== earlyHead) language = chosenLang(prelude)
+// A computer that stops hard can leave the installed program empty or full of zero bytes. Node then ends with a stack about an
+// invalid token, or does nothing and calls it a success, so the launcher says what is wrong and names the repair (#2771).
+const isDamaged = path => { try { return readFileSync(path).every(byte => byte === 0) } catch { return false } }
+if (Object.keys(prelude).length === 0 && isDamaged(installed)) {
+  const folder = dirname(installed)
+  // The first line, which names the board's path and language, is lost: look for the choice saved beside the program.
+  language = chosenLang({ path: join(folder, 'progress.md') })
+  const damaged = message(`The board program ${place(installed)} is damaged, as a computer crash can leave it`, `看板程式 ${place(installed)} 壞了，電腦突然當機可能會這樣`, `看板程序 ${place(installed)} 坏了，电脑突然死机可能会这样`)
+  // Setup and the plugin can leave a damaged file as the person's own, and write one that is gone: so it is moved away first.
+  // The launcher cannot see the choices that the installation was made with, so it names the way back that is right for each.
+  const command = `npx ${typedSpec ?? `${name}@${v}`} setup`
+  const repair = message(`Move that file to another folder, then set Agent Board up again the way you did before, with the same options (and CLAUDE_PROGRESS_FILE set only if it was set then): ${command}, or /progress connect in Claude Code.`, `請把這個檔案移到別的資料夾，再照你原本的方式重新設定 Agent Board，選項要和當時一樣（CLAUDE_PROGRESS_FILE 也是，當時有設定才設定）：執行 ${command}，或在 Claude Code 執行 /progress connect。`, `请把这个文件移到别的文件夹，再照你原来的方式重新设置 Agent Board，选项要和当时一样（CLAUDE_PROGRESS_FILE 也是，当时有设置才设置）：运行 ${command}，或在 Claude Code 运行 /progress connect。`)
+  if (isDoctor) unavailableDoctor(damaged, repair)
+  console.error(`agent-board: ${damaged}${message('.', '。', '。')}\n${repair}`)
+  process.exit(1)
+}
 // Set below when the installed board is not this package's build: it is then handed a checked Codex and a PATH that starts
 // with Node's folder (#2195).
 let isOlderBoard = false
