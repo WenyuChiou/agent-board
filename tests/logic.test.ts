@@ -144,6 +144,9 @@ test('a removed block leaves a typed task only where every other line still read
   expect(left([cut, ...block('bbbb2222', [...agent, ...own])])).toEqual([])
   // Two blocks of one session go together, and the typed task of each stays.
   expect(left([...block('bbbb2222', [...agent, ...own]), ...block('bbbb2222', [...agent, '### Mine too'])])).toEqual([mine, ['Demo', 'Mine too', []]])
+  // Only the marker line of a cut-off block leaves, as before: the lines below it are kept beside the typed task.
+  const mixed = ['## Empty', ...block('bbbb2222', agent), '## Demo', ...block('bbbb2222', [...agent, ...own]), '<!-- auto session=bbbb2222 agent=claude -->', '### Unfinished', '- [?] Ship?', ''].join('\n')
+  expect(removeAutoBlock(mixed, 'bbbb2222')).toBe(['## Demo', ...own, '### Unfinished', '- [?] Ship?', ''].join('\n'))
   // A step typed above the agent's own heading: that heading does not come back as the person's.
   expect(left(block('bbbb2222', ['- [ ] Added', ...agent]))).toEqual([])
   // A marker of another session among the typed lines would make every later report take the section for cut off: they go too.

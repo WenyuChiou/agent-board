@@ -529,7 +529,7 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
   }
 }
 
-export const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
+export const removeSpans = (text: string, spans: readonly BlockSpan[], isTidied = true): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
   // Every span leaves before any blank lines are collapsed (review of #2512): a hand-kept span can end with the blank lines
@@ -539,7 +539,7 @@ export const removeSpans = (text: string, spans: readonly BlockSpan[]): string =
   sorted.forEach((span, at) => { lines.splice(span.start, sizes[at]) })
   // Where each span was, once the earlier spans are gone too: the latest first, so a collapse never moves a place still to come.
   sorted.forEach((span, at) => trimBlankEdges(lines, Math.min(span.start - sizes.slice(at + 1).reduce((sum, size) => sum + size, 0), lines.length)))
-  dropEmptySections(lines, new Set(spans.map(span => span.project)))
+  if (isTidied) dropEmptySections(lines, new Set(spans.map(span => span.project)))
   while (lines.length > 0 && lines[lines.length - 1]?.trim() === '') lines.pop()
 
   return lines.length === 0 ? '' : lines.join(eol) + eol
@@ -550,13 +550,13 @@ export const removeAutoBlock = (text: string, target: BlockIdentity, agent?: str
   const spans = scanBlocks(lines).filter(span => matchesSpan(span, target, agent, resume))
   if (spans.length === 0) return text
   // A task that a person typed into the block stays at its place, without the markers (#2865).
-  const typed = spans.map(span => ({ ...span, from: typedFrom(lines, span) ?? span.end }))
-  const isTyped = (line: number): boolean => typed.some(span => line >= span.from && line < span.end)
-  const isInside = (line: number): boolean => typed.some(span => line >= span.start && line <= span.end)
-  const written = (isKept: (line: number) => boolean): string => lines.filter((_, line) => isKept(line) || !isInside(line)).join(eolOf(text)) + eolOf(text)
-  const kept = typed.some(span => span.from < span.end) ? written(isTyped) : null
+  const typed = spans.map(span => ({ span, from: typedFrom(lines, span) }))
+  const around = typed.flatMap(({ span, from }) => from === null ? [span] : [{ ...span, end: from - 1 }, { ...span, start: span.end }])
+  const isTyped = (line: number): boolean => typed.some(({ span, from }) => from !== null && line >= from && line < span.end)
+  // Compared before an emptied section goes: the typed task may be all that is left in its own.
+  const isKept = around.length > spans.length && mayKeepTyped(text, isTyped, removeSpans(text, spans, false), removeSpans(text, around, false))
 
-  return kept !== null && mayKeepTyped(text, isTyped, written(() => false), kept) ? kept : removeSpans(text, spans)
+  return removeSpans(text, isKept ? around : spans)
 }
 
 export const extractAutoBlock = (text: string, target: BlockIdentity, agent?: string, resume?: string | null): string | null => {
