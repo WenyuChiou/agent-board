@@ -510,7 +510,8 @@ test('a lost board leaves the buttons of the list on, and Settings says what it 
     assert.equal(await question('cursor').isVisible(), false)
     board.isDown = false
     await comeBack()
-    await inSettings('cursor').waitFor()
+    // The rows of the last good answer stay in Settings, so only the sentence says that the next one has come.
+    await said.getByText(s.settingsAgentsReadFailed).waitFor({ state: 'hidden' })
     assert.equal(await said.innerText(), '', 'the next answer takes the failure away')
     await close.click()
     await press('cursor').click()
