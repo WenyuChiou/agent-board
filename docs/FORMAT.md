@@ -216,7 +216,7 @@ Between the markers, in this order:
 4. Steps, one line each, in the order they will be done. Nesting is allowed; the pane's own writer writes a flat list.
 5. Never a `##` heading. A `##` always starts a new project and ends the block.
 
-Blocks with no steps are not worth writing. The pane's writer removes a session's block when its list becomes empty, and its `##` heading too if that leaves the section with nothing in it. A heading's line that holds more than the project's name, such as a note in a comment, stays; the archive treats an emptied section the same way.
+Blocks with no steps are not worth writing. The pane's writer removes a session's block when its list becomes empty, and its `##` heading too if that leaves the section with nothing in it. A heading's line that holds more than the project's name, such as a note in a comment, stays; the archive treats an emptied section the same way. The emptied headings stay as well where taking them out would take along a task that a person typed into the block.
 
 ### Placement
 
@@ -310,7 +310,7 @@ The archive file is named after `progress.md`: `progress-archive-YYYY-MM.md`, in
 - [x] …
 ```
 
-that is, the block without its markers under a heading with the project and the local date of `updated`, the same clock as the file's month. For a hand-kept task the date is the local day of the completion observation used by that sweep, or today for an immediate interactive tidy with no recorded observation, and the entry runs from its `###` line to its last non-blank line before the next heading or block. Whenever a sweep moves something, it also collapses the blank lines it left. A `##` section that the sweep itself left with nothing in it (only blank lines) is removed with its heading, unless the heading's line holds more than the project's name (see [Body](#body)). A `##` section the sweep did not take anything from is left alone, even when it is empty, so a person's bare heading stays. The same rule applies when the pane removes a session's block because its list became empty.
+that is, the block without its markers under a heading with the project and the local date of `updated`, the same clock as the file's month. For a hand-kept task the date is the local day of the completion observation used by that sweep, or today for an immediate interactive tidy with no recorded observation, and the entry runs from its `###` line to its last non-blank line before the next heading or block. Whenever a sweep moves something, it also collapses the blank lines it left. A `##` section that the sweep itself left with nothing in it (only blank lines) is removed with its heading, except in the two cases named under [Body](#body). A `##` section the sweep did not take anything from is left alone, even when it is empty, so a person's bare heading stays. The same rule applies when the pane removes a session's block because its list became empty.
 
 ### Journal
 

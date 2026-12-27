@@ -8762,7 +8762,7 @@ export const LINES = [
 "  const read = (name) => exact ? name.trim().toLowerCase() : name.trim().replace(/\\s+/g, \" \").toLowerCase();",
 "  const names = lines.map((line) => read(PROJECT2.exec(line)?.[1] ?? \"\"));",
 "  const given = read(exact ? project : project.replace(/\\s#+\\s*$/, \"\"));",
-"  const target = exact ? given : read(PROJECT2.exec(`## ${given}`)?.[1] ?? given);",
+"  const target = exact ? given : read(PROJECT2.exec(`## ${project.trim()}`)?.[1] ?? given);",
 "  const name = (given.split(/[(（·—]/)[0] ?? \"\").trim();",
 "  const whole = target === \"\" ? -1 : names.indexOf(target);",
 "  const heading = whole >= 0 || exact || name === \"\" ? whole : names.findIndex((one) => one === name || one.startsWith(given) && /^[\\s(（·—]/.test(one.slice(given.length)));",

@@ -346,8 +346,8 @@ const sectionRange = (raws: readonly string[], project: string, exact = false): 
   const read = (name: string): string => exact ? name.trim().toLowerCase() : name.trim().replace(/\s+/g, ' ').toLowerCase()
   const names = lines.map(line => read(PROJECT.exec(line)?.[1] ?? ''))
   const given = read(exact ? project : project.replace(/\s#+\s*$/, ''))
-  // A heading reads back without the `#` at its end, so `demo C#` is the heading `## demo C#`.
-  const target = exact ? given : read(PROJECT.exec(`## ${given}`)?.[1] ?? given)
+  // A heading reads back without the `#` at its end, so `demo C#` is the heading `## demo C#`, and `C# ##` is `## C# ##`.
+  const target = exact ? given : read(PROJECT.exec(`## ${project.trim()}`)?.[1] ?? given)
   // The name without a note behind it. One that starts with a bracket (`（未分類）`, `(PFC) notes`) has none, so it is
   // matched whole, or every such heading would be taken for one project.
   const name = (given.split(/[(（·—]/)[0] ?? '').trim()

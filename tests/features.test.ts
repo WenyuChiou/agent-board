@@ -5328,6 +5328,10 @@ test('a hand-kept task, a session block and a pasted block land under the headin
     // No other task moves.
     expect(parseProgress(next).flatMap(one => one.tasks.filter(entry => entry.title !== 'New').map(entry => [one.name, entry.title]))).toEqual(headings.map((heading, at) => [heading, `Old ${at + 1}`]))
   }
+  // As before: the heading `## C# ##` reads back as `C#`.
+  for (const next of writers('# Progress\n\n## C# ##\n\n### Old 1\n- [ ] Old 1\n\n## C\n\n### Old 2\n- [ ] Old 2\n', 'C# ##').slice(0, 2)) {
+    expect(parseProgress(next).map(one => [one.name, one.tasks.map(entry => entry.title)])).toEqual([['C#', ['Old 1', 'New']], ['C', ['Old 2']]])
+  }
   // As before: `C#` is the first word of `## C# notes`, and not of `## C notes`.
   for (const [headings, under] of [[['C notes', 'C# notes'], 'C# notes'], [['C notes'], 'C']] as const) for (const next of writers(board(...headings), 'C#').slice(0, 2)) {
     expect(parseProgress(next).filter(one => one.tasks.some(entry => entry.title === 'New')).map(one => one.name)).toEqual([under])

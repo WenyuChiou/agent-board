@@ -404,7 +404,9 @@ require('node:module').syncBuiltinESMExports()`)
 test('a sweep leaves a history line with a comment of a person as it is, and that task keeps its finished steps (#2876)', () => {
   const line = '1 earlier step archived (from 09-28 to 09-28)'
   const block = '<!-- auto session=0123abcd agent=codex state=done updated=2026-10-15T20:00:00.000Z -->\n### Synthetic report\n- [x] Written\n### Pack for the trip\n- [x] Book the flight <!-- done 2026-10-01 -->\n- [ ] Pack\n<!-- /auto session=0123abcd -->\n'
-  const noted = [`${line} <!-- Keep invoice 47 -->`, `<!-- Keep invoice 47 --> ${line}`, `<!-- Was: ${line} --> ${line}`, line.replace('archived', '<!-- invoice 47 -->archived'), `${line} <!-- Keep\ninvoice 47 -->`]
+  const noted = [`${line} <!-- Keep invoice 47 -->`, `<!-- Keep invoice 47 --> ${line}`, `<!-- Was: ${line} --> ${line}`, line.replace('archived', '<!-- invoice 47 -->archived'), `${line} <!-- Keep\ninvoice 47 -->`,
+    // A closing line of no open block ends no task.
+    `<!-- /auto session=aaaaaaaa -->\n${line} <!-- Keep invoice 47 -->`]
   for (const summary of noted) {
     const ran = histRun(['--tidy'], `## synthetic-project\n${block}${summary}\n`)
     assert.equal(ran.status, 0, ran.stderr)
