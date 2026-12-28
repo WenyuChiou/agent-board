@@ -31,9 +31,10 @@ env:
   CLAUDE_CODE_VERSION: 2.1.301
   DISABLE_AUTOUPDATER: "1"
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
-  # git waits for a slow connection without any limit, so one slow download of the history (about 63 MB, 12 s in most
-  # jobs) could use up a job's whole time (#2891). Under 200 kB/s for 30 s it now gives up, and the checkout step, which
-  # tries three times, starts it again. At that speed the download takes over five minutes, which loses the job anyway.
+  # git waits for a slow connection without any limit, so one slow download of the history (about 63 MB; the checkout step
+  # takes 12 s in most jobs) could use up a job's whole time (#2891). Under 200 kB/s for 30 s git now gives up, and the
+  # checkout step, which tries three times, starts again on a new connection. The price: a job fails when all three tries
+  # are that slow, also one that would still have had time for its tests.
   GIT_HTTP_LOW_SPEED_LIMIT: "200000"
   GIT_HTTP_LOW_SPEED_TIME: "30"
 
