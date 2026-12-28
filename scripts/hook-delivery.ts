@@ -540,6 +540,8 @@ const LONG_HOLD_LOOK_MS = 1000
 const LONG_HOLD_MISSES = 3
 // The wait between tries to give back an answer claimed after agy's turn was taken.
 const STOP_WAIT_RELEASE_GAP_MS = 150
+// Kept back for one final give-back try when less than STOP_WAIT_RELEASE_GAP_MS remains (#2732).
+const STOP_WAIT_RELEASE_LAST_MS = 50
 // Kept back by a give-back while the hold looks, for its last word to the board (`end` in deliverAntigravityStopWait): a ping
 // of at most 250 ms, with 100 ms to spare. Kept by the hook's own clock: time a try takes beyond its request's wait (the
 // mailbox's file reads) comes out of it, and the end ping is then shorter or not sent (the card reads `nextTurn` after
@@ -573,8 +575,18 @@ export type GiveBackIo = {
 }
 export const runGiveBack = async (hookDeadline: number, keep: number, io: GiveBackIo): Promise<string | null> => {
   let releaseError = 'MAILBOX_FAILED'
-  for (let tries = 0; giveBackTry(tries, io.now(), hookDeadline, keep) !== null; tries++) {
-    if (tries > 0) await io.sleep(STOP_WAIT_RELEASE_GAP_MS)
+  let isLastTried = false
+  for (let tries = 0; ; tries++) {
+    if (tries > 0) {
+      if (giveBackTry(tries, io.now(), hookDeadline, keep) !== null) {
+        await io.sleep(STOP_WAIT_RELEASE_GAP_MS)
+      } else {
+        const left = hookDeadline - io.now() - keep
+        if (isLastTried || left <= STOP_WAIT_RELEASE_LAST_MS) break
+        isLastTried = true
+        await io.sleep(left - STOP_WAIT_RELEASE_LAST_MS)
+      }
+    }
     const wait = giveBackTry(0, io.now(), hookDeadline, keep)
     if (wait === null) break
     try {
