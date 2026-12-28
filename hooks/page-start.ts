@@ -107,6 +107,8 @@ export const startScript = String.raw`
   function askSetupStep(parts) {
     if (!parts.setupStep || !isSetupUnread && Date.now() - setupAskedAt < START_CACHE_MS) return;
     setupAskedAt = Date.now();
+    // One press can come here twice: with the panel it opens, and with the box in it.
+    isSetupUnread = false;
     refreshSettingsAgents();
   }
   function isSetupStepShown() {

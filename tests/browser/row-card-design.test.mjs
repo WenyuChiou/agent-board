@@ -719,10 +719,12 @@ test('the setup button of a question is found again under a new key, gives the k
       const refused = await looks()
       await redraw()
       assert.equal(await looks(), refused, `${width}: a new draw does not ask again`)
-      // One that failed is no answer to keep: the next question that is opened asks at once.
+      // One that failed is no answer to keep: the next question that is opened asks at once. With a panel the button for words of
+      // one's own opens that and then its box, and still asks once.
       await fold()
       isRefused = false
-      await toggle.click()
+      await (width === 1280 ? toggle : other.getByRole('button', { name: s.pgWriteOwn, exact: true })).click()
+      assert.equal(await looks(), refused + 1, `${width}: one press asks once`)
       await step.waitFor()
 
       // The side panel stays when the board is closed, for what was typed there.
