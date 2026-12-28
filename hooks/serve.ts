@@ -1534,7 +1534,7 @@ const PAGE_WORDS = [
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
   'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'markNeeds', 'markWorking', 'markNew', 'markFailed', 'pgStepRuns',
-  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
+  'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalReasonTooLong', 'approvalAskedInWindow', 'approvalSubagent', 'approvalLeft', 'settingsApprovals', 'approvalSwitchFailed', 'settingsVersionCheck', 'versionSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgChangeAnswer', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'clearFilters', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgSearchElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'sideClose', 'pgDetailRail',
   'pgSearchPlaceholder', 'pgSearchLabel', 'pgInterfaceCli', 'pgInterfaceApp', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore', 'serveSendHeld', 'serveSendHeldOther', 'serveSendHeldMany',
@@ -1615,11 +1615,10 @@ ${sheetCss}
 .cards,.rows{list-style:none;margin:0;padding:0}
 .cards>li+li .card{border-top:1px solid var(--line)}
 .card{display:grid;grid-template-columns:24px minmax(0,1fr);gap:var(--s2) var(--s3);padding:var(--s2) var(--s4);min-width:0}
-.approvals .card{grid-template-columns:minmax(0,1fr)}
 .arrived>.fx>.fx-in{animation:glow var(--dur-glow) var(--ease-out)}
 .c-body{min-width:0;display:flex;flex-direction:column;gap:var(--s1)}
 .approval-command{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--font-mono);font-size:var(--text-sm);max-height:40vh;overflow:auto}
-.approval-why[hidden]{display:none}
+.approval-why{display:grid;gap:var(--s2)}
 .c-meta,.note,.context{overflow-wrap:anywhere}
 .c-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s3);font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
 .codex-wait-line{flex-wrap:nowrap;white-space:nowrap}
@@ -1650,10 +1649,16 @@ ${sheetCss}
 .c-line2>.fx:has(>.fx-in>.answers:empty){display:none}
 .c-line2 .answers{min-width:0;max-width:100%;padding-top:0}
 .c-line2 .answers button{min-height:36px}
-.approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
-.approval-card .c-meta{min-width:0;flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
-.approval-card .c-meta>span,.approval-card summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.approval-card .note,.approval-card .approval-why,.approval-card .approval-detail[open],.approval-card:has(.approval-detail[open]) .answers{grid-column:1/-1}
+.approvals:has(.card)+.cards>li:first-child .card{border-top:1px solid var(--line)}
+.approvals>p{margin:0;padding:var(--s2) var(--s4)}
+.approval-mark{flex:none;align-self:center;display:inline-flex;color:var(--mark-needs)}
+.approval-line{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:var(--text-sm);line-height:1.3}
+.approval-card .c-line2 .c-meta{flex:1 1 14ch}
+.approval-card .c-meta>span+span::before{content:"· "}
+.approval-card .c-line2 .c-meta>.approval-task{flex:0 1000 auto}
+.approval-card .c-line2 .c-meta>.approval-left{flex:none;overflow:visible;font-variant-numeric:tabular-nums}
+.approval-open{display:grid;gap:var(--s2);min-width:0;padding-top:var(--s1)}
+.approval-open[hidden]{display:none}
 .card-fold>.fold-in{display:grid;gap:var(--s2);min-width:0}
 .card.open .card-fold>.fold-in{padding-top:var(--s2)}
 .c-task{margin:0;font-size:var(--text-sm);font-weight:600;color:var(--ink)}
@@ -2005,6 +2010,7 @@ ${startCss}
 <template id="pulse-sync-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.4"/><path d="M13.4 2.6v2.6h-2.6"/></svg></template>
 <template id="pulse-warn-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.4 14 13H2Z"/><path d="M8 6.4v3.1"/><circle cx="8" cy="11.3" r=".8" fill="currentColor" stroke="none"/></svg></template>
 <template id="detail-close-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></template>
+<template id="shield-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9 13 3.7v3.9c0 3.1-2 5.3-5 6.5-3-1.2-5-3.4-5-6.5V3.7Z"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.7" r=".8" fill="currentColor" stroke="none"/></svg></template>
 <template id="surf-cli-icon"><svg class="si" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 5 3.5 3-3.5 3M8 11h4.5"/></svg></template>
 <template id="surf-app-icon"><svg class="si" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2"/><path d="M2.2 6h11.6"/></svg></template>
 <template id="copy-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7"/></svg></template>
@@ -4708,7 +4714,7 @@ const PAGE_SCRIPT = String.raw`
     reveal(pg.nodes.filterEmpty, showFilterEmpty);
     pg.nodes.filterClear = clearFilters(pg.nodes.filterEmpty, pg.nodes.filterClear, showFilterEmpty);
     // Under a search that found nothing at all, the empty line shows; else only an unsearched sheet says nothing waits.
-    var needsIsEmpty = showNeedsEmpty && (isFiltered ? filterIsEmpty : count.shown === 0 && !approvalWaiting);
+    var needsIsEmpty = showNeedsEmpty && (isFiltered ? filterIsEmpty : count.shown === 0 && !approvalWaiting && !pg.nodes.approvals);
     setText(pg.nodes.needsText, !needsIsEmpty ? '' : isFiltered ? emptyText : w('pgNothing'));
     setText(pg.nodes.needsSub, !needsIsEmpty || isFiltered ? '' : w('pgNothingHint'));
     reveal(pg.nodes.needsEmpty, needsIsEmpty);
@@ -5164,7 +5170,7 @@ const PAGE_SCRIPT = String.raw`
     if (name === 'working') heading.setAttribute('title', w('pgWorkingHint'));
     return add(el('div', 'sec-head'), partHeading(heading, name), count);
   }
-  function needsSection(view) {
+  function needsSection(view, asked) {
     var wrap = el('section', 'needs-wrap');
     wrap.id = 'needs';
     wrap.setAttribute('data-sec', 'needs');
@@ -5189,7 +5195,7 @@ const PAGE_SCRIPT = String.raw`
     pg.nodes.needsEmpty = fx(add(el('div', 'empty'), pg.nodes.needsText, pg.nodes.needsSub));
     pg.nodes.needsLeft = el('p', 'left-out');
     pg.nodes.needsLeft.hidden = true;
-    add(sheet, list, pg.nodes.needsEmpty, pg.nodes.needsLeft);
+    add(sheet, asked, list, pg.nodes.needsEmpty, pg.nodes.needsLeft);
     var handled = view.needs.cards.filter(isSent);
     if (handled.length) {
       var receipts = el('ul', 'cards');
@@ -5448,7 +5454,6 @@ const PAGE_SCRIPT = String.raw`
   // board then marked shown; the page on the network gets one line and no command.
   var latestApprovals = null;
   var drawnSent = {};
-  var reasonOpen = {};
   var approvalsToggle = document.getElementById('settings-approvals-toggle');
   var isApprovalsOff = false;
   var isApprovalsLocked = false;
@@ -5530,9 +5535,16 @@ const PAGE_SCRIPT = String.raw`
       refresh();
     }, function () { busyOff(go); say(w('serveOffline'), 'alert'); });
   }
-  function approvalHeading(approvals) {
-    var n = approvalsWaiting(approvals);
-    return add(el('div', 'sec-head'), el('h2', '', w('approvalHead')), el('span', 'count', n > 0 ? String(n) : ''));
+  // The seconds a request still waits for a press on this page. Only the words change: nothing is drawn anew.
+  var approvalTimer = null;
+  var approvalClocks = [];
+  function tickApprovals() {
+    approvalClocks.forEach(function (one) { setText(one.node, w('approvalLeft', Math.max(0, Math.ceil((one.until - Date.now()) / 1000)))); });
+  }
+  function runApprovalClock() {
+    tickApprovals();
+    if (approvalClocks.length && !approvalTimer && typeof setInterval === 'function') approvalTimer = setInterval(tickApprovals, 1000);
+    if (!approvalClocks.length && approvalTimer) { clearInterval(approvalTimer); approvalTimer = null; }
   }
   // A reason typed for an approval this page can no longer press: the press time ran out and the host asks in its own
   // window, or the board has since let the card go. The reason stays under Needs, read-only, to copy there, until the
@@ -5544,72 +5556,97 @@ const PAGE_SCRIPT = String.raw`
       return !pressable[id] && String(pg.drafts['approval:' + id] || '').trim() !== '';
     });
   }
+  // One request in two lines (#1893): what it wants to run, then where it comes from, how long it waits and the two answers.
+  // Its first line opens the rest: the whole command, and a box for the reason of a denial.
+  function approvalCard(card) {
+    var openKey = 'approval:' + card.id;
+    var box = add(el('article', 'card approval-card'), agentMark(card.agent, agentName(card.agent)));
+    var body = el('div', 'c-body');
+    var more = el('div', 'approval-open');
+    more.hidden = opened[openKey] !== true;
+    var area = null;
+    var line = el('span', 'approval-line', card.command ? card.tool + ' · ' + clean(card.command) : card.tool);
+    if (card.command) line.setAttribute('title', card.command);
+    var mark = el('span', 'approval-mark');
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', w('approvalHead'));
+    mark.setAttribute('title', w('approvalHead'));
+    var shield = cloneIcon('shield-icon');
+    if (shield) mark.appendChild(shield);
+    var arrow = el('span', 'q-arrow', '▸');
+    arrow.setAttribute('aria-hidden', 'true');
+    var toggle = navButton('', function () {
+      opened[openKey] = more.hidden;
+      more.hidden = !more.hidden;
+      toggle.setAttribute('aria-expanded', String(!more.hidden));
+      if (area && !more.hidden) area.focus();
+    });
+    toggle.className = 'q-toggle';
+    toggle.setAttribute('aria-expanded', String(!more.hidden));
+    add(toggle, mark, line, arrow);
+    var project = card.project ? el('span', 'c-project', clean(card.project, Infinity)) : null;
+    var title = clean(card.title, Infinity);
+    var task = title && title !== clean(card.project || '', Infinity) ? el('span', 'approval-task', title) : null;
+    if (task) task.setAttribute('title', card.title);
+    var left = card.canPress && card.until ? el('span', 'approval-left') : null;
+    if (left) {
+      left.setAttribute('role', 'timer');
+      approvalClocks.push({ node: left, until: card.until });
+    }
+    var line2 = add(el('div', 'c-line2'), add(el('div', 'c-meta'), project, task, card.isSubagent ? el('span', '', w('approvalSubagent')) : null, left));
+    if (task) add(more, el('p', 'c-task', wholeWords(card.title)));
+    if (card.command) add(more, el('pre', 'approval-command', card.command));
+    if (card.canPress) {
+      var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });
+      var deny = button(w('approvalDeny'), function () { pressApproval(card, 'deny', '', deny); });
+      add(line2, add(el('div', 'answers'), allow, deny));
+      if (card.canMessage) {
+        pg.keptReasons[card.id] = { agent: card.agent, title: card.title, tool: card.tool };
+        area = el('textarea');
+        holdDraft(area, openKey);
+        area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
+        area.setAttribute('aria-label', w('approvalDenyWhy'));
+        // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).
+        var sendDeny = button(w('approvalSendDeny'), function () {
+          var reason = area.value.trim();
+          if (reason.length > ${REASON_MAX}) { say(w('approvalReasonTooLong', reason.length, ${REASON_MAX}), 'alert'); return; }
+          pressApproval(card, 'deny', reason, sendDeny);
+        });
+        add(more, add(el('div', 'approval-why'), area, add(el('div', 'answers'), sendDeny)));
+      }
+    }
+    add(body, add(el('div', 'c-head'), toggle), line2, card.note ? el('p', 'note', card.note) : null, more);
+    return add(el('li'), add(box, body));
+  }
+  // The requests that wait for the person are the first items under Needs (#1893), with what the board says about
+  // approvals above them. One its AI already asks about in its own window comes last on the page, in a section of its own.
   function approvalSection(approvals, isEarlier) {
     var kept = isEarlier || (approvals && !approvals.cards) ? [] : keptReasons(approvals);
     if (!approvals && !kept.length) return null;
     approvals = approvals || { cards: [] };
-    if (!approvals.cards) {
-      var lanWrap = el('section', 'needs-wrap approvals');
-      lanWrap.setAttribute('data-sec', 'needs');
-      add(lanWrap, approvalHeading(approvals));
-      return add(lanWrap, el('p', 't-quiet', approvals.note));
-    }
+    var wrap = isEarlier ? el('section', 'needs-wrap') : el('div', 'approvals');
+    if (!approvals.cards) return add(wrap, el('p', 't-quiet', approvals.note));
     var cards = approvals.cards.filter(function (card) { return (card.state === 'window') === !!isEarlier; });
-    var hasCards = cards.length > 0;
-    var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
-    if (!hasCards && !approvals.refusal && !showNote && !kept.length) return null;
-    var wrap = el('section', 'needs-wrap approvals');
-    wrap.setAttribute('data-sec', isEarlier ? 'others' : 'needs');
-    add(wrap, approvalHeading(approvals));
     // Approvals turned off on key-replay lockdown: said once above any waiting cards or hook refusal.
+    var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
+    if (!cards.length && !approvals.refusal && !showNote && !kept.length) return null;
     if (showNote) add(wrap, el('p', 't-alert', approvals.note));
     if (approvals.refusal) {
       var refusal = el('p', 't-alert', approvals.refusal.note);
       refusal.setAttribute('data-approval-refusal', approvals.refusal.reason);
       add(wrap, refusal);
     }
-    if (!hasCards && !kept.length) return wrap;
+    if (!cards.length && !kept.length) return wrap;
     var list = el('ul', 'cards');
-    var drawn = [];
-    cards.forEach(function (card) {
-      var box = el('article', 'card approval-card');
-      var body = el('div', 'c-body');
-      add(body, add(el('div', 'c-meta'), el('span', 'who', agentName(card.agent)), el('span', '', card.title), card.isSubagent ? el('span', '', w('approvalSubagent')) : null));
-      var command = add(el('details', 'approval-detail'), el('summary', '', card.tool + ' · ' + clean(card.command)), el('pre', 'approval-command', card.command));
-      if (card.command) add(body, command);
-      else add(body, el('p', 'q', card.tool));
-      if (!isEarlier && card.canPress) {
-        var acts = el('div', 'answers');
-        var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });
-        var deny = button(w('approvalDeny'), function () { pressApproval(card, 'deny', '', deny); });
-        add(acts, allow, deny);
-        add(body, acts);
-        if (card.canMessage) {
-          pg.keptReasons[card.id] = { agent: card.agent, title: card.title, tool: card.tool };
-          var why = el('div', 'approval-why');
-          why.hidden = !reasonOpen[card.id];
-          var area = el('textarea');
-          holdDraft(area, 'approval:' + card.id);
-          area.setAttribute('placeholder', w('approvalReasonPlaceholder'));
-          area.setAttribute('aria-label', w('approvalDenyWhy'));
-          // No maxLength: the box keeps all of a paste, and the press says when it is too long (#2496).
-          var sendDeny = button(w('approvalSendDeny'), function () {
-            var reason = area.value.trim();
-            if (reason.length > ${REASON_MAX}) { say(w('approvalReasonTooLong', reason.length, ${REASON_MAX}), 'alert'); return; }
-            pressApproval(card, 'deny', reason, sendDeny);
-          });
-          add(why, area, add(el('div', 'answers'), sendDeny));
-          add(acts, navButton(w('approvalDenyWhy'), function () { reasonOpen[card.id] = true; why.hidden = false; area.focus(); }));
-          add(body, why);
-        }
-      } else if (card.state === 'asking' && approveSecret) drawn.push({ id: card.id, turn: card.turn, state: card.state });
-      if (card.note) add(body, el('p', 'note', card.note));
-      add(list, add(el('li'), add(box, body)));
-    });
+    list.setAttribute('aria-label', w('approvalHead'));
+    cards.forEach(function (card) { add(list, approvalCard(card)); });
+    // The board waits for a press only once this page says it drew the request.
+    var drawn = approveSecret ? cards.filter(function (card) { return !card.canPress && card.state === 'asking'; }).map(function (card) { return { id: card.id, turn: card.turn, state: card.state }; }) : [];
+    if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     kept.forEach(function (id) {
       var one = pg.keptReasons[id];
       var keptBody = el('div', 'c-body');
-      add(keptBody, add(el('div', 'c-meta'), el('span', 'who', agentName(one.agent)), el('span', '', one.title)), el('p', 'q', one.tool), el('p', 'note', w('approvalAskedInWindow')));
+      add(keptBody, el('p', 'q', one.tool), add(el('div', 'c-meta'), el('span', '', one.title)), el('p', 'note', w('approvalAskedInWindow')));
       var keptBox = el('textarea');
       keptBox.readOnly = true;
       keptBox.setAttribute('data-key', 'approval:' + id);
@@ -5621,12 +5658,14 @@ const PAGE_SCRIPT = String.raw`
         if (pg.model) draw(pg.model);
       });
       add(keptBody, keptBox, add(el('div', 'answers'), close));
-      add(list, add(el('li'), add(el('article', 'card approval-card approval-kept'), keptBody)));
+      add(list, add(el('li'), add(el('article', 'card approval-card approval-kept'), agentMark(one.agent, agentName(one.agent)), keptBody)));
     });
-    add(wrap, add(el('div', 'sheet'), list));
-    // The board waits for a press only once this page says it drew the request.
-    if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
-    return wrap;
+    if (!isEarlier) {
+      pg.nodes.approvals = list;
+      return add(wrap, list);
+    }
+    wrap.setAttribute('data-sec', 'others');
+    return add(wrap, add(el('div', 'sec-head'), el('h2', '', w('approvalHead'))), add(el('div', 'sheet'), list));
   }
   var lockRepair = { note: '', refusal: '', isPending: false, button: null, feedback: null };
   var lockRefusal = el('div', 'press-result alert gone');
@@ -5806,9 +5845,10 @@ const PAGE_SCRIPT = String.raw`
     if (model.told) parts.push(el('p', 't-alert', String(model.told)));
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.cardList = null;
+    approvalClocks = [];
     var asked = approvalSection(latestApprovals);
     var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
-    if (asked) parts.push(asked);
+    runApprovalClock();
     var hasWork = Object.keys(view.all.counts).some(function (key) { return view.all.counts[key] > 0; });
     document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork && !inWindow ? '1' : '');
     if (!view.agents.length && !hasWork && !asked) {
@@ -5826,7 +5866,9 @@ const PAGE_SCRIPT = String.raw`
       });
       pg.titleCounts = titleCounts;
       var workingKeys = {};
-      if (hasWork || view.agents.length || (model.hidden || []).length || (latestApprovals && (latestApprovals.cards || []).length)) parts.push(needsSection(view));
+      // A board that only says something about approvals has no Needs section to say it in.
+      if (hasWork || view.agents.length || (model.hidden || []).length || pg.nodes.approvals || inWindow) parts.push(needsSection(view, asked));
+      else parts.push(asked);
       parts.push(sectionBlock(workingSection(view, workingKeys), 'working'));
       var others = othersSection(view, workingKeys);
       if (others) parts.push(sectionBlock(others, 'others'));
