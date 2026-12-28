@@ -271,6 +271,9 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     get(id).textContent = visibleHtml(found[2])
     for (const attr of ['data-local', 'data-static']) if (found[1].includes(attr)) get(id).setAttribute(attr, '')
   }
+  // Settings starts closed, and says whether this page is the one on the network.
+  const panel = source.match(/<div id="settings"[^>]*data-lan="(true|false)"[^>]*>/)
+  if (panel) { get('settings').setAttribute('data-lan', panel[1]); get('settings').hidden = true }
   let model = first, scheduled, pollMs, passed = 0
   // The page's clock: the computer's, and ahead of it by what away() let pass.
   class PageDate extends Date {

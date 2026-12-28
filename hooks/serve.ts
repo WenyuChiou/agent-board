@@ -2620,6 +2620,7 @@ const PAGE_SCRIPT = String.raw`
     ['search-wrap', 'search-retry', 'settings-toggle'].forEach(function (id) { document.getElementById(id).hidden = true; });
     approvalClocks = [];
     runApprovalClock();
+    paintRoutes();
   }
   function clearClosedDetail() {
     // The wide-window detail panel sits outside main, with the reply controls of the row it shows: it
@@ -3485,6 +3486,8 @@ const PAGE_SCRIPT = String.raw`
     selectedKey = key;
     if (pg.model) draw(pg.model);
     else { renderDetailRail(); keepCopyFocus(drawLostResults); }
+    var openedItem = railItems[key];
+    if (openedItem && openedItem.kind === 'card') askSetupStep(cardParts[openedItem.stateKey]);
     if (focusRail) {
       var closeBtn = document.getElementById('detail-close');
       if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus({ preventScroll: true });
@@ -3711,7 +3714,8 @@ const PAGE_SCRIPT = String.raw`
     if (parts.askMore) reveal(parts.askMore, isPanelAsking);
     reveal(parts.reply, state.mode === 'write');
     reveal(parts.routeNote, !isAfter && !parts.hasReceipt);
-    if (parts.routePill) parts.routePill.hidden = isAfter || parts.hasReceipt;
+    parts.isRouteOver = isAfter || parts.hasReceipt;
+    paintRoute(parts);
     reveal(parts.after, isAfter && !hasReceiptAfter);
     if (isAfter && parts.hideBtn) {
       var target = hasReceiptAfter && parts.receiptActs ? parts.receiptActs : parts.afterRow;
@@ -3757,6 +3761,7 @@ const PAGE_SCRIPT = String.raw`
     if (mode === 'write') {
       var parts = cardParts[key];
       if (hasCardPanel() && parts && parts.openCard) { parts.openCard(); parts = cardParts[key]; }
+      if (parts) askSetupStep(parts);
       var box = parts && parts.reply.querySelector('textarea');
       if (box) { if (moving()) setTimeout(function () { box.focus({ preventScroll: true }); }, 120); else box.focus({ preventScroll: true }); }
     }
@@ -3870,6 +3875,7 @@ const PAGE_SCRIPT = String.raw`
           return;
         }
         setCardOpen(!hasClass(card, 'open'));
+        if (hasClass(card, 'open')) askSetupStep(cardParts[key]);
       });
       qToggle.className = 'q-toggle';
       qToggle.setAttribute('aria-expanded', String(isCardOpen || isCardRailSelected));
@@ -3880,12 +3886,13 @@ const PAGE_SCRIPT = String.raw`
     }
     var cardSurf = surfaceBadge(interfaceOf(ref));
     var mode = ask.send;
-    var routePill = null;
+    var routePill = null, setupBtn = null;
     if (!isStuck && !isOlder && !ask.native && !ask.isOwn) {
       var isDeferredRoute = sends(mode) && ((ask.line ? ask.line !== 'now' : mode === 'mailbox') || !!(ask.delivery && ask.delivery.isAfterAppQuit));
       if (!sends(mode)) {
         routePill = el('span', 'route-pill route-paste', w('pgPasteNeeded'));
         if (ask.info) routePill.setAttribute('title', ask.info);
+        setupBtn = setupStep(agent, key, whole);
       } else if (isDeferredRoute && !ask.codexWaitUntil) {
         routePill = el('span', 'route-pill route-queue', w('pgRouteQueue'));
         if (ask.lineText) routePill.setAttribute('title', ask.lineText);
@@ -3901,7 +3908,7 @@ const PAGE_SCRIPT = String.raw`
     add(head, age ? el('span', 'c-age', age) : null, detailBtn);
     var detailIn = el('div', isCardRailSelected ? 'row-open' : 'fold-in');
     var detailHost = isOlder ? body : detailIn;
-    var openTop = isOlder ? null : add(el('div', 'open-top'), cardSurf, routePill);
+    var openTop = isOlder ? null : add(el('div', 'open-top'), cardSurf, routePill, setupBtn);
     if (openTop && openTop.firstChild) add(detailIn, openTop);
     if (!isOlder) {
       var askTitle = wholeWords(ask.task);
@@ -4047,6 +4054,11 @@ const PAGE_SCRIPT = String.raw`
       late: lateWord(agentPresence[id]) !== '',
       routeNote: routeNote || null,
       routePill: routePill || null,
+      setupStep: setupBtn,
+      words: whole,
+      isRouteOver: false,
+      isInPanel: isCardRailSelected,
+      toggle: qToggle,
       hideBtn: hideBtn || null,
       askDetail: null,
       askMore: null,
@@ -4146,6 +4158,8 @@ const PAGE_SCRIPT = String.raw`
     // The wide panel has the choices a second time, so it says a second time why they are off.
     if (ask.held && isCardRailSelected && !isCardSheetSelected) add(detailHost, heldLine(ask.held, key));
     if (!isOlder) paintMode(key);
+    // Drawn open, as after a reload, before the board has said which AIs are not connected yet.
+    if (!setupAskedAt && qToggle && qToggle.getAttribute('aria-expanded') === 'true') askSetupStep(parts);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     if (ask.codexWaitUntil) {
       var countdown = el('span', '', w('codexWaitCountdown', codexWaitTime(ask.codexWaitUntil, Date.now())));
@@ -5020,6 +5034,7 @@ const PAGE_SCRIPT = String.raw`
       });
       take(cardState, old.sourceKey, next.sourceKey);
       take(cardChoices, old.sourceKey, next.sourceKey);
+      take(setupFrom, old.sourceKey, next.sourceKey);
     });
     var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
     put.forEach(function (one) { one(); });
@@ -5751,7 +5766,7 @@ const PAGE_SCRIPT = String.raw`
           for (var ci = 0; ci < curBtns.length; ci++) {
             var cur = curBtns[ci];
             var curHref = cur.getAttribute ? (cur.getAttribute('href') || '') : '';
-            if ((cur.className || '') === rCls && String(cur.textContent || '').trim() === rText && curHref === rHref) {
+            if (!cur.hidden && (cur.className || '') === rCls && String(cur.textContent || '').trim() === rText && curHref === rHref) {
               if (cur === active) rOcc = rDup;
               rDup += 1;
             }
@@ -5769,7 +5784,7 @@ const PAGE_SCRIPT = String.raw`
         }
       }
     }
-    if (board && active && !focused && !railFocus && String(active.tagName || active.tag || '').toUpperCase() === 'BUTTON' && (active.className === 'row-btn' || active.className === 'card-detail-btn' || active.className === 'q-toggle')) {
+    if (board && active && !focused && !railFocus && String(active.tagName || active.tag || '').toUpperCase() === 'BUTTON' && (active.className === 'row-btn' || active.className === 'card-detail-btn' || active.className === 'q-toggle' || active.className === 'btn setup-step')) {
       for (var bn = active; bn && bn !== board; bn = bn.parentNode) {
         var refAttr = bn.getAttribute ? (bn.getAttribute('data-ref-key') || bn.getAttribute('data-k') || '') : '';
         if (refAttr) { boardTriggerFocus = { key: refAttr, cls: active.className }; break; }
@@ -5956,7 +5971,7 @@ const PAGE_SCRIPT = String.raw`
         for (var bi = 0; bi < nextBtns.length; bi++) {
           var candidate = nextBtns[bi];
           var candHref = candidate.getAttribute ? (candidate.getAttribute('href') || '') : '';
-          if ((candidate.className || '') === railFocus.cls && String(candidate.textContent || '').trim() === railFocus.text && candHref === railFocus.href) {
+          if (!candidate.hidden && (candidate.className || '') === railFocus.cls && String(candidate.textContent || '').trim() === railFocus.text && candHref === railFocus.href) {
             nextMatches.push(candidate);
           }
         }
@@ -5979,10 +5994,11 @@ const PAGE_SCRIPT = String.raw`
       if (partHead) partHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
-      var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
-      for (var ti = 0; ti < trgBtns.length; ti++) {
-        if ((trgBtns[ti].className || '') === boardTriggerFocus.cls && !trgBtns[ti].hidden) { trgBtns[ti].focus({ preventScroll: true }); break; }
-      }
+      var trgNode = railItems[boardTriggerFocus.key].node;
+      var trgButton = function (cls) { return Array.from(trgNode.querySelectorAll('button')).find(function (one) { return (one.className || '') === cls && !one.hidden; }); };
+      // The setup step leaves a card that can be sent to by now: the keyboard goes on to the question itself.
+      var trgNext = trgButton(boardTriggerFocus.cls) || boardTriggerFocus.cls === 'btn setup-step' && trgButton('q-toggle');
+      if (trgNext) trgNext.focus({ preventScroll: true });
     }
     fillDrafts(function (box, key) {
       if (key !== focused) return;
