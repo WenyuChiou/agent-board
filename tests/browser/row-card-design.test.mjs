@@ -651,9 +651,9 @@ test('the setup button of a question is found again under a new key, gives the k
       await toggle.click()
       await tag.waitFor()
       assert.equal(await step.isVisible(), false, `${width}: no button without an answer`)
+      // One that failed is no answer to keep: the next question that is opened asks at once.
       await fold()
       isRefused = false
-      await later()
       await toggle.click()
       await step.waitFor()
 
