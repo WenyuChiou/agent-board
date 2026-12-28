@@ -586,7 +586,17 @@ test('the setup button of a question is found again under a new key, gives the k
   try {
     for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail'], [375, '#detail-rail']]) {
       let shown, isRefused = false, draws = 0
-      const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } }, model => { shown = model; for (const ask of model.asks) ask.send = 'none' })
+      // Its task asks a second question. Neither key holds the words of its question, as in a block that is cut off.
+      const second = 'Which station should be left out?', plain = 'ask:weather-model::~synthetic::'
+      const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } }, model => {
+        shown = model
+        for (const list of [model.asks, model.view.needs.cards]) {
+          const one = list[1]
+          one.key = `${plain}0`
+          list.push({ ...one, key: `${plain}1`, ...(one.text === undefined ? {} : { task: 'Plan the forecast', text: second, answers: [], fp: 'synthetic' }) })
+        }
+        for (const ask of model.asks) ask.send = 'none'
+      })
       await page.route('**/api/close', route => route.fulfill({ json: { ok: true } }))
       await page.route('**/api/agents**', async route => {
         if (isRefused) await route.fulfill({ status: 500, json: { ok: false, note: 'Synthetic refusal' } })
@@ -599,6 +609,8 @@ test('the setup button of a question is found again under a new key, gives the k
       const later = () => page.evaluate(() => { const now = Date.now; Date.now = () => now() + 11_000 })
       const redraw = async () => {
         shown.view.versions.board = `synthetic-${++draws}`
+        // A page that comes to the front asks the board at once; else it does every two seconds.
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
         await page.locator('#versions').filter({ hasText: `synthetic-${draws}` }).waitFor({ state: 'attached' })
       }
       const toggle = page.locator('#needs article.card').filter({ hasText: ASKS[1][2] }).locator('button.q-toggle')
@@ -606,16 +618,24 @@ test('the setup button of a question is found again under a new key, gives the k
       const step = opened.locator('.setup-step'), tag = opened.locator('.route-paste')
       const isOn = locator => locator.evaluate(node => document.activeElement === node)
       const fold = () => width === 1280 ? toggle.click() : page.locator('#detail-close').click()
+      const other = page.locator('#needs article.card').filter({ hasText: second })
+      if (width === 1280) {
+        // A question without choices has the button for words of one's own on its folded card, which opens it too.
+        await other.getByRole('button', { name: s.pgWriteOwn, exact: true }).click()
+        await other.locator('.setup-step').waitFor()
+        await other.getByRole('button', { name: s.pgCancel, exact: true }).click()
+      }
       await toggle.click()
       await step.waitFor()
 
-      // The question moves to another step of its task while Settings is open over it.
+      // Both questions move on by one step of their task while Settings is open over the first: it gets the key the second had.
       await step.click()
       await page.getByText('Synthetic question', { exact: true }).waitFor()
-      Object.assign(shown, JSON.parse(JSON.stringify(shown).replaceAll('::0@abcd1003', '::1@abcd1003')))
+      Object.assign(shown, JSON.parse(JSON.stringify(shown).replaceAll(`${plain}1"`, `${plain}2"`).replaceAll(`${plain}0"`, `${plain}1"`)))
       await redraw()
       await page.locator('#settings-close').click()
       assert.equal(await isOn(step), true, `${width}: the keyboard is back on the button of the same question`)
+      if (width === 1280) await other.locator('button.q-toggle').click()
 
       // The AI connects, so the answer can be sent from here; or another window of the board has sent one.
       const ask = shown.asks.find(one => one.text === ASKS[1][2])
@@ -642,8 +662,21 @@ test('the setup button of a question is found again under a new key, gives the k
 
       // Back from a terminal: the page looks again for a button that can be seen, and not for one in a folded question.
       assert.equal(await comeBack(), 1, `${width}: the button shows`)
+      if (width === 1280) {
+        await page.locator('#search').fill('No such question')
+        await toggle.waitFor({ state: 'detached' })
+        assert.equal(await comeBack(), 0, `${width}: a search has taken the question off the page`)
+        await page.locator('#search').fill('')
+        await step.waitFor()
+      }
       await fold()
       assert.equal(await comeBack(), 0, `${width}: the question is folded`)
+      await later()
+      const folded = await looks()
+      await redraw()
+      assert.equal(await looks(), folded, `${width}: a new draw asks nothing for a folded question`)
+      // The box for words of one's own opens its question again at a draw.
+      if (await opened.locator('textarea').isVisible()) await fold()
 
       // A list that cannot be read says nothing any more, so the tag stands again until one can.
       isRefused = true
@@ -651,6 +684,9 @@ test('the setup button of a question is found again under a new key, gives the k
       await toggle.click()
       await tag.waitFor()
       assert.equal(await step.isVisible(), false, `${width}: no button without an answer`)
+      const refused = await looks()
+      await redraw()
+      assert.equal(await looks(), refused, `${width}: a new draw does not ask again`)
       // One that failed is no answer to keep: the next question that is opened asks at once.
       await fold()
       isRefused = false

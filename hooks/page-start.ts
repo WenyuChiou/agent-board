@@ -67,16 +67,17 @@ export const startScript = String.raw`
   // What the last look found, for the cards: a look that failed says nothing, so none of them offers the step then.
   var setupRows = [];
   function setupRow(agent) { return setupRows.find(function (row) { return row.agent === agent && row.button === 'setup'; }); }
-  // The card whose step opened Settings. A question that gets another key meanwhile takes this along (followNewTitles).
-  var setupKey = '';
+  // The card whose step opened Settings, by its key. A question that gets another key meanwhile takes this along (followNewTitles).
+  var setupFrom = Object.create(null);
   // The step of one card, or null for a card that never offers it. paintRoute says whether it shows.
   function setupStep(agent, key) {
     if (isLan || SETUP_STEP_AGENTS.indexOf(agent) === -1) return null;
     var go = navButton(w('settingsAgentSetup'), function () {
       var row = setupRow(agent);
       if (!row) return;
-      setupKey = key;
-      openSettings(function () { return cardParts[setupKey] ? setupPlace(cardParts[setupKey]) : null; });
+      setupFrom = Object.create(null);
+      setupFrom[key] = true;
+      openSettings(function () { var parts = cardParts[Object.keys(setupFrom)[0]]; return parts ? setupPlace(parts) : null; });
       previewSettingsAgent(row);
     });
     go.className = 'btn setup-step';
@@ -97,17 +98,19 @@ export const startScript = String.raw`
     if (isHeld) setupPlace(parts).focus({ preventScroll: true });
   }
   function paintRoutes() { Object.keys(cardParts).forEach(function (key) { paintRoute(cardParts[key]); }); }
-  // The board is asked when such a card is opened, and not again while its last answer is still the one it would give.
+  // The board is asked when a person opens such a card, and not again while its last answer is still the one it would give.
   var setupAskedAt = 0, isSetupUnread = false;
   function askSetupStep(parts) {
     if (!parts.setupStep || !isSetupUnread && Date.now() - setupAskedAt < START_CACHE_MS) return;
     setupAskedAt = Date.now();
+    isSetupUnread = false;
     refreshSettingsAgents();
   }
   function isSetupStepShown() {
     return Object.keys(cardParts).some(function (key) {
       var parts = cardParts[key];
-      return !!parts.setupStep && !parts.setupStep.hidden && parts.toggle.getAttribute('aria-expanded') === 'true';
+      // A search takes a card off the page and keeps its parts.
+      return !!parts.setupStep && !parts.setupStep.hidden && parts.setupStep.isConnected !== false && parts.toggle.getAttribute('aria-expanded') === 'true';
     });
   }
   if (!isLan) {

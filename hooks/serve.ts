@@ -3761,6 +3761,7 @@ const PAGE_SCRIPT = String.raw`
     if (mode === 'write') {
       var parts = cardParts[key];
       if (hasCardPanel() && parts && parts.openCard) { parts.openCard(); parts = cardParts[key]; }
+      if (parts) askSetupStep(parts);
       var box = parts && parts.reply.querySelector('textarea');
       if (box) { if (moving()) setTimeout(function () { box.focus({ preventScroll: true }); }, 120); else box.focus({ preventScroll: true }); }
     }
@@ -3860,8 +3861,6 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(card, 'open', next);
       if (whole !== text) question.textContent = next ? whole : text;
       if (cardFold) cardFold.inert = !next;
-      // A card with words in its box is opened again at every draw: that is no opening by the person.
-      if (next && opened[cardOpenKey] !== true) askSetupStep(cardParts[key]);
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
     };
@@ -3876,6 +3875,7 @@ const PAGE_SCRIPT = String.raw`
           return;
         }
         setCardOpen(!hasClass(card, 'open'));
+        if (hasClass(card, 'open')) askSetupStep(cardParts[key]);
       });
       qToggle.className = 'q-toggle';
       qToggle.setAttribute('aria-expanded', String(isCardOpen || isCardRailSelected));
@@ -5033,7 +5033,7 @@ const PAGE_SCRIPT = String.raw`
       });
       take(cardState, old.sourceKey, next.sourceKey);
       take(cardChoices, old.sourceKey, next.sourceKey);
-      if (setupKey === old.sourceKey) setupKey = next.sourceKey;
+      take(setupFrom, old.sourceKey, next.sourceKey);
     });
     var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
     put.forEach(function (one) { one(); });
