@@ -4158,7 +4158,7 @@ const PAGE_SCRIPT = String.raw`
     if (ask.held && isCardRailSelected && !isCardSheetSelected) add(detailHost, heldLine(ask.held, key));
     if (!isOlder) paintMode(key);
     // Drawn open, as after a reload, before the board has said which AIs are not connected yet.
-    if ((isCardOpen || isCardRailSelected) && !setupAskedAt) askSetupStep(parts);
+    if (!setupAskedAt && qToggle && qToggle.getAttribute('aria-expanded') === 'true') askSetupStep(parts);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     if (ask.codexWaitUntil) {
       var countdown = el('span', '', w('codexWaitCountdown', codexWaitTime(ask.codexWaitUntil, Date.now())));

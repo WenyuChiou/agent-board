@@ -516,7 +516,7 @@ test('a question whose AI is not connected yet offers the setup where its tag st
 test('the setup button of a question keeps the keyboard through a new draw, goes when the AI was connected elsewhere, and leaves with the answer (#1893)', { timeout: 90_000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
-    for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail']]) {
+    for (const [width, place, isFolded] of [[1280, '#needs article.card'], [1280, '#needs article.card', true], [1440, '#detail-rail']]) {
       let button = 'setup', isRefused = true, shown
       const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } }, model => { shown = model; for (const ask of model.asks) ask.send = 'none' })
       let asked = 0
@@ -539,13 +539,14 @@ test('the setup button of a question keeps the keyboard through a new draw, goes
       assert.equal(await page.getByText('Synthetic refusal').isVisible(), false, `${width}: nothing to say about it`)
 
       // The same page loaded again, with words in a box, of another card where two can be open: the card comes back open, and this
-      // time the list is read.
+      // time the list is read. So does a card that was folded over its own words.
       isRefused = false
       const other = page.locator('#needs article.card').filter({ hasText: ASKS[0][2] })
-      if (width === 1280) await other.locator('button.q-toggle').click()
-      const written = width === 1280 ? other : opened
+      const written = width === 1280 && !isFolded ? other : opened
+      if (written === other) await other.locator('button.q-toggle').click()
       await written.getByRole('button', { name: s.pgWriteOwn, exact: true }).last().click()
       await written.locator('textarea').fill('Synthetic words of my own')
+      if (isFolded) await toggle.click()
       await page.reload()
       await step.waitFor()
       await step.focus()
