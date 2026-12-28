@@ -25,6 +25,7 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
   const selected = resolve(progress)
   const file = join(root, `hook-recovery-${createHash('sha256').update(process.platform === 'win32' ? selected.toLowerCase() : selected).digest('hex')}.json`)
   let fd: number | undefined, temporary: string | undefined
+  let isOwnClaim = false
   try {
     const before = lstatSync(file)
     if (!before.isFile() || before.nlink > 2 || before.size > 2048) throw new Error('UNSAFE_RECOVERY_CLAIM')
@@ -55,6 +56,7 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
       if (held.token !== request.previous) return false
       if (request.previous === request.token) {
         if (held.created !== request.created) return false
+        isOwnClaim = true
       // Stale as the hook read it: the takeover carries the hook's clock, so the pass and the hook agree on the same claim.
       } else if (held.created <= request.created && request.created - held.created <= 10000) return false
     }
@@ -67,7 +69,12 @@ export const claimHookRecovery = (root: string, progress: string, request: HookR
     fd = undefined
     temporary = `${file}.${process.pid}.${request.token}.tmp`
     writeFileSync(temporary, JSON.stringify({ version: 1, pid: request.pid, token: request.token, created: request.created }), { flag: 'wx', mode: 0o600 })
-    renameSync(temporary, file)
+    try { renameSync(temporary, file) } catch (error) {
+      // Windows answers EPERM while another program, such as a virus scanner, has one of the two files open. The claim that stays is
+      // this job's too, as the hook that started it made it: only its pid, that hook's, is another one (#2893). The caller tries EBUSY again.
+      if (isOwnClaim && (error as NodeJS.ErrnoException).code === 'EPERM') return true
+      throw error
+    }
     temporary = undefined
     return true
   } catch (error) {
