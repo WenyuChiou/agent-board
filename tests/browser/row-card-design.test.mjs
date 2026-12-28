@@ -459,3 +459,124 @@ test('the bar, the count, the CLI / App mark and the mark of an answer that wait
     }
   } finally { await browser.close() }
 })
+
+test('a question whose AI is not connected yet offers the setup where its tag stands, on the card, in the side panel and in the phone sheet, and the keyboard comes back to it (#1893)', { timeout: 120_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail'], [375, '#detail-rail']]) {
+      const name = `${lang} ${width}`
+      const { page, context, s } = await open(browser, lang, { viewport: { width, height: 900 }, hasTouch: width === 375 }, model => { for (const ask of model.asks) ask.send = 'none' })
+      let button = 'setup'
+      const set = []
+      await page.route('**/api/agents**', async route => {
+        const url = new URL(route.request().url())
+        if (route.request().method() === 'POST') { set.push(route.request().postDataJSON()); button = 'remove'; await route.fulfill({ json: { ok: true, note: 'Synthetic result' } }) }
+        else if (url.search) await route.fulfill({ json: { ok: true, note: 'Synthetic question' } })
+        else await route.fulfill({ json: { ok: true, rows: [{ agent: 'codex', name: 'Codex', state: 'Synthetic state', button }] } })
+      })
+      const toggle = page.locator('#needs article.card').filter({ hasText: ASKS[1][2] }).locator('button.q-toggle')
+      const opened = width === 1280 ? page.locator(place).filter({ hasText: ASKS[1][2] }) : page.locator(place)
+      const step = opened.locator('.setup-step'), tag = opened.locator('.route-paste')
+      const isOn = locator => locator.evaluate(node => document.activeElement === node)
+      await toggle.click()
+      await step.waitFor()
+      assert.equal(await step.textContent(), s.settingsAgentSetup, name)
+      assert.equal(await tag.isVisible(), false, `${name}: one of the two`)
+      const [box, around] = [await step.boundingBox(), await opened.boundingBox()]
+      assert.ok(box.x >= around.x && box.x + box.width <= around.x + around.width, `${name}: inside its place`)
+      assert.equal(await step.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight), true, `${name}: whole`)
+      if (process.env.AB_SHOW) await page.screenshot({ path: `${process.env.AB_SHOW}/setup-${lang}-${width}.png` })
+
+      // The question of Settings has the keyboard, and Close gives it back to the button.
+      await step.click()
+      await page.getByText('Synthetic question', { exact: true }).waitFor()
+      assert.equal(await isOn(page.locator('#settings-agent-ask')), true, `${name}: the keyboard is on the question`)
+      if (process.env.AB_SHOW) await page.screenshot({ path: `${process.env.AB_SHOW}/setup-asked-${lang}-${width}.png` })
+      await page.locator('#settings-close').click()
+      assert.equal(await isOn(step), true, `${name}: back on the button`)
+      assert.deepEqual(set, [], `${name}: nothing was set up`)
+
+      // Once the AI is connected the tag is back, and the keyboard stays at the card or in the panel.
+      await step.click()
+      await page.getByText('Synthetic question', { exact: true }).waitFor()
+      await page.waitForTimeout(600)
+      await page.locator('#settings-agent-yes').click()
+      await page.getByText('Synthetic result', { exact: true }).waitFor()
+      await tag.waitFor({ state: 'attached' })
+      await page.locator('#settings-close').click()
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${name}: no step is left`)
+      assert.deepEqual(set, [{ agent: 'codex' }], name)
+      assert.equal(await isOn(width === 1280 ? toggle : page.locator('#detail-close')), true, `${name}: the keyboard is still where the person was`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('the setup button of a question keeps the keyboard through a new draw, goes when the AI was connected elsewhere, and leaves with the answer (#1893)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail']]) {
+      let button = 'setup', isRefused = true, shown
+      const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } }, model => { shown = model; for (const ask of model.asks) ask.send = 'none' })
+      let asked = 0
+      await page.route('**/api/agents', async route => {
+        asked += 1
+        if (isRefused) await route.fulfill({ status: 500, json: { ok: false, note: 'Synthetic refusal' } })
+        else await route.fulfill({ json: { ok: true, rows: [{ agent: 'codex', name: 'Codex', state: 'Synthetic state', button }] } })
+      })
+      const toggle = page.locator('#needs article.card').filter({ hasText: ASKS[1][2] }).locator('button.q-toggle')
+      const opened = width === 1280 ? page.locator(place).filter({ hasText: ASKS[1][2] }) : page.locator(place)
+      const step = opened.locator('.setup-step'), tag = opened.locator('.route-paste')
+      const isOn = locator => locator.evaluate(node => document.activeElement === node)
+
+      // A list that could not be read changes nothing: the tag stands, and no error comes up on the board.
+      const refused = page.waitForResponse('**/api/agents')
+      await toggle.click()
+      await refused
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${width}: no step without an answer`)
+      assert.equal(await page.getByText('Synthetic refusal').isVisible(), false, `${width}: nothing to say about it`)
+
+      // The same page loaded again, with words in a box, of another card where two can be open: the card comes back open, and this
+      // time the list is read.
+      isRefused = false
+      const other = page.locator('#needs article.card').filter({ hasText: ASKS[0][2] })
+      if (width === 1280) await other.locator('button.q-toggle').click()
+      const written = width === 1280 ? other : opened
+      await written.getByRole('button', { name: s.pgWriteOwn, exact: true }).last().click()
+      await written.locator('textarea').fill('Synthetic words of my own')
+      await page.reload()
+      await step.waitFor()
+      await step.focus()
+      const before = asked
+      shown.view.versions.board = 'synthetic-next'
+      await page.locator('#versions').filter({ hasText: 'synthetic-next' }).waitFor()
+      assert.equal(await isOn(step), true, `${width}: the keyboard is on the new button`)
+      assert.equal(asked, before, `${width}: a new draw asks nothing`)
+
+      // The person comes back from a terminal where the AI was connected.
+      button = 'remove'
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${width}: the AI is connected now`)
+      assert.equal(await isOn(width === 1280 ? toggle : page.locator('#detail-close')), true, `${width}: the keyboard is where the person was`)
+
+      // Opened again later, the card asks again: the AI was removed meanwhile.
+      button = 'setup'
+      await toggle.click()
+      await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 11_000 })
+      await toggle.click()
+      await step.waitFor()
+
+      // An answer that was copied takes the button along, as it takes the tag.
+      await page.evaluate(() => { navigator.clipboard.writeText = async () => undefined })
+      if (!await opened.locator('textarea').isVisible()) await opened.getByRole('button', { name: s.pgWriteOwn, exact: true }).last().click()
+      await opened.locator('textarea').fill('Synthetic words of my own')
+      await opened.getByRole('button', { name: s.pgCopyAnswer, exact: true }).click()
+      await step.waitFor({ state: 'hidden' })
+      assert.equal(await tag.isVisible(), false, `${width}: neither once the answer has left`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})

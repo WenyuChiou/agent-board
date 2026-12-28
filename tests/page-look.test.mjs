@@ -1229,7 +1229,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {}, approvals = {}, post } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, agents = [], routes = [], edit = () => {}, approvals = {}, post, isLan = false } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1237,7 +1237,7 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
     `### ${title}`, ...steps, `<!-- /auto session=${id} -->`,
   ].join('\n')
   const md = ['## weather-model',
-    ...Array.from({ length: questions }, (_, i) => block((0xaa11bb22 + i).toString(16), 'codex', 'waiting', 7 + i, `Compare model errors ${i}`, ['- [x] Load', '- [?] Choose model?'])),
+    ...Array.from({ length: questions }, (_, i) => block((0xaa11bb22 + i).toString(16), agents[i] ?? 'codex', 'waiting', 7 + i, `Compare model errors ${i}`, ['- [x] Load', '- [?] Choose model?'])),
     ...Array.from({ length: working }, (_, i) => block((0xbb11bb22 + i).toString(16), 'claude', 'working', 1 + i, `Tune the loader ${i}`, ['- [x] Read', '- [~] Measure'])),
     block('cc11bb22', 'codex', 'waiting', 200, 'Idle plan', ['- [x] Read', '- [ ] Write']),
     block('dd11bb22', 'gemini', 'ended', 400, 'Stopped plan', ['- [x] Read', '- [ ] Write']),
@@ -1249,8 +1249,8 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
   routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
   edit(model)
   const waiting = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false, ...approvals }
-  const html = servePage(s, 'n')
-  return { s, html, dom: await pageDom(html, { ...model, approvals: waiting }, post) }
+  const html = servePage(s, 'n', isLan)
+  return { s, html, dom: await pageDom(html, { ...model, approvals: waiting }, post), model: { ...model, approvals: waiting } }
 }
 const nodesUnder = node => node ? [node, ...(node.childNodes ?? []).flatMap(nodesUnder)] : []
 const classList = node => String(node?.className ?? '').split(/\s+/).filter(Boolean)
@@ -1734,4 +1734,82 @@ test('a waiting approval is the first item, in two lines, with the seconds left 
   const item = byClass(dom.node('needs'), 'approval-card')[0]
   assert.equal(byClass(item, 'approval-line')[0].textContent, 'Bash · git show abc1234def')
   assert.deepEqual(['c-project', 'approval-task', 'c-task'].map(name => byClass(item, name)[0]?.textContent), ['release-abc1234', 'release-def5678', 'release-def5678'])
+})
+
+// Nine question cards, one for each AI, on a page whose board answers which AIs are not connected yet. A card's place for
+// the tag is read with the card open.
+const setupBoard = async (lang, { isLan = false, isConnected = () => false } = {}) => {
+  const agents = ['codex', 'grok', 'hermes', 'openclaw', 'antigravity', 'deepseek', 'cursor', 'opencode', 'muse']
+  const world = { isRefused: false, isConnected }
+  const { s, dom, model } = await quietBoard(lang, {
+    questions: agents.length, agents, routes: agents.map(() => 'none'), isLan,
+    post: async ({ path }) => {
+      if (world.isRefused) return { ok: false, status: 500, json: async () => ({ note: 'Synthetic refusal' }) }
+      const rows = agents.map(agent => ({ agent, name: s.agentNames[agent], state: 'synthetic', button: world.isConnected(agent) ? 'remove' : 'setup' }))
+      return { ok: true, status: 200, json: async () => path === '/api/agents' ? { rows } : { ok: true, note: `Synthetic answer to ${path}` } }
+    },
+  })
+  const card = agent => byClass(dom.node('needs'), 'card').find(node => byClass(node, 'q')[0].textContent && byClass(node, 'ag')[0]?.getAttribute('aria-label') === s.agentNames[agent])
+  const isHidden = node => Boolean(node) && (node.hidden === true || node.inert === true || classList(node).includes('gone') || isHidden(node.parentNode))
+  return {
+    s, dom, model, world, agents, card,
+    open: async agent => { byClass(card(agent), 'q-toggle')[0].click(); await dom.flush() },
+    step: agent => byClass(card(agent), 'setup-step').find(node => !isHidden(node)),
+    place: agent => byClass(card(agent), 'open-top').flatMap(node => node.childNodes).filter(node => !isHidden(node) && ['route-pill', 'setup-step'].some(name => classList(node).includes(name))).map(node => [node.tag, node.textContent]),
+    // The requests about the AIs, in the order the page made them.
+    asked: () => dom.requests.filter(({ path }) => path.startsWith('/api/agents')).map(({ path, body }) => body === undefined ? path : [path, body]),
+  }
+}
+
+test('a copy-only card of an active 0.26.0 host with button=setup opens setup confirmation and posts /api/agents/setup only after confirm, while frozen hosts and LAN keep the paste pill', async () => {
+  for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+    const { s, dom, world, agents, open, step, place, asked } = await setupBoard(lang)
+    const paste = [['span', s.pgPasteNeeded]], offer = [['button', s.settingsAgentSetup]]
+    assert.deepEqual(asked(), [], `${lang}: a page nobody has opened a card on asks nothing`)
+    await open('codex')
+    assert.deepEqual(asked(), ['/api/agents'])
+    for (const agent of agents.slice(1)) await open(agent)
+    assert.deepEqual(asked(), ['/api/agents'], `${lang}: one answer serves every card`)
+    assert.deepEqual(Object.fromEntries(agents.map(agent => [agent, place(agent)])), {
+      codex: offer, grok: offer, hermes: offer, openclaw: offer, antigravity: offer, deepseek: offer, cursor: paste, opencode: paste, muse: paste,
+    }, lang)
+    assert.equal(step('codex').getAttribute('aria-label'), `${s.settingsAgentSetup} Codex`)
+
+    // A press opens Settings with that AI's question, and sets nothing up.
+    const before = asked().length
+    step('codex').click()
+    await dom.flush()
+    assert.equal(dom.node('settings').hidden, false)
+    assert.equal(dom.node('settings-agent-confirm').hidden, false)
+    assert.equal(dom.node('settings-agent-question').textContent, 'Synthetic answer to /api/agents?agent=codex&action=setup')
+    assert.deepEqual(asked().slice(before), ['/api/agents', '/api/agents?agent=codex&action=setup'], `${lang}: no setup before the answer`)
+
+    // Confirm sets up that AI alone, and its card has its tag back; the others still offer theirs.
+    world.isConnected = agent => agent === 'codex'
+    dom.node('settings-agent-yes').click()
+    await dom.flush()
+    await dom.flush()
+    assert.deepEqual(asked().slice(before + 2), [['/api/agents/setup', { agent: 'codex' }], '/api/agents'])
+    assert.deepEqual([place('codex'), place('grok'), place('cursor')], [paste, offer, paste], lang)
+
+    // A setup after which the AIs cannot be read: what they were before says nothing any more, so the tag stands again.
+    step('grok').click()
+    await dom.flush()
+    world.isRefused = true
+    dom.node('settings-agent-yes').click()
+    await dom.flush()
+    await dom.flush()
+    assert.deepEqual(agents.map(place), agents.map(() => paste), lang)
+  }
+
+  // The page on the network can set nothing up, so it neither asks nor offers.
+  const lan = await setupBoard('en', { isLan: true })
+  for (const agent of lan.agents) await lan.open(agent)
+  assert.deepEqual(lan.asked(), [])
+  assert.deepEqual(lan.agents.flatMap(lan.place), lan.agents.map(() => ['span', lan.s.pgPasteNeeded]))
+
+  // Nor does a card whose AI is connected already.
+  const connected = await setupBoard('en', { isConnected: () => true })
+  for (const agent of connected.agents) await connected.open(agent)
+  assert.deepEqual(connected.agents.flatMap(connected.place), connected.agents.map(() => ['span', connected.s.pgPasteNeeded]))
 })
