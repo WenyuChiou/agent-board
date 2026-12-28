@@ -151,15 +151,16 @@ export const flushFile = (file: string): void => {
   }
   try { fsyncSync(fd) } finally { closeSync(fd) }
 }
-const replaceFile = (from: string, to: string): void => {
+const replaceFile = (from: string, to: string, deadline?: number): void => {
   for (let attempt = 0; ; attempt++) {
     try {
       renameSync(from, to)
       return
     } catch (error) {
       const wait = RENAME_WAITS_MS[attempt]
-      if (wait === undefined || !['EPERM', 'EBUSY', 'EAGAIN'].includes(String((error as NodeJS.ErrnoException).code))) throw error
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+      const left = deadline === undefined ? wait : Math.min(wait ?? 0, deadline - Date.now())
+      if (wait === undefined || left === undefined || left <= 0 || !['EPERM', 'EBUSY', 'EAGAIN'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left)
     }
   }
 }
@@ -1049,7 +1050,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         }
         try {
           writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(pruneMessages(state, now)) }), { flag: 'wx', mode: 0o600 })
-          replaceFile(temp, file)
+          replaceFile(temp, file, action === 'mailbox-release' ? started + storeBudget : undefined)
         } catch (error) {
           if (WRITE_CONTENTION_ERRNO.has(String((error as NodeJS.ErrnoException | null)?.code ?? ''))) hasDeferred = true
           throw error

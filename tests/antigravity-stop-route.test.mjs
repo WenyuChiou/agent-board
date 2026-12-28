@@ -980,14 +980,27 @@ test('agy give-back loop: a claim of 185 ms and a store refused for 210 ms withi
     },
   }
   assert.equal(await delivery.runGiveBack(leaseEnd, 0, io), null)
-  assert.equal(log.filter(line => line.startsWith('release ')).length, 2)
+  assert.deepEqual(log, ['release 185 300', 'sleep 65', 'release 435 50'])
   assert.ok(t < leaseEnd, `finished at ${t}, past lease ${leaseEnd}`)
+
+  // Verify the release transition actually returns the claimed message to the queue.
+  const ttlMs = 60_000
+  const enrolled = tsMod.enrollMailbox({ messages: [] }, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, 0, ttlMs)
+  const mailbox = enrolled.mailboxes[0]
+  const queued = tsMod.queueMessage(enrolled, { id: 'AB-2732-1', target: mailbox.id, turn: 'session', text: 'Answer' }, 'board', mailbox, 0)
+  const taken = tsMod.takeMailboxMessage(queued.state, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, claimMs, ttlMs, 'abcdef', 'aabbccddeeff')
+  assert.equal(taken.message?.id, 'AB-2732-1')
+  const released = tsMod.releaseMailboxMessage(taken.state, 'antigravity', session, 'aabbccddeeff', t - 10)
+  const after = released.messages.find(one => one.id === 'AB-2732-1')
+  assert.equal(after?.status, 'queued')
+  assert.equal(after?.error, '')
+  assert.equal(after?.ref, undefined)
 })
 
 test('agy give-back loop: a shortened last try runs at most once when the store stays refused (#2732)', async () => {
   const { io, log } = simulatedGiveBack(370, [{ ms: 0, isOk: false }, { ms: 0, isOk: false }])
   assert.equal(await delivery.runGiveBack(485, 0, io), 'SYNTHETIC_REFUSED')
-  assert.equal(log.length, 2)
+  assert.deepEqual(log, ['release 370 115', 'release 435 50'])
   assert.ok(Number(log[1].split(' ')[1]) < 485)
 })
 
