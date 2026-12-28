@@ -15,6 +15,7 @@ import { ZH_TW } from '../hooks/i18n.ts'
 import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from '../hooks/settings-script.ts'
 import { readSettings, replaceSettings, updateSettings } from '../scripts/settings-file.ts'
+import { placedIn, refuseFlush, watchPlaced } from './helpers/flushed-writes.mjs'
 
 const sourceLoader = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -996,6 +997,43 @@ for (const [label, via, isWindowsSkipped] of [['a linked folder', 'link', false]
       assert.equal(plugin.status, SETTINGS_LOCKED, plugin.stderr)
       assert.equal(plugin.stdout, held)
       assert.ok(plugin.stderr.includes(`delete ${held}`), plugin.stderr)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+}
+
+// The two writers, each in a process of its own with `preload` in front.
+const SETTINGS_WRITERS = {
+  'the board script': (file, base, next, lines) => spawnSync(process.execPath, ['--require', lines, '--input-type=module', '-e', `import { replaceSettings } from ${JSON.stringify(settingsModule)}
+process.stdout.write(replaceSettings(...${JSON.stringify([file, base, next])}))`], { encoding: 'utf8', windowsHide: true, timeout: 15000 }),
+  'the plugin': (file, base, next, lines) => writeScript(file, next, 'ok', base, ['--require', lines]),
+}
+const settingsWrite = (writer, dir, preload) => {
+  const settings = join(dir, 'progress-settings.json'), lines = join(dir, 'preload.cjs')
+  writeFileSync(lines, `const fs = require('node:fs')\n${preload}\nrequire('node:module').syncBuiltinESMExports()\n`)
+  writeFileSync(settings, '{"lang":"en"}\n')
+  const wrote = SETTINGS_WRITERS[writer](settings, '{"lang":"en"}\n', '{"lang":"zh-TW"}\n', lines)
+  return { settings, wrote, text: readFileSync(settings, 'utf8') }
+}
+
+for (const writer of Object.keys(SETTINGS_WRITERS)) {
+  test(`${writer} has the new settings on the disk before they take the name of the file (#2771)`, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'settings-flush-'))
+    try {
+      const log = join(dir, 'placed.log'), { settings, wrote, text } = settingsWrite(writer, dir, watchPlaced(log))
+      assert.deepEqual([wrote.status, text], [0, '{"lang":"zh-TW"}\n'], wrote.stderr)
+      assert.deepEqual(placedIn(log, dir), { files: [settings], unflushed: [] })
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  test(`${writer} keeps the old settings and says that the save failed when the disk refuses the flush (#2771)`, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'settings-no-flush-'))
+    try {
+      const refused = join(dir, 'refused'), { wrote, text } = settingsWrite(writer, dir, `${refuseFlush('progress-settings.json')}
+const flush = fs.fsyncSync
+fs.fsyncSync = fd => { try { return flush(fd) } catch (error) { fs.appendFileSync(${JSON.stringify(refused)}, error.code + '\\n'); throw error } }`)
+      assert.deepEqual([wrote.status, text], [1, '{"lang":"en"}\n'], wrote.stderr)
+      assert.deepEqual(readdirSync(dir).sort(), ['preload.cjs', 'progress-settings.json', 'refused'])
+      assert.equal(readFileSync(refused, 'utf8'), 'EIO\n')
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 }
