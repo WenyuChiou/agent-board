@@ -67,17 +67,21 @@ export const startScript = String.raw`
   // What the last look found, for the cards: a look that failed says nothing, so none of them offers the step then.
   var setupRows = [];
   function setupRow(agent) { return setupRows.find(function (row) { return row.agent === agent && row.button === 'setup'; }); }
-  // The card whose step opened Settings, by its key. A question that gets another key meanwhile takes this along (followNewTitles).
+  // The question whose step opened Settings: its card's key with its words. Another key takes them along (followNewTitles), and
+  // another question that gets this key is not the one the person came from.
   var setupFrom = Object.create(null);
   // The step of one card, or null for a card that never offers it. paintRoute says whether it shows.
-  function setupStep(agent, key) {
+  function setupStep(agent, key, words) {
     if (isLan || SETUP_STEP_AGENTS.indexOf(agent) === -1) return null;
     var go = navButton(w('settingsAgentSetup'), function () {
       var row = setupRow(agent);
       if (!row) return;
       setupFrom = Object.create(null);
-      setupFrom[key] = true;
-      openSettings(function () { var parts = cardParts[Object.keys(setupFrom)[0]]; return parts ? setupPlace(parts) : null; });
+      setupFrom[key] = words;
+      openSettings(function () {
+        var at = Object.keys(setupFrom)[0], parts = cardParts[at];
+        return parts && parts.words === setupFrom[at] ? setupPlace(parts) : null;
+      });
       previewSettingsAgent(row);
     });
     go.className = 'btn setup-step';
@@ -103,7 +107,6 @@ export const startScript = String.raw`
   function askSetupStep(parts) {
     if (!parts.setupStep || !isSetupUnread && Date.now() - setupAskedAt < START_CACHE_MS) return;
     setupAskedAt = Date.now();
-    isSetupUnread = false;
     refreshSettingsAgents();
   }
   function isSetupStepShown() {

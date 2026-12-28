@@ -3892,7 +3892,7 @@ const PAGE_SCRIPT = String.raw`
       if (!sends(mode)) {
         routePill = el('span', 'route-pill route-paste', w('pgPasteNeeded'));
         if (ask.info) routePill.setAttribute('title', ask.info);
-        setupBtn = setupStep(agent, key);
+        setupBtn = setupStep(agent, key, whole);
       } else if (isDeferredRoute && !ask.codexWaitUntil) {
         routePill = el('span', 'route-pill route-queue', w('pgRouteQueue'));
         if (ask.lineText) routePill.setAttribute('title', ask.lineText);
@@ -4055,6 +4055,7 @@ const PAGE_SCRIPT = String.raw`
       routeNote: routeNote || null,
       routePill: routePill || null,
       setupStep: setupBtn,
+      words: whole,
       isRouteOver: false,
       isInPanel: isCardRailSelected,
       toggle: qToggle,

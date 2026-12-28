@@ -636,7 +636,28 @@ test('the setup button of a question is found again under a new key, gives the k
       await redraw()
       await page.locator('#settings-close').click()
       assert.equal(await isOn(step), true, `${width}: the keyboard is back on the button of the same question`)
-      if (width === 1280) await other.locator('button.q-toggle').click()
+      if (width === 1280) {
+        // From the second question it comes back to the second. With that one gone, the question that now has its key is another
+        // one: the keyboard goes to the button of Settings.
+        const last = other.locator('.setup-step')
+        await last.click()
+        await page.getByText('Synthetic question', { exact: true }).waitFor()
+        await page.locator('#settings-close').click()
+        assert.equal(await isOn(last), true, `${width}: the keyboard is back on the button of the second question`)
+        const both = JSON.stringify(shown)
+        await last.click()
+        await page.getByText('Synthetic question', { exact: true }).waitFor()
+        for (const list of [shown.asks, shown.view.needs.cards]) {
+          list.splice(list.findIndex(one => one.key === `${plain}2`), 1)
+          list.find(one => one.key === `${plain}1`).key = `${plain}2`
+        }
+        await redraw()
+        await page.locator('#settings-close').click()
+        assert.equal(await isOn(page.locator('[data-settings-toggle]:visible')), true, `${width}: the question the person came from is gone`)
+        Object.assign(shown, JSON.parse(both))
+        await redraw()
+        await step.waitFor()
+      }
 
       // The AI connects, so the answer can be sent from here; or another window of the board has sent one.
       const ask = shown.asks.find(one => one.text === ASKS[1][2])
@@ -660,6 +681,16 @@ test('the setup button of a question is found again under a new key, gives the k
       await redraw()
       assert.equal(await looks(), before, `${width}: a new draw asks nothing`)
       await opened.locator('textarea').fill('')
+
+      // Folding it asks nothing. Opened again it asks, and not a second time within ten seconds.
+      await fold()
+      assert.equal(await looks(), before, `${width}: folding asks nothing`)
+      await toggle.click()
+      assert.equal(await looks(), before + 1, `${width}: opening asks`)
+      await fold()
+      await toggle.click()
+      assert.equal(await looks(), before + 1, `${width}: asked a moment ago`)
+      await step.waitFor()
 
       // Back from a terminal: the page looks again for a button that can be seen, and not for one in a folded question.
       assert.equal(await comeBack(), 1, `${width}: the button shows`)
