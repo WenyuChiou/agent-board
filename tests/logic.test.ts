@@ -516,6 +516,17 @@ test('long lists fold finished steps and the far end', () => {
     '步驟 10',
     '還有 2 步',
   ])
+  // The step at work stays in the list, wherever it stands among the open ones.
+  const at = (now: number) => foldSteps(steps.map((step, i) => ({ ...step, isCurrent: i === now })))
+  expect(at(9).map(s => s.text)).toEqual(foldSteps(steps).map(s => s.text))
+  for (const now of [10, 11]) {
+    expect(at(now).map(s => s.text)).toEqual(['已完成 4 步', '步驟 5', '步驟 6', '步驟 7', '步驟 8', '步驟 9', `步驟 ${now + 1}`, '還有 2 步'])
+    expect(at(now).filter(s => s.isCurrent).map(s => s.number)).toEqual([now + 1])
+  }
+  // So does the first stuck one, beside it.
+  const stuck = (now: number, ...held: readonly number[]) => foldSteps(steps.map((step, i) => ({ ...step, isCurrent: i === now, status: held.includes(i) ? ('blocked' as const) : step.status })))
+  expect(stuck(10, 9).map(s => s.number)).toEqual([null, 5, 6, 7, 8, 10, 11, null])
+  expect(stuck(4, 10, 11).map(s => s.number)).toEqual([null, 5, 6, 7, 8, 9, 11, null])
 })
 
 const stepsOf = (text: string, project: string, title: string, index = 0) =>

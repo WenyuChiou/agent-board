@@ -157,10 +157,9 @@ test('folding completed steps does not change which visible open twin is ticked'
   assert.match(result[open[1].fileLine], /^- \[x\] Inspect the map/)
 })
 
-test('a folded-out next tick cannot select its doing twin after an earlier line disappears', () => {
+test('the next tick of a long list cannot select its doing twin after an earlier line disappears', () => {
   const text = '## Synthetic project\n### Earlier card\n- [ ] Check the sample\n### Twin steps\n' + Array.from({ length: 5 }, (_, i) => '- [ ] Ordinary step ' + i + '\n').join('') + '- [~] Inspect the map\n- [~] Inspect the map\n'
   const { items, row } = viewFor(text)
-  assert.ok(row.steps.every(step => step.fileLine !== row.nextFileLine))
   const action = serveAction(items, { key: row.key, type: 'tick', text: row.next, line: row.nextFileLine, fp: row.tickFp, session: '' }, EN)
   assert.equal(action.type, 'tick')
   const shifted = text.replace('- [ ] Check the sample\n', '')
