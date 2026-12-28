@@ -64,14 +64,19 @@ export const startScript = String.raw`
     // A look that takes long leaves the person with the command meanwhile, not with an empty page.
     setTimeout(function startLookLate() { isStartLate = true; drawStart(); }, START_LOOK_MS);
   }
-  function setupRow(agent) { return (startRows || []).find(function (row) { return row.agent === agent && row.button === 'setup'; }); }
+  // What the last look found, for the cards: a look that failed says nothing, so none of them offers the step then.
+  var setupRows = [];
+  function setupRow(agent) { return setupRows.find(function (row) { return row.agent === agent && row.button === 'setup'; }); }
+  // The card whose step opened Settings. A question that gets another key meanwhile takes this along (followNewTitles).
+  var setupKey = '';
   // The step of one card, or null for a card that never offers it. paintRoute says whether it shows.
   function setupStep(agent, key) {
     if (isLan || SETUP_STEP_AGENTS.indexOf(agent) === -1) return null;
     var go = navButton(w('settingsAgentSetup'), function () {
       var row = setupRow(agent);
       if (!row) return;
-      openSettings(function () { return cardParts[key] ? setupPlace(cardParts[key]) : null; });
+      setupKey = key;
+      openSettings(function () { return cardParts[setupKey] ? setupPlace(cardParts[setupKey]) : null; });
       previewSettingsAgent(row);
     });
     go.className = 'btn setup-step';
@@ -85,12 +90,13 @@ export const startScript = String.raw`
   }
   // The tag that says how the answer travels, or the step that does away with it. Neither once the answer has left the card.
   function paintRoute(parts) {
-    var isOffered = !!parts.setupStep && !!setupRow(parts.agent);
+    var isOffered = !!parts.setupStep && !isClosed && !!setupRow(parts.agent);
     var isHeld = !!parts.setupStep && document.activeElement === parts.setupStep;
     if (parts.setupStep) parts.setupStep.hidden = parts.isRouteOver || !isOffered;
     if (parts.routePill) parts.routePill.hidden = parts.isRouteOver || isOffered;
     if (isHeld) setupPlace(parts).focus({ preventScroll: true });
   }
+  function paintRoutes() { Object.keys(cardParts).forEach(function (key) { paintRoute(cardParts[key]); }); }
   // The board is asked when such a card is opened, and not again while its last answer is still the one it would give.
   var setupAskedAt = 0;
   function askSetupStep(parts) {
@@ -98,7 +104,12 @@ export const startScript = String.raw`
     setupAskedAt = Date.now();
     refreshSettingsAgents();
   }
-  function isSetupStepShown() { return Object.keys(cardParts).some(function (key) { var step = cardParts[key].setupStep; return !!step && !step.hidden; }); }
+  function isSetupStepShown() {
+    return Object.keys(cardParts).some(function (key) {
+      var parts = cardParts[key];
+      return !!parts.setupStep && !parts.setupStep.hidden && (parts.isInPanel || parts.toggle.getAttribute('aria-expanded') === 'true');
+    });
+  }
   if (!isLan) {
     agentsRead = function (rows) {
       if (rows) startRows = rows.filter(function (row) { return row.button; });
@@ -108,7 +119,8 @@ export const startScript = String.raw`
         if (isSettingsAgentsOld) startRows = null;
       }
       drawStart();
-      Object.keys(cardParts).forEach(function (key) { paintRoute(cardParts[key]); });
+      setupRows = rows || [];
+      paintRoutes();
     };
     // An AI that was set up in a terminal shows when the person comes back to the page. The board keeps an answer for ten
     // seconds, so one more look follows then.

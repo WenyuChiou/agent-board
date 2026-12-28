@@ -2620,6 +2620,7 @@ const PAGE_SCRIPT = String.raw`
     ['search-wrap', 'search-retry', 'settings-toggle'].forEach(function (id) { document.getElementById(id).hidden = true; });
     approvalClocks = [];
     runApprovalClock();
+    paintRoutes();
   }
   function clearClosedDetail() {
     // The wide-window detail panel sits outside main, with the reply controls of the row it shows: it
@@ -3859,9 +3860,10 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(card, 'open', next);
       if (whole !== text) question.textContent = next ? whole : text;
       if (cardFold) cardFold.inert = !next;
+      // A card with words in its box is opened again at every draw: that is no opening by the person.
+      if (next && opened[cardOpenKey] !== true) askSetupStep(cardParts[key]);
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
-      if (next) askSetupStep(cardParts[key]);
     };
     var head = add(el('div', 'c-head'));
     add(body, head);
@@ -4156,7 +4158,7 @@ const PAGE_SCRIPT = String.raw`
     if (ask.held && isCardRailSelected && !isCardSheetSelected) add(detailHost, heldLine(ask.held, key));
     if (!isOlder) paintMode(key);
     // Drawn open, as after a reload, before the board has said which AIs are not connected yet.
-    if ((isCardOpen || isCardRailSelected) && !startRows) askSetupStep(parts);
+    if ((isCardOpen || isCardRailSelected) && !setupAskedAt) askSetupStep(parts);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     if (ask.codexWaitUntil) {
       var countdown = el('span', '', w('codexWaitCountdown', codexWaitTime(ask.codexWaitUntil, Date.now())));
@@ -5031,6 +5033,7 @@ const PAGE_SCRIPT = String.raw`
       });
       take(cardState, old.sourceKey, next.sourceKey);
       take(cardChoices, old.sourceKey, next.sourceKey);
+      if (setupKey === old.sourceKey) setupKey = next.sourceKey;
     });
     var before = boxes.map(function (key) { return String(pg.drafts[key] || ''); });
     put.forEach(function (one) { one(); });
@@ -5762,7 +5765,7 @@ const PAGE_SCRIPT = String.raw`
           for (var ci = 0; ci < curBtns.length; ci++) {
             var cur = curBtns[ci];
             var curHref = cur.getAttribute ? (cur.getAttribute('href') || '') : '';
-            if ((cur.className || '') === rCls && String(cur.textContent || '').trim() === rText && curHref === rHref) {
+            if (!cur.hidden && (cur.className || '') === rCls && String(cur.textContent || '').trim() === rText && curHref === rHref) {
               if (cur === active) rOcc = rDup;
               rDup += 1;
             }
@@ -5967,7 +5970,7 @@ const PAGE_SCRIPT = String.raw`
         for (var bi = 0; bi < nextBtns.length; bi++) {
           var candidate = nextBtns[bi];
           var candHref = candidate.getAttribute ? (candidate.getAttribute('href') || '') : '';
-          if ((candidate.className || '') === railFocus.cls && String(candidate.textContent || '').trim() === railFocus.text && candHref === railFocus.href) {
+          if (!candidate.hidden && (candidate.className || '') === railFocus.cls && String(candidate.textContent || '').trim() === railFocus.text && candHref === railFocus.href) {
             nextMatches.push(candidate);
           }
         }
@@ -5990,10 +5993,11 @@ const PAGE_SCRIPT = String.raw`
       if (partHead) partHead.focus({ preventScroll: true });
     }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
-      var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
-      for (var ti = 0; ti < trgBtns.length; ti++) {
-        if ((trgBtns[ti].className || '') === boardTriggerFocus.cls && !trgBtns[ti].hidden) { trgBtns[ti].focus({ preventScroll: true }); break; }
-      }
+      var trgNode = railItems[boardTriggerFocus.key].node;
+      var trgButton = function (cls) { return Array.from(trgNode.querySelectorAll('button')).find(function (one) { return (one.className || '') === cls && !one.hidden; }); };
+      // The setup step leaves a card that can be sent to by now: the keyboard goes on to the question itself.
+      var trgNext = trgButton(boardTriggerFocus.cls) || boardTriggerFocus.cls === 'btn setup-step' && trgButton('q-toggle');
+      if (trgNext) trgNext.focus({ preventScroll: true });
     }
     fillDrafts(function (box, key) {
       if (key !== focused) return;
