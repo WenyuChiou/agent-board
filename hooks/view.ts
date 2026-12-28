@@ -180,9 +180,10 @@ export type TaskRow = {
   // A Done row's session id under its own key, so sessionRows never reads it as a live row (#2504).
   doneOf?: string
   // idle when the Done row's block waits (state=waiting), is alive (neither stale nor its process gone) and is the only block of
-  // its agent that names the session; absent otherwise. serve.ts reads it only for a session with no live row, and sends from a
-  // Done row only when the session reads idle.
-  doneState?: 'idle'
+  // its agent that names the session; done when a Claude block finished its Task list (state=done), is fresh and is the only block
+  // of its agent that names the session, so serve.ts can check its live receiver's turnRunning word (#2667); absent otherwise.
+  // serve.ts reads it only for a session with no live row, and sends from a Done row only when the session reads idle.
+  doneState?: 'idle' | 'done'
   at?: number
   dir?: string | null
   key: string
@@ -1615,9 +1616,14 @@ export const buildView = (
 
       if (isDoneRow) {
         // A Done row names its session as doneOf, never as nativeSession, so it is not a live row. It says the session is idle
-        // (doneState) only while its block waits, is alive, and is the only block that names the session (#2504); else nothing.
+        // (doneState: 'idle') while its block waits, is alive, and is the only block that names the session (#2504), or 'done'
+        // for a fresh, unique Claude state=done block so serve.ts can check its live receiver's turnRunning word (#2667);
+        // else nothing.
         const { nativeSession, ...doneRow } = row
-        const doneState = !isGone && task.auto !== null && task.auto.state === 'waiting' && isOnlyBlock(task.auto) ? 'idle' as const : undefined
+        const doneState = task.auto === null || !isOnlyBlock(task.auto) ? undefined
+          : task.auto.state === 'waiting' ? (!isGone ? 'idle' as const : undefined)
+          : (task.auto.agent || 'claude') === 'claude' && task.auto.state === 'done' && !(updated > 0 && now - updated > staleMs) ? 'done' as const
+          : undefined
         doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(doneState === undefined ? {} : { doneState }) })
         continue
       }

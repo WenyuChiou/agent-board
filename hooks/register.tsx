@@ -4791,6 +4791,8 @@ const sessionEnvOf = async ($: EngineInterface): Promise<SessionEnv> => {
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
+    isTurnRunning = false
+    isSessionOver = false
     isInteractiveSession = e.isInteractive !== false
     hasDesktopSurface = isInteractiveSession && e.surface === 'desktop'
     isRunSession = !isInteractiveSession
@@ -5185,8 +5187,7 @@ export const register: Register = (on, options) => {
       subagentEnded($, e.agentId)
       return next(e)
     }
-    await summarySaved($)
-    isTurnRunning = false
+    try { await summarySaved($) } finally { isTurnRunning = false }
     await dropApproval($)
     const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
     const isDelivery = ended?.isDelivery === true

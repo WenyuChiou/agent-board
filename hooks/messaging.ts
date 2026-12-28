@@ -16,7 +16,9 @@ export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] 
 // The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
 export const CODEX_LEAST_VERSION = '0.169.0'
 export type HoldReason = typeof HOLD_REASONS[number]
-export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; waitedQuestion?: string; busySeq?: number; isBusyUnknown?: true; reason?: HoldReason }
+// turnRunning: whether a connected Claude session's own turn is running on its last poll (#2667); false means the session's
+// own turn has ended even if a background subagent still runs. Kept in memory with the connection only, never in the messages file.
+export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; waitedQuestion?: string; busySeq?: number; isBusyUnknown?: true; reason?: HoldReason; turnRunning?: boolean }
 export type Message = {
   id: string
   target: string

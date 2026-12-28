@@ -1280,6 +1280,7 @@ export const EN: Strings = {
   serveSent: (_agent: string, reply: string): string => (reply === '' ? 'Sent.' : `Sent. Reply: ${reply}`),
   serveSendFailed: (agent: string, why: string): string => `Couldn't send to ${agent}: ${why}`,
   serveSendBusy: 'Another message is on its way to this session, so send again once it replies.',
+  serveClaudeDoneWorking: 'Claude is working. Send this once it has finished.',
   serveSendHeld: (button: string): string => `Send works again once the reply is in, or after you press "${button}".`,
   serveSendHeldOther: (button: string): string => `Another message still holds this session: Send waits for its reply, or for you to press "${button}".`,
   serveSendHeldMany: 'More than one message holds this session: Send works again once each has its reply, or after you press its button.',

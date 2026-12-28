@@ -114,6 +114,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   let registerAfter = 0
   let contestAfter = 0
   let isPaying = false
+  // Set only when the board advertises `takesTurnRunning: true` on register; forgotten with the connection (#2667).
+  let takesTurnRunning = false
 
   // Two first reads can overlap after a reload: the later answer must not put the stored state back over a change made meanwhile.
   const state = async (): Promise<ReceiverState> => {
@@ -177,26 +179,34 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     const replaces = connection !== '' && was === session ? { connection, secret } : {}
     const surface = (await Promise.resolve().then(() => deps.surface?.()).catch(() => undefined)) ?? SURFACE_IDS.claude
     const answer = await call('register', { agent: 'claude', session, surface, turn: 'session', scope: 'session', ...replaces })
-    const made = answer?.json as { id?: unknown; secret?: unknown; leaseMs?: unknown } | undefined
+    const made = answer?.json as { id?: unknown; secret?: unknown; leaseMs?: unknown; takesTurnRunning?: unknown } | undefined
     if (answer?.status !== 200 || typeof made?.id !== 'string' || typeof made.secret !== 'string') {
       // Credentials of a page that is gone, or of its last run, are not asked about again.
-      if (answer !== null && answer !== undefined && answer.status < 500) await set({ connection: '', secret: '', leaseUntil: 0 })
+      if (answer !== null && answer !== undefined && answer.status < 500) {
+        takesTurnRunning = false
+        await set({ connection: '', secret: '', leaseUntil: 0 })
+      }
       return
     }
     registerAfter = 0
+    takesTurnRunning = made.takesTurnRunning === true
     await set({ session, connection: made.id, secret: made.secret, leaseUntil: now + (typeof made.leaseMs === 'number' ? made.leaseMs : LEASE_FALLBACK_MS), ...(was === session ? {} : { owed: [] }) })
   }
 
   const deliver = async (pending: ReceiverPending): Promise<void> => {
     // The boundary: past this receipt the message may have reached Claude. Refused (taken back),
     // it never reaches the engine. Unanswered, nothing has reached Claude yet, so it is asked again.
-    const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
-    if (accepted === 'unreached') return
-    if (accepted !== 'done') return set({ pending: null })
+    if (pending.accepted !== true) {
+      const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
+      if (accepted === 'unreached') return
+      if (accepted !== 'done') return set({ pending: null })
+    }
     const submittedAt = await deps.now()
     // A /clear during that receipt ended this message's session: it stays out of the next one.
     if ((await state()).pending?.id !== pending.id) return
-    await set({ pending: { ...pending, phase: 'submitted', submittedAt } })
+    // A turn that started while the receipt was answered holds the prompt until it ends (#2667).
+    if (deps.isBusy()) return set({ pending: { ...pending, accepted: true } })
+    await set({ pending: { ...pending, accepted: true, phase: 'submitted', submittedAt } })
     isSubmitting = true
     deps.submit(pending.prompt).then(async entered => {
       isSubmitting = false
@@ -211,15 +221,20 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   // True when the board answered and this connection is the session's own.
   const poll = async (now: number): Promise<boolean> => {
     const { connection, secret, pending, isStopped, owed } = await state()
-    const canTake = pending === null && (owed ?? []).length === 0 && !isStopped && !deps.isBusy()
-    const answer = await call('poll', { connection, secret, turn: 'session', receive: canTake })
+    const busy = deps.isBusy()
+    const canTake = pending === null && (owed ?? []).length === 0 && !isStopped && !busy
+    const answer = await call('poll', { connection, secret, turn: 'session', receive: canTake, ...(takesTurnRunning ? { turnRunning: busy } : {}) })
     if (answer === null || answer.status >= 500) {
       // The page may be back; a lease that ran out is registered again, with no message resent.
-      if (now >= (await state()).leaseUntil) address = null
+      if (now >= (await state()).leaseUntil) {
+        address = null
+        takesTurnRunning = false
+      }
       return false
     }
     if (answer.status !== 200) {
       address = null
+      takesTurnRunning = false
       await set({ connection: '', secret: '', leaseUntil: 0 })
       return false
     }
@@ -254,6 +269,7 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         // /clear and the like make this another session: the old address ends with it.
         if (before.session !== '' && before.session !== session && before.connection !== '') {
           if (address !== null) await call('disconnect', { connection: before.connection, secret: before.secret, turn: 'session' })
+          takesTurnRunning = false
           await set({ connection: '', secret: '', leaseUntil: 0, pending: null, owed: [], isStopped: false })
         }
         if (address === null || (await state()).connection === '') await register(session, now)
@@ -308,6 +324,7 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     end: async () => {
       const { connection, secret } = await state()
       if (connection !== '' && address !== null) await call('disconnect', { connection, secret, turn: 'session' })
+      takesTurnRunning = false
       await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
       registerAfter = 0
     },

@@ -498,7 +498,7 @@ export const startServer = (o: ServeOptions): void => {
   const messaging = (() => {
     try {
       return createMessaging(o.messagesDirectory, o.isDefaultMessagesDirectory, {
-        routes: o.routes ?? RECEIVER_ROUTES, stateOfSession: (agent, session) => sessionState(o.view(), agent, session),
+        routes: o.routes ?? RECEIVER_ROUTES, stateOfSession: (agent, session, connections, now) => sessionState(o.view(), agent, session, connections, now),
         // An Antigravity conversation's turn log, read fresh at each wake call (#1396).
         turnsOfSession: (agent, session) => readTurnLog(o.messagesDirectory, agent, session),
         // Read only when the board sends an answer to a question (#1843, B3.2).
@@ -1258,10 +1258,11 @@ export const startServer = (o: ServeOptions): void => {
           return json(res, 200, { ok: true })
         }
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
+        const turnBefore = action === 'poll' ? messaging.turnRunningOf(payload.connection) : undefined
         const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined, isStopping)
-        // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
+        // A poll that changes why its receiver holds messages (#1511) or whether a Claude turn runs (#2667) wakes waiting pages.
         const polled = result as { messages?: unknown[]; putBack?: boolean }
-        if (action === 'poll' && ((polled.messages?.length ?? 0) > 0 || polled.putBack === true || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
+        if (action === 'poll' && ((polled.messages?.length ?? 0) > 0 || polled.putBack === true || messaging.holdReasonOf(payload.connection) !== heldBefore || messaging.turnRunningOf(payload.connection) !== turnBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)
       }
       catch (error) {
@@ -1405,7 +1406,7 @@ export const startServer = (o: ServeOptions): void => {
           let link
           try {
             const { connections, mailboxes, sidecar, holds } = messaging.snapshot(Date.now())
-            link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view()) }
+            link = { connections, mailboxes, sidecar, holds, stateOfSession: sessionStates(o.view(), connections, Date.now()) }
           } catch {}
           const rows = await o.agents.rows(link, isLan ? null : o.routes)
           // A note may name a folder or a command of this computer; only the one that says to send a message leaves it.
@@ -1936,8 +1937,9 @@ export const startServer = (o: ServeOptions): void => {
             if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
             if (error instanceof Error && error.message === 'NO_RECORDED_ROUTE' && decision !== undefined && !decision.canSend) {
-              const state = sessionState(o.view(), agent, text(body.session))
-              return json(res, 409, { note: routeText(decision.line, false, agent, o.s, state, decision.reason) })
+              if (decision.reason === 'STATE_UNKNOWN' && messaging.turnRunningOf(input.target, Date.now()) === true) return json(res, 409, { note: o.s.serveClaudeDoneWorking })
+              const sessionSt = sessionState(o.view(), agent, text(body.session), state?.connections ?? [], Date.now())
+              return json(res, 409, { note: routeText(decision.line, false, agent, o.s, sessionSt, decision.reason) })
             }
             const notes: Record<string, string> = { ID_CONFLICT: o.s.messagesConflict, TARGET_BUSY: o.s.messagesBusy, PAIR_BUSY: o.s.messagesBusy, TEXT_REFUSED: o.s.messagesTextRefused, CONTESTED: o.s.messagesContested, TURN_MOVED: o.s.boardLineChanged }
             return json(res, 409, { note: error instanceof Error ? notes[error.message] ?? o.s.messagesFailed : o.s.messagesFailed })
@@ -1963,7 +1965,7 @@ export const startServer = (o: ServeOptions): void => {
         if (!isLan && isStopping && text(body.type) === 'message') return json(res, 503, { error: 'BOARD_STOPPING', note: o.s.messagesStopping })
         const view = o.view()
         // The press picks its target as the card did: a live connection hides the mailbox only on a recorded route (#318).
-        const targets = deliveryTargets(state?.connections ?? [], state?.mailboxes, live => isRecordedRoute(live, (agent, session) => sessionState(view, agent, session), o.routes ?? RECEIVER_ROUTES))
+        const targets = deliveryTargets(state?.connections ?? [], state?.mailboxes, live => isRecordedRoute(live, (agent, session) => sessionState(view, agent, session, state?.connections ?? [], Date.now()), o.routes ?? RECEIVER_ROUTES))
         // Hiding a question on the reminder or Older shelf, or archiving an ended session's task from there (#155), names a line
         // of that shelf; no other press needs it, and its fingerprints stay as drawn.
         const isShelf = text(body.type) === 'hide' || text(body.type) === 'archive' && text(body.key).startsWith('older:')

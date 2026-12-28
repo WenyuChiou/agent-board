@@ -913,6 +913,7 @@ test('a turn started by a finished subagent is reported as running (#2667)', asy
   const world: World = { files: new Map(), mtime: 1, hasTasks: true }
   const clock = engineBeneath(on, world)
   outside(on, world)
+  on('prompt.submit', ($, e) => ({ text: e.text }))
   const sent = hubWithTurn(on, world)
   await start($, 'parent task')
   await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
@@ -930,6 +931,7 @@ test('a turn started by a finished subagent is reported as running (#2667)', asy
   // Resetting isTurnRunning must still run even if the mirror save inside turn.complete fails.
   world.beforeStoreSet = () => { throw new Error('store unavailable') }
   await $.turn.complete({ answer: 'Subagent done.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' }).catch(() => undefined)
+  world.beforeStoreSet = undefined
   await clock.advance(2100)
   expect(polls().at(-1)?.body.turnRunning).toBe(false)
 })

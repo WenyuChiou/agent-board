@@ -11,6 +11,8 @@ export type ReceiverPending = {
   answers?: string
   // claimed: ours, not yet handed to the engine. submitted: handed over. running: its turn began.
   phase: 'claimed' | 'submitted' | 'running'
+  // True once the board confirmed the accepted receipt (#2667), so a turn start after it skips sending accepted again.
+  accepted?: true
   submittedAt?: number
   turnId?: string
   // The ACK line of a step of its turn; the turn's final text may be another step's.
