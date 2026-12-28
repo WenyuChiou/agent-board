@@ -5583,6 +5583,8 @@ const PAGE_SCRIPT = String.raw`
     });
     toggle.className = 'q-toggle';
     toggle.setAttribute('aria-expanded', String(!more.hidden));
+    // The board is drawn anew while a request waits; a keyboard user on one of its buttons keeps it.
+    toggle.setAttribute('data-part', openKey);
     add(toggle, mark, line, arrow);
     var project = card.project ? el('span', 'c-project', clean(card.project, Infinity)) : null;
     var title = clean(card.title, Infinity);
@@ -5599,6 +5601,8 @@ const PAGE_SCRIPT = String.raw`
     if (card.canPress) {
       var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });
       var deny = button(w('approvalDeny'), function () { pressApproval(card, 'deny', '', deny); });
+      allow.setAttribute('data-part', openKey + ':allow');
+      deny.setAttribute('data-part', openKey + ':deny');
       add(line2, add(el('div', 'answers'), allow, deny));
       if (card.canMessage) {
         pg.keptReasons[card.id] = { agent: card.agent, title: card.title, tool: card.tool };

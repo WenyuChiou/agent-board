@@ -63,11 +63,12 @@ test('a waiting approval keeps its command on one line, and its seconds and two 
   for (const language of ['en', 'zh-TW']) await browserFixture('approval-item', async ({ page, progress, startServer }) => {
     writeProgress(progress, '# Progress\n')
     // A page that may press belongs to the person's own browser window, so the board's answer is made up here.
+    let until = Date.now() + 24_000
     const madeUp = async route => {
       const headers = { ...route.request().headers() }
       delete headers['if-none-match']
       const response = await route.fetch({ headers })
-      const card = { id: 'synthetic-item', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'synthetic-garden-application', title: 'Prepare the next release of the synthetic garden', tool: 'Bash', command: `npm run synthetic-approval-layout -- ${'--long-option '.repeat(20)}`, isSubagent: false, canMessage: true, until: Date.now() + 24_000, canPress: true, note: '' }
+      const card = { id: 'synthetic-item', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'synthetic-garden-application', title: 'Prepare the next release of the synthetic garden', tool: 'Bash', command: `npm run synthetic-approval-layout -- ${'--long-option '.repeat(20)}`, isSubagent: false, canMessage: true, until, canPress: true, note: '' }
       await route.fulfill({ response, json: { ...await response.json(), approvals: { cards: [card], refusal: null, note: '', isOff: false } } })
     }
     // The page asks again and again; the last answer can still be on its way when the browser closes.
@@ -89,6 +90,14 @@ test('a waiting approval keeps its command on one line, and its seconds and two 
       // Beside the seconds where there is room, below them on a phone; never over them.
       if (width >= 800) assert.ok(seen.buttons.every(one => one.left >= seen.left.right && one.top < seen.left.bottom), told)
       else assert.ok(seen.buttons.every(one => one.top >= seen.left.bottom), told)
+    }
+    // A later time in the board's answer draws the item anew. A keyboard user on one of its buttons keeps it.
+    for (const place of ['.q-toggle', '.c-line2 .answers button:nth-of-type(1)', '.c-line2 .answers button:nth-of-type(2)']) {
+      const button = `#needs .approval-card ${place}`
+      await page.evaluate(where => { const node = document.querySelector(where); node.dataset.old = '1'; node.focus() }, button)
+      until += 1000
+      await page.waitForFunction(where => { const node = document.querySelector(where); return node && !node.dataset.old }, button)
+      assert.equal(await page.evaluate(where => document.activeElement === document.querySelector(where), button), true, `${language}: ${place} keeps the focus`)
     }
   })
 })
