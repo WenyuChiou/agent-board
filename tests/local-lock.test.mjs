@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { syncBuiltinESMExports } from 'node:module'
 import { basename, dirname, join } from 'node:path'
@@ -1189,4 +1189,153 @@ test('failed native lock initialization closes its descriptor and preserves a de
       unlinkSync(lock)
     } else assert.equal(existsSync(lock), false)
   }
+}))
+
+// What a hook leaves after it had to stop a board script (#2882), and what the next writer makes of it.
+const WORD = 'a'.repeat(32), STOPPED = 4242, TOKEN = 'c'.repeat(32), OTHER = 'e'.repeat(32)
+const lockText = (pid, run, change = {}) => JSON.stringify({ version: 1, pid, started: 1_700_000_000_000, token: TOKEN, ...(run === undefined ? {} : { run }), ...change })
+const noteOf = (lock, token = TOKEN) => `${lock}.${token}.stopped`
+const noteStopped = async (lock, io = fs) => (await import('../hooks/lock-state.ts')).noteStoppedLock(io, lock, { pid: STOPPED, run: WORD })
+const tryLock = async (lock, bounds) => {
+  const { withLocalLock } = await import('../scripts/local-lock.ts')
+  try { return withLocalLock(lock, () => 'taken', { waitMs: 0, ...bounds }) } catch (error) { return error.message }
+}
+const age = lock => { const at = new Date(Date.now() - 31_000); utimesSync(lock, at, at) }
+// What can lie at a note's name without being one, and whether it is still there.
+const entriesAt = (lock, note) => [
+  ['a person\'s file', () => writeFileSync(note, 'my notes'), () => readFileSync(note, 'utf8') === 'my notes'],
+  ['a second name of the lock', () => linkSync(lock, note), () => readFileSync(note, 'utf8') !== ''],
+  ['a folder', () => mkdirSync(note), () => readdirSync(note).length === 0],
+  ...process.platform === 'win32' ? [] : [['a link to an empty file', () => symlinkSync('/dev/null', note), () => readlinkSync(note) === '/dev/null']],
+]
+
+test('a lock whose program its hook has seen end is taken back at once, and its note goes with it (#2882)', async () => fixture(async ({ root, lock }) => {
+  // The number is that of a program that runs, as where the stopped script ran in WSL or its number is in use again.
+  for (const bounds of [{}, { reclaimGone: true }]) {
+    writeFileSync(lock, lockText(process.pid, WORD))
+    assert.equal(await tryLock(lock, bounds), 'LOCK_BUSY')
+    writeFileSync(noteOf(lock), '')
+    assert.equal(await tryLock(lock, bounds), 'taken')
+    assert.deepEqual(readdirSync(root), [])
+  }
+}))
+
+test('a hook notes only the lock that names both the number and the run word of its stopped script (#2882)', async () => fixture(async ({ root, lock }) => {
+  const bad = [undefined, 'short', 7, [TOKEN], 'x/../moved'].map(token => lockText(STOPPED, WORD, { token }))
+  for (const text of [lockText(STOPPED, OTHER), lockText(STOPPED), lockText(STOPPED + 1, WORD), lockText(STOPPED, WORD, { version: 2 }), ...bad, '', '{"version":1,"pi', 'null']) {
+    writeFileSync(lock, text)
+    // Not even for a moment: a note that is made and taken away again counts too.
+    let made = 0
+    await noteStopped(lock, { ...fs, writeFileSync: (...args) => { made++; fs.writeFileSync(...args) } })
+    assert.deepEqual([made, readdirSync(root)], [0, [basename(lock)]], text)
+  }
+  unlinkSync(lock)
+  await noteStopped(lock)
+  mkdirSync(lock)
+  await noteStopped(lock)
+  assert.deepEqual(readdirSync(root), [basename(lock)])
+  rmSync(lock, { recursive: true })
+  const text = lockText(STOPPED, WORD)
+  writeFileSync(lock, text)
+  await noteStopped(lock)
+  assert.deepEqual(readdirSync(root).sort(), [basename(lock), basename(noteOf(lock))])
+  assert.deepEqual([readFileSync(lock, 'utf8'), readFileSync(noteOf(lock), 'utf8')], [text, ''])
+  // What has that name already stays as it is.
+  for (const [name, put, isThere] of entriesAt(lock, noteOf(lock))) {
+    rmSync(noteOf(lock), { recursive: true })
+    put()
+    await noteStopped(lock)
+    assert.ok(isThere(), name)
+  }
+}))
+
+test('what is no ordinary file in the place of the lock does not hold the hook that looks at it (#2882)', async () => {
+  // A named pipe that nobody writes to holds whoever opens it for good. Windows has none in folders.
+  for (const [name, make] of [['a folder', mkdirSync], ['a named pipe', path => assert.equal(spawnSync('mkfifo', [path]).status, 0)]].slice(0, process.platform === 'win32' ? 1 : 2)) {
+    await fixture(async ({ root, lock }) => {
+      make(lock)
+      const code = `import fs from 'node:fs'
+import { noteStoppedLock } from ${JSON.stringify(new URL('../hooks/lock-state.ts', import.meta.url).href)}
+noteStoppedLock({ ...fs, readFileSync: () => process.stdout.write('read') }, ${JSON.stringify(lock)}, { pid: ${STOPPED}, run: ${JSON.stringify(WORD)} })`
+      const { status, stdout } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL' })
+      assert.deepEqual([status, stdout], [0, ''], name)
+      assert.deepEqual(readdirSync(root), [basename(lock)], name)
+    })
+  }
+})
+
+test('a note frees no other lock and no lock without a whole record and a run word (#2882)', async () => fixture(async ({ root, lock }) => {
+  const gone = exitedPid()
+  for (const held of [
+    // The hook was held up, and the lock has a new owner by now, which may have ended too.
+    lockText(process.pid, WORD, { token: OTHER }), lockText(gone, WORD, { token: OTHER }),
+    ...[undefined, 'not a word', 7].map(run => lockText(process.pid, run)),
+    ...[{ version: 2 }, { started: 'soon' }, { pid: 0 }].map(change => lockText(gone, WORD, change)), '',
+  ]) {
+    writeFileSync(lock, held)
+    writeFileSync(noteOf(lock), '')
+    assert.equal(await tryLock(lock), 'LOCK_BUSY', held)
+    assert.equal(readFileSync(lock, 'utf8'), held)
+    assert.deepEqual(readdirSync(root).sort(), [basename(lock), basename(noteOf(lock))])
+  }
+}))
+
+test('what is at a note\'s name and is no empty file frees no lock and is not removed with one (#2882)', async () => fixture(async ({ root, lock }) => {
+  const gone = exitedPid()
+  for (const [name, put, isThere] of entriesAt(lock, noteOf(lock))) {
+    writeFileSync(lock, lockText(gone, WORD))
+    put()
+    assert.equal(await tryLock(lock), 'LOCK_BUSY', name)
+    assert.ok(isThere(), name)
+    // The lock itself goes by its age, as it would without this entry.
+    age(lock)
+    assert.equal(await tryLock(lock), 'taken', name)
+    assert.deepEqual([isThere(), readdirSync(root)], [true, [basename(noteOf(lock))]], name)
+    rmSync(noteOf(lock), { recursive: true })
+  }
+}))
+
+test('a note does not get past the recovery gate that another program holds, nor past the proof a gate itself needs (#2882)', async () => fixture(async ({ lock }) => {
+  const text = lockText(process.pid, WORD), gate = lockText(process.pid)
+  writeFileSync(lock, text)
+  writeFileSync(noteOf(lock), '')
+  for (const proof of ['gone', 'gone-or-unread']) assert.equal(await tryLock(lock, { proof }), 'LOCK_BUSY')
+  writeFileSync(`${lock}.recover`, gate)
+  assert.equal(await tryLock(lock), 'LOCK_BUSY')
+  assert.deepEqual([readFileSync(lock, 'utf8'), readFileSync(`${lock}.recover`, 'utf8'), readFileSync(noteOf(lock), 'utf8')], [text, gate, ''])
+}))
+
+test('a young lock that cannot be read is waited for like any other, before the recovery gate and under it (#2882)', async () => fixture(async ({ root, lock }) => {
+  const { readFileSync: read } = fs
+  // The number of the first read that is refused: with the note there, the second one is made under the gate.
+  for (const first of [1, 2]) {
+    writeFileSync(lock, lockText(process.pid, WORD))
+    writeFileSync(noteOf(lock), '')
+    let reads = 0
+    fs.readFileSync = (file, ...rest) => {
+      if (file === lock && ++reads >= first) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+      return read(file, ...rest)
+    }
+    syncBuiltinESMExports()
+    try { assert.equal(await tryLock(lock), 'LOCK_BUSY') } finally { fs.readFileSync = read; syncBuiltinESMExports() }
+    assert.deepEqual(readdirSync(root).sort(), [basename(lock), basename(noteOf(lock))])
+  }
+}))
+
+test('every lock of a run names the word its hook gave it, and no program it starts inherits the word (#2882)', async () => fixture(async ({ root, lock }) => {
+  const code = `import { withLocalLock } from ${JSON.stringify(moduleUrl)}
+import { readFileSync } from 'node:fs'
+const lock = ${JSON.stringify(lock)}
+const taken = bounds => withLocalLock(lock, () => JSON.parse(readFileSync(lock, 'utf8')).run ?? null, bounds)
+process.stdout.write(JSON.stringify([taken({}), taken({ reclaimGone: true }), process.env.AGENT_BOARD_LOCK_RUN ?? null]))`
+  const words = given => {
+    const env = { ...process.env }
+    delete env.AGENT_BOARD_LOCK_RUN
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: root, encoding: 'utf8', windowsHide: true, env: given === undefined ? env : { ...env, AGENT_BOARD_LOCK_RUN: given } })
+    return JSON.parse(out.stdout || `"${out.stderr}"`)
+  }
+  assert.deepEqual(words(WORD), [WORD, WORD, null])
+  // No word, as from an older hook, and one that is no word: the record is as it was.
+  assert.deepEqual(words(undefined), [null, null, null])
+  assert.deepEqual(words('not a word'), [null, null, null])
 }))
