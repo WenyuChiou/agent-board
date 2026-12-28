@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import type { BigIntStats } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pid, platform } from 'node:process'
@@ -125,7 +125,8 @@ export const withSettingsLock = <T>(file: string, run: () => T, onLeft?: (lock: 
 // the change out again from the fresh text and a save made meanwhile is not undone (#1276).
 // The text goes to a new file beside it, which is renamed over the path. A rename puts a file where the path is and
 // never writes through what the path points to, so a link swapped in after the check is replaced, and its
-// target is left alone. The new file gets the old file's permission bits (0600 when there was none), as the
+// target is left alone. The new file is flushed to the disk before the swap, so a computer that stops hard right after it does not
+// leave the settings full of zeros (#2771). It gets the old file's permission bits (0600 when there was none), as the
 // rename would otherwise leave it with the process's default. 'unsafe', with nothing written, when the path is a
 // link or not a regular file. `between` runs after the new file is written and before the swap, for a test to
 // change the path there.
@@ -156,7 +157,7 @@ const replaceLocked = (file: string, base: string | null, next: string, between?
   try {
     const fd = openSync(temp, 'wx', mode)
     isCreated = true
-    try { writeFileSync(fd, next) } finally { closeSync(fd) }
+    try { writeFileSync(fd, next); fsyncSync(fd) } finally { closeSync(fd) }
     chmodSync(temp, mode)
     between?.()
     const late = holds()

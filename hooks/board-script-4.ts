@@ -9100,7 +9100,7 @@ export const LINES = [
 "    isOwned = true;",
 "    try {",
 "      writeFileSync14(fd, JSON.stringify(place));",
-"      fsyncSync6(fd);",
+"      fsyncSync7(fd);",
 "    } finally {",
 "      closeSync18(fd);",
 "    }",

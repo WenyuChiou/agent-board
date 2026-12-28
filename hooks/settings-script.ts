@@ -45,7 +45,7 @@ else say(found)
 // texts go on stdin, never in the process arguments, which any user on the computer can list. The file is read again just before
 // the swap and once after it: when it no longer holds <base>, nothing is written over it and the exit is
 // 72, so the caller reads and works the change out again and a save made meanwhile is not undone.
-// The new file gets the old one's permission bits (0600 when there was none).
+// The new file is flushed to the disk before the swap (#2771) and gets the old one's permission bits (0600 when there was none).
 // Exit 0 when written, 71 for an unsafe path, 73 for a lock timeout, 74 when written but the lock remains, and 1 for another error.
 export const SETTINGS_WRITE = `
 const fs = require('node:fs')
@@ -146,7 +146,7 @@ const finish = () => {
     if (early !== 'same') return early === 'unsafe' ? ${SETTINGS_UNSAFE} : ${SETTINGS_CHANGED}
     const fd = fs.openSync(temp, 'wx', mode)
     created = true
-    try { fs.writeFileSync(fd, next) } finally { fs.closeSync(fd) }
+    try { fs.writeFileSync(fd, next); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
     fs.chmodSync(temp, mode)
     const late = held()
     if (late !== 'same') {
