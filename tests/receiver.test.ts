@@ -863,3 +863,76 @@ test('an owed receipt is not sent while the connection is contested (#2649)', as
   await r.tick()
   expect(finals(w)).toHaveLength(1)
 })
+
+test('a turn that starts during the accepted receipt gets no prompt until it ends (#2667)', async () => {
+  const w = world()
+  w.get().queue.push(MESSAGE)
+  w.get().onReceipt = async () => { w.get().busy = true }
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
+  expect(w.submitted).toHaveLength(0)
+
+  await r.tick()
+  await settle()
+  expect(w.submitted).toHaveLength(0)
+  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
+
+  w.get().busy = false
+  await r.tick()
+  await settle()
+  expect(w.submitted).toHaveLength(1)
+  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
+
+  await r.tick()
+  await settle()
+  expect(w.submitted).toHaveLength(1)
+})
+
+test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {
+  const w = world()
+  const box = w.get()
+  box.busy = true
+  box.answers.set('register', { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } })
+  let polls = 0
+  const r = createReceiver({
+    session: async () => box.session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') {
+        polls += 1
+        if (polls === 1) box.busy = false
+        return { status: 200, json: { messages: [], leaseMs: 15000 } }
+      }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box.busy,
+    now: async () => box.at,
+    submit: (...args: unknown[]) => { box.submitted.push(args); return box.engine() },
+    load: async () => box.kept,
+    save: async state => { box.kept = state },
+  })
+  await r.tick()
+  await r.tick()
+  const pollBodies = of(box.sent, 'poll').map(one => one.body)
+  expect(pollBodies).toHaveLength(2)
+  expect(pollBodies[0]?.turnRunning).toBe(true)
+  expect(pollBodies[0]?.receive).toBe(false)
+  expect(pollBodies[1]?.turnRunning).toBe(false)
+  expect(pollBodies[1]?.receive).toBe(true)
+})
+
+test('a receiver sends no turn word to a board that did not offer it (#2667)', async () => {
+  const w = world()
+  const r = w.receiver()
+  await r.tick()
+  w.get().busy = true
+  await r.tick()
+  const pollBodies = of(w.sent, 'poll').map(one => one.body)
+  expect(pollBodies).toHaveLength(2)
+  for (const body of pollBodies) expect('turnRunning' in body).toBe(false)
+  expect(of(w.sent, 'register')).toHaveLength(1)
+})

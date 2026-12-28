@@ -1124,3 +1124,286 @@ test('pressing Send on an eligible Done row through the page server delivers to 
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
+
+// #2667: a connected Claude session's finished Done row (`state=done`) gets Send only while its own
+// live, uncontested connection reports `turnRunning: false`.
+const withDoneServer = async (source, run, { boardTimes = { holdMs: 5000, fallbackMs: 60_000 } } = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-2667-'))
+  const messages = mkdtempSync(join(dir, 'messages-'))
+  let stopped
+  let call
+  const isStopped = new Promise(ok => { stopped = ok })
+  try {
+    const address = await new Promise((resolve, reject) => startServer({
+      port: 0,
+      messagesDirectory: messages,
+      routes: RECEIVER_ROUTES,
+      s: EN,
+      ping: {},
+      addressFile: join(messages, 'address.json'),
+      boardTimes,
+      view: () => buildView(parseProgress(source), [], null, Date.now(), 0, {}, EN),
+      pending: () => [],
+      act: () => '',
+      tidy: () => '',
+      clean: () => '',
+      sweep: () => {},
+      sweepMs: 60_000,
+      paste: () => ({ isAdded: false, note: '' }),
+      failure: () => null,
+      idleMs: 0,
+      open: async () => true,
+      journal: () => undefined,
+      onReady: url => { resolve(url); return true },
+      onListenError: reject,
+      onStop: () => stopped(),
+    }))
+    const url = new URL(address)
+    call = async (path, body, extraHeaders = {}) => {
+      const response = await fetch(new URL(path, url.origin), {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          'x-board-token': url.searchParams.get('t'),
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...extraHeaders,
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      const etag = response.headers.get('etag') ?? ''
+      return { status: response.status, etag, body: response.status === 304 ? null : await response.json() }
+    }
+    await run(call)
+  } finally {
+    if (call !== undefined) {
+      const { status } = await call('/api/close', {}).catch(() => ({ status: 0 }))
+      if (status === 200) await isStopped
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
+const freshDoneBlock = (options) => {
+  const stamp = new Date(Date.now() - 2 * MIN).toISOString()
+  return block(options).replace(/updated=[^\s]+/, `updated=${stamp}`)
+}
+
+test('a finished Claude task gets Send once its receiver says no turn runs (#2667)', async () => {
+  const source = freshDoneBlock({ agent: 'claude', session: 'c2667101', state: 'done', title: 'Finished idle', steps: doneSteps })
+  await withDoneServer(source, async call => {
+    const reg = (await call('/api/messages/register', { agent: 'claude', session: 'c2667101', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    assert.ok(reg.id && reg.secret)
+    assert.equal(reg.takesTurnRunning, true)
+
+    const beforePoll = (await call('/api/board?shelves=all')).body.model.finished.find(card => card.title === 'Finished idle')
+    assert.ok(beforePoll)
+    assert.equal(beforePoll.send, undefined)
+
+    const idlePoll = await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    assert.equal(idlePoll.status, 200)
+
+    const card = (await call('/api/board?shelves=all')).body.model.finished.find(one => one.title === 'Finished idle')
+    assert.equal(card.send, 'connected')
+    assert.equal(card.canSend, true)
+    assert.equal(card.line, 'now')
+
+    const sent = await call('/api/act', {
+      key: card.key,
+      type: 'message',
+      id: 'AB-2667-1',
+      text: 'Run the follow-up',
+      session: card.session,
+      asked: '',
+      fp: card.fp,
+      connection: card.delivery.id,
+      turn: card.delivery.turn,
+    })
+    assert.equal(sent.status, 200)
+
+    const claimed = await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    assert.equal(claimed.status, 200)
+    assert.deepEqual(claimed.body.messages.map(one => one.id), ['AB-2667-1'])
+  })
+})
+
+test('a finished Claude task shows Claude is working and no Send while a turn runs (#2667)', async () => {
+  const source = freshDoneBlock({ agent: 'claude', session: 'c2667102', state: 'done', title: 'Finished busy', steps: doneSteps })
+  await withDoneServer(source, async call => {
+    const reg = (await call('/api/messages/register', { agent: 'claude', session: 'c2667102', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    const initial = await call('/api/board?shelves=all')
+    assert.equal(initial.body.model.finished.find(one => one.title === 'Finished busy').send, 'connected')
+
+    const started = Date.now()
+    const waiting = call('/api/board?shelves=all', undefined, { 'if-none-match': initial.etag, 'x-board-wait': '1' })
+    await new Promise(ok => setTimeout(ok, 50))
+    const busyPoll = await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true })
+    const woken = await waiting
+    assert.equal(busyPoll.status, 200)
+    assert.equal(woken.status, 200)
+    assert.ok(Date.now() - started < 4000, 'busy poll wakes open pages')
+
+    const card = woken.body.model.finished.find(one => one.title === 'Finished busy')
+    assert.ok(card)
+    assert.equal(card.send, undefined)
+    assert.equal(card.canSend, undefined)
+    assert.equal(card.lineText, EN.claudeWorking)
+
+    const dom = await pageDom(servePage(EN, 'synthetic'), woken.body.model)
+    openBoardView(dom, 'all', EN.pgDone)
+    assert.ok(dom.node('board').readText.includes(EN.claudeWorking))
+  })
+})
+
+test('Send comes back on a finished Claude task when the next poll says idle (#2667)', async () => {
+  const source = freshDoneBlock({ agent: 'claude', session: 'c2667103', state: 'done', title: 'Finished quiet', steps: doneSteps })
+  await withDoneServer(source, async call => {
+    const reg = (await call('/api/messages/register', { agent: 'claude', session: 'c2667103', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true })
+    const initial = await call('/api/board?shelves=all')
+    assert.equal(initial.body.model.finished.find(one => one.title === 'Finished quiet').send, undefined)
+
+    const started = Date.now()
+    const waiting = call('/api/board?shelves=all', undefined, { 'if-none-match': initial.etag, 'x-board-wait': '1' })
+    await new Promise(ok => setTimeout(ok, 50))
+    const idlePoll = await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    const woken = await waiting
+    assert.equal(idlePoll.status, 200)
+    assert.equal(woken.status, 200)
+    assert.ok(Date.now() - started < 4000, 'idle poll wakes open pages')
+
+    const card = woken.body.model.finished.find(one => one.title === 'Finished quiet')
+    assert.equal(card.send, 'connected')
+    assert.equal(card.canSend, true)
+  })
+})
+
+test('a press on a finished Claude task after its turn started is refused with a sentence (#2667)', async () => {
+  const source = freshDoneBlock({ agent: 'claude', session: 'c2667104', state: 'done', title: 'Finished race', steps: doneSteps })
+  await withDoneServer(source, async call => {
+    const reg = (await call('/api/messages/register', { agent: 'claude', session: 'c2667104', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    const card = (await call('/api/board?shelves=all')).body.model.finished.find(one => one.title === 'Finished race')
+    assert.equal(card.send, 'connected')
+
+    await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true })
+
+    assert.equal(typeof EN.serveClaudeDoneWorking, 'string')
+    const refused = await call('/api/act', {
+      key: card.key,
+      type: 'message',
+      id: 'AB-2667-RACE',
+      text: 'Too late',
+      session: card.session,
+      asked: '',
+      fp: card.fp,
+      connection: card.delivery.id,
+      turn: card.delivery.turn,
+    })
+    assert.equal(refused.status, 409)
+    assert.equal(refused.body.note, EN.serveClaudeDoneWorking)
+    assert.deepEqual((await call('/api/board')).body.messaging.messages, [])
+  })
+})
+
+test('a message that beat a turn start reads as waiting past twenty seconds (#2667)', () => {
+  const session = 'c2667105'
+  const source = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Finished beat', steps: doneSteps })
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN)
+  const dir = mkdtempSync(join(tmpdir(), 'board-2667-beat-'))
+  const messaging = createMessaging(dir, false, {
+    routes: RECEIVER_ROUTES,
+    stateOfSession: (agent, id, connections, now) => sessionState(view, agent, id, connections, now),
+  })
+  try {
+    const reg = messaging.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, NOW)
+    messaging.act('poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false }, NOW)
+    const sent = messaging.act('send', { id: 'AB-2667-BEAT', target: reg.id, turn: 'session', text: 'Beat the turn' }, NOW)
+    assert.equal(sent.status, 'queued')
+
+    messaging.act('poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true }, NOW + 1_000)
+    messaging.act('poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true }, NOW + 12_000)
+    messaging.act('poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true }, NOW + 24_000)
+
+    const later = NOW + 25_000
+    const snap = messaging.snapshot(later)
+    const stored = snap.messages.find(one => one.id === 'AB-2667-BEAT')
+    assert.equal(stored?.status, 'queued')
+    const model = serveModel(view, [], EN, new Set(), false, snap, false, { ...GROUP, now: later })
+    const card = model.finished.find(one => one.title === 'Finished beat')
+    assert.equal(card.receipt?.shown?.state, 'queued')
+    assert.equal(card.receipt?.shown?.line, EN.statusQueued(EN.claudeWorking))
+  } finally {
+    messaging.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('a Claude receiver that never says its turn gives a finished task no Send (#2667)', () => {
+  const session = 'c2667201'
+  const source = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Legacy plugin', steps: doneSteps })
+  const connection = liveConnection(session)
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(sessionState(view, 'claude', session, [connection], NOW), undefined)
+  const card = doneCardOf(model, 'Legacy plugin')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, session).type, 'message')
+})
+
+test('a finished Claude task that shares its session gets no Send (#2667)', () => {
+  const session = 'c2667202'
+  const connection = { ...liveConnection(session), turnRunning: false }
+  const same = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Done twin', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session, state: 'working', ageMin: 1, title: 'Live twin', steps: ['- [x] Read', '- [ ] Write'] })
+  const sameResult = doneViewOf(same, [connection])
+  assert.equal(doneRowOf(sameResult.view, 'Done twin').doneState, undefined)
+  assert.equal(sessionState(sameResult.view, 'claude', session, [connection], NOW), 'working')
+  assert.equal(doneCardOf(sameResult.model, 'Done twin').send, undefined)
+
+  const full = 'c2667203-0000-4000-8000-000000000003'
+  const fullConn = { ...liveConnection(full), turnRunning: false }
+  const shortMatch = block({ agent: 'claude', session: full, state: 'done', ageMin: 2, title: 'Full done', steps: doneSteps })
+    + block({ project: 'other', agent: 'claude', session: 'c2667203', state: 'working', ageMin: 1, title: 'Short working', steps: ['- [x] Read', '- [ ] Write'] })
+  const shortResult = doneViewOf(shortMatch, [fullConn])
+  assert.equal(doneRowOf(shortResult.view, 'Full done').doneState, undefined)
+  assert.equal(doneCardOf(shortResult.model, 'Full done').send, undefined)
+})
+
+test('a stale finished Claude task gets no Send (#2667)', () => {
+  const session = 'c2667204'
+  const source = block({ agent: 'claude', session, state: 'done', ageMin: STALE_MS / MIN + 5, title: 'Stale done', steps: doneSteps })
+  const connection = { ...liveConnection(session), turnRunning: false }
+  const { view, model } = doneViewOf(source, [connection])
+  assert.equal(sessionState(view, 'claude', session, [connection], NOW), undefined)
+  const card = doneCardOf(model, 'Stale done')
+  assert.equal(card.send, undefined)
+  assert.notEqual(typedOn(view, card, connection, session).type, 'message')
+})
+
+test('only a local Claude finished task takes the turn word (#2667)', () => {
+  // Non-Claude state=done block gets no Send even with turnRunning: false.
+  const codexResume = '00000000-0000-0000-0000-000000002667'
+  const codexSource = block({ agent: 'codex', session: '00000000', state: 'done', ageMin: 2, resume: codexResume, dir: '/work/demo', title: 'Codex done', steps: doneSteps })
+  const codexConn = { id: 'x-2667', agent: 'codex', session: codexResume, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session', expires: NOW + 120_000, turnRunning: false }
+  const codexResult = doneViewOf(codexSource, [codexConn])
+  assert.equal(sessionState(codexResult.view, 'codex', codexResume, [codexConn], NOW), undefined)
+  assert.equal(doneCardOf(codexResult.model, 'Codex done').send, undefined)
+
+  // LAN page gets no Send for an eligible local Claude finished task.
+  const session = 'c2667205'
+  const claudeSource = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Local finished', steps: doneSteps })
+  const claudeConn = { ...liveConnection(session), turnRunning: false }
+  const claudeView = buildView(parseProgress(claudeSource), [], null, NOW, 0, {}, EN)
+  const lanModel = serveModel(claudeView, [], EN, new Set(), true, { connections: [claudeConn], messages: [] }, false, GROUP)
+  assert.equal(doneCardOf(lanModel, 'Local finished').send, undefined)
+
+  // A non-Claude connection sending turnRunning on poll is refused.
+  const dir = mkdtempSync(join(tmpdir(), 'board-2667-guard-'))
+  const messaging = createMessaging(dir, false, { routes: RECEIVER_ROUTES, stateOfSession: () => undefined })
+  try {
+    const reg = messaging.act('register', { agent: 'codex', session: codexResume, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session' }, NOW)
+    assert.throws(() => messaging.act('poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false }, NOW))
+  } finally {
+    messaging.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})

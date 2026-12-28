@@ -16127,3 +16127,136 @@ test('the direct send endpoint refuses a question, so only a press on a card can
   const [claimed] = (await board.call('/api/messages/poll', { connection: connected.id, secret: connected.secret, turn: 'turn1' })).body.messages
   assert.doesNotMatch(claimed.prompt, /Delete everything/)
 }))
+
+// #2667: finished Claude task Done-row eligibility under contest, race, lease expiry, and reconnection.
+const claudeDoneFixture = async (session, run) => {
+  const { sessionState } = await import('../hooks/serve.ts')
+  const { messageStatus } = await import('../hooks/message-status.ts')
+  const now = Date.parse('2026-10-20T12:00:00Z')
+  const source = `## demo\n\n<!-- auto session=${session} agent=claude state=done updated=${new Date(now - 120_000).toISOString()} -->\n### Finished task\n- [x] Read\n- [x] Write\n<!-- /auto session=${session} -->\n`
+  const view = buildView(parseProgress(source), [], null, now, 0, {}, EN)
+  const dir = mkdtempSync(join(tmpdir(), 'msg-2667-'))
+  const open = () => openTestMessaging(dir, false, {
+    routes: RECEIVER_ROUTES,
+    stateOfSession: (agent, id, connections, at) => sessionState(view, agent, id, connections, at),
+  })
+  const group = at => ({ now: at, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] })
+  const doneCard = (snap, at) => realServeModel(view, [], EN, new Set(), false, snap, false, group(at), RECEIVER_ROUTES).finished.find(one => one.title === 'Finished task')
+  let messaging = open()
+  try {
+    await run({
+      now,
+      view,
+      sessionState,
+      messageStatus,
+      doneCard,
+      get: () => messaging,
+      reopen: () => { messaging.close(); messaging = open(); return messaging },
+    })
+  } finally {
+    messaging.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
+test('a contested Claude session gives a finished task no Send (#2667)', async () => {
+  const session = 'c2667301'
+  await claudeDoneFixture(session, ({ now, view, sessionState, doneCard, get }) => {
+    const m = get()
+    const c1 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now)
+    m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now)
+    const before = m.snapshot(now)
+    assert.equal(sessionState(view, 'claude', session, before.connections, now), 'idle')
+    assert.equal(doneCard(before, now).send, 'connected')
+
+    const c2 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now + 1000)
+    const snap = m.snapshot(now + 1000)
+    assert.equal(snap.connections.length, 2)
+    for (const one of snap.connections) {
+      assert.equal(one.contested, true)
+      assert.equal(one.turnRunning, undefined)
+    }
+    assert.equal(doneCard(snap, now + 1000).send, undefined)
+    assert.throws(() => m.act('send', { id: 'AB-2667-C1', target: c1.id, turn: 'session', text: 'nope' }, now + 1000), error => error.message === 'CONTESTED')
+    assert.throws(() => m.act('send', { id: 'AB-2667-C2', target: c2.id, turn: 'session', text: 'nope' }, now + 1000), error => error.message === 'CONTESTED')
+    assert.equal(m.snapshot(now + 1000).messages.length, 0)
+  })
+})
+
+test('a second register during a poll leaves no idle word (#2667)', async () => {
+  const session = 'c2667302'
+  await claudeDoneFixture(session, ({ now, view, sessionState, doneCard, get }) => {
+    const m = get()
+    const c1 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now)
+    m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now)
+    assert.equal(m.snapshot(now).connections[0].turnRunning, false)
+
+    m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now + 500)
+    const polled = m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now + 600)
+    assert.equal(polled.contested, true)
+    assert.deepEqual(polled.messages, [])
+    const snap = m.snapshot(now + 600)
+    for (const one of snap.connections) assert.equal(one.turnRunning, undefined)
+    assert.equal(sessionState(view, 'claude', session, snap.connections, now + 600), undefined)
+    assert.equal(doneCard(snap, now + 600).send, undefined)
+  })
+})
+
+test('a lapsed lease ends Send and refuses the waiting message (#2667)', async () => {
+  const session = 'c2667303'
+  await claudeDoneFixture(session, ({ now, messageStatus, doneCard, get }) => {
+    const m = get()
+    const c1 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now)
+    m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now)
+    const sent = m.act('send', { id: 'AB-2667-LAPSE', target: c1.id, turn: 'session', text: 'Wait for turn' }, now)
+    assert.equal(sent.status, 'queued')
+    m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: false, turnRunning: true }, now + 500)
+
+    const later = now + 16_500
+    const snap = m.snapshot(later)
+    assert.equal(snap.connections.length, 0)
+    assert.equal(doneCard(snap, later).send, undefined)
+    const msg = snap.messages.find(one => one.id === 'AB-2667-LAPSE')
+    assert.equal(msg?.status, 'rejected')
+    assert.equal(messageStatus(msg, later, EN)?.state, 'notDelivered')
+
+    const c2 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, later + 100)
+    const after = m.act('poll', { connection: c2.id, secret: c2.secret, turn: 'session', receive: true, turnRunning: false }, later + 200)
+    assert.deepEqual(after.messages, [])
+  })
+})
+
+test('a new Claude connection has no idle word before its own poll (#2667)', async () => {
+  const session = 'c2667304'
+  await claudeDoneFixture(session, ({ now, view, sessionState, doneCard, get, reopen }) => {
+    const checkFresh = (m, at, label) => {
+      const snap = m.snapshot(at)
+      assert.equal(snap.connections.length, 1, label)
+      assert.equal(snap.connections[0].turnRunning, undefined, label)
+      assert.equal(sessionState(view, 'claude', session, snap.connections, at), undefined, label)
+      assert.equal(doneCard(snap, at).send, undefined, label)
+    }
+
+    const m1 = get()
+    const c1 = m1.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now)
+    m1.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now)
+    assert.equal(doneCard(m1.snapshot(now), now).send, 'connected')
+
+    // (a) Replacement register (reload) clears the old idle word.
+    const c2 = m1.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', connection: c1.id, secret: c1.secret }, now + 1000)
+    checkFresh(m1, now + 1000, 'reload')
+
+    // (b) Disconnect + fresh register starts with no idle word.
+    m1.act('poll', { connection: c2.id, secret: c2.secret, turn: 'session', receive: true, turnRunning: false }, now + 1100)
+    assert.equal(doneCard(m1.snapshot(now + 1100), now + 1100).send, 'connected')
+    m1.act('disconnect', { connection: c2.id, secret: c2.secret, turn: 'session' }, now + 1200)
+    const c3 = m1.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now + 1300)
+    checkFresh(m1, now + 1300, 'fresh register')
+
+    // (c) Board restart + fresh register starts with no idle word.
+    m1.act('poll', { connection: c3.id, secret: c3.secret, turn: 'session', receive: true, turnRunning: false }, now + 1400)
+    const m2 = reopen()
+    m2.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now + 2000)
+    checkFresh(m2, now + 2000, 'board restart')
+  })
+})
