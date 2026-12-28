@@ -1229,7 +1229,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {} } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {}, approvals = {} } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1248,9 +1248,9 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
   const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
   routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
   edit(model)
-  const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
+  const waiting = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false, ...approvals }
   const html = servePage(s, 'n')
-  return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
+  return { s, html, dom: await pageDom(html, { ...model, approvals: waiting }, undefined) }
 }
 const nodesUnder = node => node ? [node, ...(node.childNodes ?? []).flatMap(nodesUnder)] : []
 const classList = node => String(node?.className ?? '').split(/\s+/).filter(Boolean)
@@ -1395,7 +1395,7 @@ test('the 需要你 heading has the same style as the other section headings', a
   for (const lang of ['zh-TW', 'en', 'zh-CN']) {
     const { s, html, dom } = await quietBoard(lang)
     const headings = sectionHeadings(dom)
-    for (const title of [s.pgNeeds, s.approvalHead, s.pgWorking]) assert.ok(headings.some(node => node.textContent === title), `${lang}: "${title}" is a heading holding its words alone`)
+    for (const title of [s.pgNeeds, s.pgWorking]) assert.ok(headings.some(node => node.textContent === title), `${lang}: "${title}" is a heading holding its words alone`)
     for (const node of headings) {
       assert.deepEqual(classList(node), [], `${lang}: "${node.textContent}" has no style of its own`)
       assert.ok(classList(node.parentNode).includes('sec-head'), `${lang}: "${node.textContent}" sits in the section heading row`)
@@ -1660,5 +1660,60 @@ test('a native question lists its options as text and offers no reply box', asyn
       'Which name fits?': { tags: [], listed: [], presses: [s.pgWriteOwn, s.answeredHide], boxes: 1 },
       'Move them now?': { tags: [words], listed: [['li', 0, 'Move'], ['li', 0, 'Wait']], presses: [s.answeredHide], boxes: 0 },
     })
+  }
+})
+
+test('a waiting approval is the first item, in two lines, with the seconds left and exactly two buttons (#1893)', async () => {
+  const folded = node => node.tag === 'text' || node.hidden === true ? node.hidden === true ? '' : node.text : node.text + node.childNodes.map(folded).join(' ')
+  const words = node => folded(node).replace(/\s+/g, ' ').trim()
+  for (const lang of ['zh-TW', 'en', 'zh-CN']) {
+    const command = 'psql synthetic-production --command "select 1"'
+    const card = { id: 'synthetic-approval', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'weather-model', title: 'Move the store', tool: 'Bash', command, isSubagent: false, canMessage: true, until: Date.now() + 23_500, canPress: true, note: '' }
+    const { s, dom } = await quietBoard(lang, { questions: 2, approvals: { cards: [card] } })
+    const needs = dom.node('needs')
+    const items = byClass(needs, 'card')
+    assert.equal(items.length, 3, `${lang}: the approval and the two questions are one list`)
+    const [item] = items
+    assert.ok(classList(item).includes('approval-card'), `${lang}: the approval comes first`)
+    assert.deepEqual(sectionHeadings(dom).map(node => node.textContent).filter(title => title === s.approvalHead), [], `${lang}: no heading of its own`)
+    assert.equal(needs.getAttribute('data-sec'), 'needs')
+    assert.equal(sectionHeadings(dom).find(node => node.textContent === s.pgNeeds).getAttribute('data-needs-count'), '3', `${lang}: it counts`)
+
+    // Line 1: the AI's mark, the shield and the command. Line 2: the project, the task, the seconds and two buttons.
+    const body = byClass(item, 'c-body')[0]
+    assert.equal(byClass(item, 'ag')[0].getAttribute('aria-label'), 'Claude Code')
+    assert.deepEqual(body.childNodes.filter(node => node.hidden !== true).map(node => classList(node)[0]), ['c-head', 'c-line2'], `${lang}: two lines`)
+    const [first, second] = body.childNodes
+    const shield = byClass(first, 'approval-mark')[0]
+    assert.deepEqual([shield.getAttribute('role'), shield.getAttribute('aria-label')], ['img', s.approvalHead])
+    assert.equal(byClass(first, 'approval-line')[0].textContent, `Bash · ${command}`)
+    assert.equal(words(byClass(second, 'c-meta')[0]), `weather-model Move the store ${s.approvalLeft(24)}`)
+    const buttons = node => nodesUnder(node).filter(child => child.tag === 'button')
+    assert.deepEqual(buttons(second).map(node => node.textContent), [s.approvalAllow, s.approvalDeny], `${lang}: exactly two answers`)
+    assert.equal(buttons(first).length, 1, `${lang}: the first line is one button, which opens the rest`)
+    assert.doesNotMatch(words(item), /always|一律|始終|始终|总是|總是/i)
+
+    // The seconds go down by themselves, and stop at 0.
+    const left = byClass(second, 'approval-left')[0]
+    assert.equal(left.getAttribute('role'), 'timer')
+    assert.equal(dom.tick(5_000).filter(ms => ms === 1_000).length, 1, `${lang}: one timer for the seconds`)
+    assert.equal(left.textContent, s.approvalLeft(19))
+    dom.tick(60_000)
+    assert.equal(left.textContent, s.approvalLeft(0))
+    assert.equal(byClass(dom.node('needs'), 'approval-left')[0], left, `${lang}: nothing was drawn anew`)
+
+    // Opened: the whole command and the box for a reason, below the two lines, which stay as they were.
+    const more = body.childNodes.at(-1)
+    assert.equal(more.hidden, true)
+    const toggle = buttons(first)[0]
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+    toggle.click()
+    assert.deepEqual([more.hidden, toggle.getAttribute('aria-expanded')], [false, 'true'])
+    assert.equal(byClass(more, 'approval-command')[0].textContent, command)
+    const reason = nodesUnder(more).find(node => node.tag === 'textarea')
+    assert.equal(reason.getAttribute('aria-label'), s.approvalDenyWhy)
+    assert.equal(dom.activeElement, reason, `${lang}: a reason can be typed at once`)
+    assert.deepEqual(buttons(more).map(node => node.textContent), [s.approvalSendDeny])
+    assert.deepEqual(buttons(second).map(node => node.textContent), [s.approvalAllow, s.approvalDeny])
   }
 })
