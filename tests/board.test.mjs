@@ -4698,6 +4698,8 @@ const PRESS_KINDS = ['needs-you', 'live-ask', 'stopped', 'unknown-session', 'blo
 const PRESS_CELLS = PRESS_HOSTS.flatMap(agent => ['own', 'other'].flatMap(source => PRESS_KINDS.map(kind => ({ agent, source, kind, title: `${kind} ${agent} ${source}` }))))
 const PRESS_NOW = Date.parse('2026-10-17T09:00:00Z')
 const pressWalk = node => [node, ...node.childNodes.flatMap(pressWalk)]
+// The first line of a waiting request opens the whole command and the box for the reason of a denial (#1893).
+const openApproval = (root, card) => pressWalk(root).find(node => node.className === 'q-toggle' && node.textContent.includes(card.command)).click()
 const selectAnswer = (card, answer) => {
   const nodes = pressWalk(card)
   const choice = nodes.find(node => node.className === 'choice' && node.textContent === answer)
@@ -6741,7 +6743,7 @@ test('a reason typed for Deny stays in its box while the person searches the boa
   const dom = await pageDom(servePage(EN, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }) })
   const on = tag => pressWalk(dom.node('board')).filter(node => node.tag === tag)
   const reason = () => on('textarea').find(node => String(node.getAttribute('data-key')).startsWith('approval:'))
-  on('button').find(node => node.textContent === EN.approvalDenyWhy).click()
+  openApproval(dom.node('board'), card)
   // A redraw while the box is empty, then the words, then a search with no redraw between.
   await dom.redraw({ ...model, background: 'synthetic change' })
   reason().value = 'Synthetic reason'
@@ -6887,7 +6889,7 @@ test('the reason typed for Deny is not held for the next page, which has no appr
   const card = { id: 'synthetic-2782', agent: 'claude', title: 'Synthetic task', tool: 'Bash', command: 'psql synthetic', turn: 't1', state: 'shown', canPress: true, canMessage: true }
   const sessionStore = new Map()
   const dom = await pageDom(servePage(EN, 'synthetic'), redesignModel(), { sessionStore, width: 800, currentBoard: () => ({ approvals: { cards: [card] } }) })
-  pressWalk(dom.node('board')).find(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy).click()
+  openApproval(dom.node('board'), card)
   const reason = pressWalk(dom.node('board')).find(node => node.tag === 'textarea' && String(node.getAttribute('data-key')).startsWith('approval:'))
   reason.value = 'Synthetic reason'
   reason.events.input()
@@ -17535,7 +17537,7 @@ test('a reason for Deny over 2,000 characters is not sent from the page: it says
     const dom = await pageDom(servePage(s, 'synthetic'), model, { currentBoard: () => ({ approvals: { cards: [card] } }), post: async () => ({ ok: true, json: async () => ({ ok: true, note: s.approvalDenied }) }) })
     const board = () => dom.node('board')
     const presses = () => dom.requests.filter(one => one.path === '/api/approvals/press').map(one => one.body.reason)
-    pressWalk(board()).find(node => node.tag === 'button' && node.textContent === s.approvalDenyWhy).click()
+    openApproval(board(), card)
     const box = () => pressWalk(board()).find(node => node.tag === 'textarea')
     assert.equal(box().getAttribute('data-key'), `approval:${card.id}`)
     // The box takes all of a paste; the press, not the box, says it is too long.
@@ -17573,7 +17575,7 @@ test('a reason for Deny the page would not send stays under Needs, read-only, af
     for (let up = owner; up; up = up.parentNode) if (up.tag === 'article') return pressWalk(up).find(node => node.tag === 'button' && node.textContent === label).click()
     assert.fail(`no card holds ${label}`)
   }
-  for (const one of [card, sent]) pressWalk(board()).filter(node => node.tag === 'button' && node.textContent === EN.approvalDenyWhy)[[card, other, sent].indexOf(one)].click()
+  for (const one of [card, sent]) openApproval(board(), one)
   const long = 'x'.repeat(2001)
   boxOf(card).value = long
   press(boxOf(card), EN.approvalSendDeny)

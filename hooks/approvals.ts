@@ -88,11 +88,15 @@ export type ApprovalCard = {
   state: ApprovalState
   agent: string
   session: string
+  // Of its row; '' while the board has no row for its session.
+  project: string
   title: string
   tool: string
   command: string
   isSubagent: boolean
   canMessage: boolean
+  // When the board stops waiting for a press and the host asks in its own window.
+  until: number
   // Allow once and Deny show only on a drawn request, with a turn, on a page that holds the secret.
   canPress: boolean
   note: string
@@ -298,5 +302,5 @@ export const approvalCards = (items: readonly Approval[], view: View, isPaired: 
     const canPress = isPaired && item.turn !== '' && !item.isCut && item.state === 'shown'
     const note = item.turn === '' ? s.approvalAnswerInWindow : item.isCut ? s.approvalTooLong : item.state === 'window' ? s.approvalAskedInWindow : !isPaired ? s.approvalNoSecret : item.state === 'asking' ? s.approvalShowing : ''
 
-    return { id: item.id, turn: item.turn, state: item.state, agent: item.agent, session: item.session, title: approvalTitle(view, item.agent, item.session, s), tool: item.tool, command: item.command, isSubagent: item.isSubagent, canMessage: item.canMessage, canPress, note }
+    return { id: item.id, turn: item.turn, state: item.state, agent: item.agent, session: item.session, project: approvalPlace(view, item.agent, item.session)?.project ?? '', title: approvalTitle(view, item.agent, item.session, s), tool: item.tool, command: item.command, isSubagent: item.isSubagent, canMessage: item.canMessage, until: item.at + APPROVAL_PRESS_MS, canPress, note }
   })

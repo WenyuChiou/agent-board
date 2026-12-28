@@ -971,6 +971,7 @@ export const ZH_CN: Strings = {
   approvalSendDeny: '发送拒绝',
   approvalReasonTooLong: (length: number, max: number): string => `未发送：这段原因有 ${length} 个字符，上限是 ${max}。请缩短后再发送。`,
   approvalSubagent: '子代理请求',
+  approvalLeft: (seconds: number): string => `还剩 ${seconds} 秒`,
   approvalShowing: '正在显示到看板上…',
   approvalAskedInWindow: '已在它的窗口询问，请在那里回答。',
   approvalAnswerInWindow: '请在它的窗口回答。',
