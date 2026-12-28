@@ -75,7 +75,7 @@ test('a waiting approval keeps its command on one line, and its seconds and two 
     await page.route('**/api/board*', route => madeUp(route).catch(() => undefined))
     await new BoardPage(page).open(await startServer({ language }))
     await page.locator('#needs .approval-line').waitFor({ state: 'visible' })
-    for (const width of [1440, 1024, 800, 375, 320]) {
+    for (const width of [1440, 1024, 800, 640, 430, 375, 320]) {
       await page.setViewportSize({ width, height: 800 })
       const seen = await page.evaluate(layout)
       const told = `${language} ${width}px: ${JSON.stringify(seen)}`

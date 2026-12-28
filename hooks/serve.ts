@@ -1919,6 +1919,8 @@ ${ICON_CSS}
   .col{padding-left:max(var(--s3),env(safe-area-inset-left,0px));padding-right:max(var(--s3),env(safe-area-inset-right,0px))}
   .card{padding:var(--s3)}
   .row-open{padding-left:var(--s2)}
+  /* A request's two answers stand below its seconds, also where a wide phone has room beside them. */
+  .approval-card .c-line2 .c-meta{flex-basis:100%}
   /* The age takes its own column beside the question, so the disclosure arrow gives its width to the words. */
   .q-toggle .q-arrow{display:none}
   .c-head{gap:var(--s1)}
@@ -2612,9 +2614,12 @@ const PAGE_SCRIPT = String.raw`
     stopTopBar();
     clearClosedDetail();
   }
-  // A page that has stopped has nothing to search and no setting it can change, so the two leave the top bar.
+  // A page that has stopped has nothing to search and no setting it can change, so the two leave the top bar. No request
+  // waits on it any more either, so no seconds are counted (#1893).
   function stopTopBar() {
     ['search-wrap', 'search-retry', 'settings-toggle'].forEach(function (id) { document.getElementById(id).hidden = true; });
+    approvalClocks = [];
+    runApprovalClock();
   }
   function clearClosedDetail() {
     // The wide-window detail panel sits outside main, with the reply controls of the row it shows: it
@@ -5565,7 +5570,7 @@ const PAGE_SCRIPT = String.raw`
     var more = el('div', 'approval-open');
     more.hidden = opened[openKey] !== true;
     var area = null;
-    var line = el('span', 'approval-line', card.command ? card.tool + ' · ' + clean(card.command) : card.tool);
+    var line = el('span', 'approval-line', card.command ? card.tool + ' · ' + card.command : card.tool);
     if (card.command) line.setAttribute('title', card.command);
     var mark = el('span', 'approval-mark');
     mark.setAttribute('role', 'img');
@@ -5586,9 +5591,10 @@ const PAGE_SCRIPT = String.raw`
     // The board is drawn anew while a request waits; a keyboard user on one of its buttons keeps it.
     toggle.setAttribute('data-part', openKey);
     add(toggle, mark, line, arrow);
-    var project = card.project ? el('span', 'c-project', clean(card.project, Infinity)) : null;
-    var title = clean(card.title, Infinity);
-    var task = title && title !== clean(card.project || '', Infinity) ? el('span', 'approval-task', title) : null;
+    // As they are, like the command: a name without its id could be another task's.
+    var project = card.project ? el('span', 'c-project', card.project) : null;
+    var task = card.title && card.title !== card.project ? el('span', 'approval-task', card.title) : null;
+    if (project) project.setAttribute('title', card.project);
     if (task) task.setAttribute('title', card.title);
     var left = card.canPress && card.until ? el('span', 'approval-left') : null;
     if (left) {
@@ -5596,7 +5602,7 @@ const PAGE_SCRIPT = String.raw`
       approvalClocks.push({ node: left, until: card.until });
     }
     var line2 = add(el('div', 'c-line2'), add(el('div', 'c-meta'), project, task, card.isSubagent ? el('span', '', w('approvalSubagent')) : null, left));
-    if (task) add(more, el('p', 'c-task', wholeWords(card.title)));
+    if (task) add(more, el('p', 'c-task', card.title));
     if (card.command) add(more, el('pre', 'approval-command', card.command));
     if (card.canPress) {
       var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });

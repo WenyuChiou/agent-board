@@ -1229,7 +1229,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {}, approvals = {} } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {}, approvals = {}, post } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1250,7 +1250,7 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
   edit(model)
   const waiting = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false, ...approvals }
   const html = servePage(s, 'n')
-  return { s, html, dom: await pageDom(html, { ...model, approvals: waiting }, undefined) }
+  return { s, html, dom: await pageDom(html, { ...model, approvals: waiting }, post) }
 }
 const nodesUnder = node => node ? [node, ...(node.childNodes ?? []).flatMap(nodesUnder)] : []
 const classList = node => String(node?.className ?? '').split(/\s+/).filter(Boolean)
@@ -1663,13 +1663,18 @@ test('a native question lists its options as text and offers no reply box', asyn
   }
 })
 
-test('a waiting approval is the first item, in two lines, with the seconds left and exactly two buttons (#1893)', async () => {
+test('a waiting approval is the first item, in two lines, with the seconds left and exactly two buttons (#1893)', async t => {
+  // The page's clock moves only when the test moves it.
+  const at = Date.now()
+  t.mock.method(Date, 'now', () => at)
+  // Close is taken; a press finds that the board no longer knows this page.
+  const answer = async ({ path }) => path === '/api/close' ? { ok: true, status: 200, json: async () => ({ ok: true }) } : { ok: false, status: 403, json: async () => ({}) }
   const folded = node => node.tag === 'text' || node.hidden === true ? node.hidden === true ? '' : node.text : node.text + node.childNodes.map(folded).join(' ')
   const words = node => folded(node).replace(/\s+/g, ' ').trim()
   for (const lang of ['zh-TW', 'en', 'zh-CN']) {
     const command = 'psql synthetic-production --command "select 1"'
-    const card = { id: 'synthetic-approval', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'weather-model', title: 'Move the store', tool: 'Bash', command, isSubagent: false, canMessage: true, until: Date.now() + 23_500, canPress: true, note: '' }
-    const { s, dom } = await quietBoard(lang, { questions: 2, approvals: { cards: [card] } })
+    const card = { id: 'synthetic-approval', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'weather-model', title: 'Move the store', tool: 'Bash', command, isSubagent: false, canMessage: true, until: at + 23_500, canPress: true, note: '' }
+    const { s, dom } = await quietBoard(lang, { questions: 2, approvals: { cards: [card] }, post: answer })
     const needs = dom.node('needs')
     const items = byClass(needs, 'card')
     assert.equal(items.length, 3, `${lang}: the approval and the two questions are one list`)
@@ -1715,5 +1720,18 @@ test('a waiting approval is the first item, in two lines, with the seconds left 
     assert.equal(dom.activeElement, reason, `${lang}: a reason can be typed at once`)
     assert.deepEqual(buttons(more).map(node => node.textContent), [s.approvalSendDeny])
     assert.deepEqual(buttons(second).map(node => node.textContent), [s.approvalAllow, s.approvalDeny])
+
+    // A page that has stopped counts nothing: closed by the person, or no longer known to the board.
+    const isClosing = lang === 'en'
+    ;(isClosing ? dom.node('close') : buttons(second)[0]).click()
+    await dom.flush()
+    assert.ok(dom.text().includes(isClosing ? s.serveClosed : s.serveSessionLost), `${lang}: ${dom.text()}`)
+    assert.equal(dom.tick(1_000).includes(1_000), false, `${lang}: the timer goes with the page`)
   }
+
+  // Names and a command that differ only in an id are shown as they are.
+  const { dom } = await quietBoard('en', { approvals: { cards: [{ id: 'synthetic-ids', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'release-abc1234', title: 'release-def5678', tool: 'Bash', command: 'git show abc1234def', isSubagent: false, canMessage: false, until: at + 20_000, canPress: true, note: '' }] } })
+  const item = byClass(dom.node('needs'), 'approval-card')[0]
+  assert.equal(byClass(item, 'approval-line')[0].textContent, 'Bash · git show abc1234def')
+  assert.deepEqual(['c-project', 'approval-task', 'c-task'].map(name => byClass(item, name)[0]?.textContent), ['release-abc1234', 'release-def5678', 'release-def5678'])
 })
