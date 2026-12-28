@@ -197,8 +197,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     // The boundary: past this receipt the message may have reached Claude. Refused (taken back),
     // it never reaches the engine. Unanswered, nothing has reached Claude yet, so it is asked again.
     const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
-    if (accepted === 'unreached') return
-    if (accepted !== 'done') return set({ pending: null })
+    if (accepted === 'unreached' || accepted === 'refused') return
+    if (accepted === 'settled') return set({ pending: null })
     const submittedAt = await deps.now()
     // A /clear during that receipt ended this message's session: it stays out of the next one.
     if ((await state()).pending?.id !== pending.id) return

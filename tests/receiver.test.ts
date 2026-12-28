@@ -975,6 +975,26 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await settle()
   expect(s3.submitted).toHaveLength(0)
   expect(s3.get().kept?.pending).toBeNull()
+
+  // A transient receipt refusal (CONTESTED) between poll and repeated accepted keeps the claim and submits once after recovery.
+  const s4 = world()
+  s4.get().queue.push(MESSAGE)
+  s4.get().onReceipt = async () => { s4.get().busy = true }
+  const r4 = s4.receiver()
+  await r4.tick()
+  await settle()
+  expect(s4.submitted).toHaveLength(0)
+  s4.get().busy = false
+  s4.get().says = () => ({ status: 409, json: { error: 'CONTESTED' } })
+  await r4.tick()
+  await settle()
+  expect(s4.submitted).toHaveLength(0)
+  expect(s4.get().kept?.pending?.id).toBe(MESSAGE.id)
+  s4.get().says = null
+  await r4.tick()
+  await settle()
+  expect(s4.submitted).toHaveLength(1)
+  expect(s4.get().kept?.pending?.phase).toBe('submitted')
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {
