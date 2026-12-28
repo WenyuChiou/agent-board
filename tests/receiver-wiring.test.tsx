@@ -916,6 +916,8 @@ test('a turn started by a finished subagent is reported as running (#2667)', asy
   on('prompt.submit', ($, e) => ({ text: e.text }))
   const sent = hubWithTurn(on, world)
   await start($, 'parent task')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Wait for child', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
   await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(2100)
   const polls = () => sent.filter(one => one.action === 'poll')
@@ -928,10 +930,12 @@ test('a turn started by a finished subagent is reported as running (#2667)', asy
   expect(polls().at(-1)?.body.turnRunning).toBe(true)
   expect(polls().at(-1)?.body.receive).toBe(false)
 
-  // Resetting isTurnRunning must still run even if the mirror save inside turn.complete fails.
-  world.beforeStoreSet = () => { throw new Error('store unavailable') }
+  // Resetting isTurnRunning must still run even if a store write inside turn.complete fails.
+  let storeFailed = false
+  world.beforeStoreSet = () => { storeFailed = true; throw new Error('store unavailable') }
   await $.turn.complete({ answer: 'Subagent done.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' }).catch(() => undefined)
   world.beforeStoreSet = undefined
+  expect(storeFailed).toBe(true)
   await clock.advance(2100)
   expect(polls().at(-1)?.body.turnRunning).toBe(false)
 })

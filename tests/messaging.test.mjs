@@ -16159,46 +16159,143 @@ const claudeDoneFixture = async (session, run) => {
   }
 }
 
+const withClaudeDoneHttpServer = async (session, run) => {
+  const { startServer } = await import('../scripts/board-serve.ts')
+  const source = `## demo\n\n<!-- auto session=${session} agent=claude state=done updated=${new Date(Date.now() - 120_000).toISOString()} -->\n### Finished task\n- [x] Read\n- [x] Write\n<!-- /auto session=${session} -->\n`
+  const dir = mkdtempSync(join(tmpdir(), 'msg-2667-http-'))
+  const messages = mkdtempSync(join(dir, 'messages-'))
+  let stopped
+  let call
+  const isStopped = new Promise(ok => { stopped = ok })
+  try {
+    const address = await new Promise((resolve, reject) => startServer({
+      port: 0,
+      messagesDirectory: messages,
+      routes: RECEIVER_ROUTES,
+      s: EN,
+      ping: {},
+      addressFile: join(messages, 'address.json'),
+      boardTimes: { holdMs: 5000, fallbackMs: 60_000 },
+      view: () => buildView(parseProgress(source), [], null, Date.now(), 0, {}, EN),
+      pending: () => [],
+      act: () => '',
+      tidy: () => '',
+      clean: () => '',
+      sweep: () => {},
+      sweepMs: 60_000,
+      paste: () => ({ isAdded: false, note: '' }),
+      failure: () => null,
+      idleMs: 0,
+      open: async () => true,
+      journal: () => undefined,
+      onReady: url => { resolve(url); return true },
+      onListenError: reject,
+      onStop: () => stopped(),
+    }))
+    const url = new URL(address)
+    call = async (path, body) => {
+      const response = await fetch(new URL(path, url.origin), {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'x-board-token': url.searchParams.get('t'), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      return { status: response.status, body: await response.json() }
+    }
+    const startPoll = payload => {
+      const raw = JSON.stringify(payload)
+      const split = Math.max(1, Math.floor(raw.length / 2))
+      let req
+      const done = new Promise((resolve, reject) => {
+        req = request({
+          hostname: '127.0.0.1',
+          port: url.port,
+          path: '/api/messages/poll',
+          method: 'POST',
+          headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', 'content-length': Buffer.byteLength(raw) },
+        }, res => {
+          let text = ''
+          res.on('data', chunk => { text += chunk })
+          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }))
+        })
+        req.on('error', reject)
+        req.flushHeaders()
+        req.write(raw.slice(0, split))
+      })
+      return { finish: () => { req.end(raw.slice(split)); return done } }
+    }
+    await run({ call, startPoll })
+  } finally {
+    if (call !== undefined) {
+      const { status } = await call('/api/close', {}).catch(() => ({ status: 0 }))
+      if (status === 200) await isStopped
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
 test('a contested Claude session gives a finished task no Send (#2667)', async () => {
   const session = 'c2667301'
-  await claudeDoneFixture(session, ({ now, view, sessionState, doneCard, get }) => {
-    const m = get()
-    const c1 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now)
-    m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now)
-    const before = m.snapshot(now)
-    assert.equal(sessionState(view, 'claude', session, before.connections, now), 'idle')
-    assert.equal(doneCard(before, now).send, 'connected')
+  await withClaudeDoneHttpServer(session, async ({ call }) => {
+    const c1 = (await call('/api/messages/register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    assert.equal((await call('/api/messages/poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false })).status, 200)
 
-    const c2 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now + 1000)
-    const snap = m.snapshot(now + 1000)
-    assert.equal(snap.connections.length, 2)
-    for (const one of snap.connections) {
+    const drawn = (await call('/api/board?shelves=all')).body.model.finished.find(one => one.title === 'Finished task')
+    assert.equal(drawn.send, 'connected')
+
+    const c2 = await call('/api/messages/register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })
+    assert.equal(c2.status, 200)
+
+    const after = (await call('/api/board?shelves=all')).body
+    assert.equal(after.messaging.connections.length, 2)
+    for (const one of after.messaging.connections) {
       assert.equal(one.contested, true)
       assert.equal(one.turnRunning, undefined)
     }
-    assert.equal(doneCard(snap, now + 1000).send, undefined)
-    assert.throws(() => m.act('send', { id: 'AB-2667-C1', target: c1.id, turn: 'session', text: 'nope' }, now + 1000), error => error.message === 'CONTESTED')
-    assert.throws(() => m.act('send', { id: 'AB-2667-C2', target: c2.id, turn: 'session', text: 'nope' }, now + 1000), error => error.message === 'CONTESTED')
-    assert.equal(m.snapshot(now + 1000).messages.length, 0)
+    assert.equal(after.model.finished.find(one => one.title === 'Finished task').send, undefined)
+
+    // The stale card's /api/act press is refused with the contested note and stores nothing.
+    const refused = await call('/api/act', {
+      key: drawn.key,
+      type: 'message',
+      id: 'AB-2667-C10',
+      text: 'nope',
+      session,
+      fp: drawn.fp,
+      connection: drawn.delivery.id,
+      turn: drawn.delivery.turn,
+    })
+    assert.equal(refused.status, 409)
+    assert.equal(refused.body.note, EN.messagesContested)
+    assert.equal((await call('/api/board?shelves=all')).body.messaging.messages.length, 0)
   })
 })
 
 test('a second register during a poll leaves no idle word (#2667)', async () => {
   const session = 'c2667302'
-  await claudeDoneFixture(session, ({ now, view, sessionState, doneCard, get }) => {
-    const m = get()
-    const c1 = m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now)
-    m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now)
-    assert.equal(m.snapshot(now).connections[0].turnRunning, false)
+  await withClaudeDoneHttpServer(session, async ({ call, startPoll }) => {
+    const c1 = (await call('/api/messages/register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })).body
+    assert.equal((await call('/api/messages/poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false })).status, 200)
 
-    m.act('register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' }, now + 500)
-    const polled = m.act('poll', { connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false }, now + 600)
-    assert.equal(polled.contested, true)
-    assert.deepEqual(polled.messages, [])
-    const snap = m.snapshot(now + 600)
-    for (const one of snap.connections) assert.equal(one.turnRunning, undefined)
-    assert.equal(sessionState(view, 'claude', session, snap.connections, now + 600), undefined)
-    assert.equal(doneCard(snap, now + 600).send, undefined)
+    const queued = await call('/api/messages/send', { id: 'AB-2667-C11', target: c1.id, turn: 'session', text: 'Must not claim' })
+    assert.equal(queued.status, 200)
+    assert.equal(queued.body.status, 'queued')
+
+    const pollInFlight = startPoll({ connection: c1.id, secret: c1.secret, turn: 'session', receive: true, turnRunning: false })
+    await pause(25)
+    const c2 = await call('/api/messages/register', { agent: 'claude', session, surface: SURFACE_IDS.claude, turn: 'session', scope: 'session' })
+    assert.equal(c2.status, 200)
+    const polled = await pollInFlight.finish()
+
+    assert.equal(polled.status, 200)
+    assert.equal(polled.body.contested, true)
+    assert.deepEqual(polled.body.messages, [])
+
+    const after = (await call('/api/board?shelves=all')).body
+    const stored = after.messaging.messages.find(one => one.id === 'AB-2667-C11')
+    assert.equal(stored?.status, 'queued')
+    assert.equal(stored?.claimed, 0)
+    for (const one of after.messaging.connections) assert.equal(one.turnRunning, undefined)
+    assert.equal(after.model.finished.find(one => one.title === 'Finished task').send, undefined)
   })
 })
 

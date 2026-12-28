@@ -1251,6 +1251,28 @@ test('a finished Claude task shows Claude is working and no Send while a turn ru
     const dom = await pageDom(servePage(EN, 'synthetic'), woken.body.model)
     openBoardView(dom, 'all', EN.pgDone)
     assert.ok(dom.node('board').readText.includes(EN.claudeWorking))
+
+    // An earlier acknowledged (Read) receipt on the Done row must not hide the running-turn note.
+    await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    const sentEarlier = await call('/api/messages/send', { id: 'AB-2667-ACKED', target: reg.id, turn: 'session', text: 'Earlier follow-up' })
+    assert.equal(sentEarlier.status, 200)
+    const claimedEarlier = await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: true, turnRunning: false })
+    const msgEarlier = claimedEarlier.body.messages[0]
+    assert.equal(msgEarlier.id, 'AB-2667-ACKED')
+    await call('/api/messages/receipt', { connection: reg.id, secret: reg.secret, id: msgEarlier.id, nonce: msgEarlier.nonce, status: 'accepted' })
+    await call('/api/messages/receipt', { connection: reg.id, secret: reg.secret, id: msgEarlier.id, nonce: msgEarlier.nonce, status: 'acknowledged', reply: `ACK ${msgEarlier.nonce} Earlier reply` })
+    await call('/api/messages/poll', { connection: reg.id, secret: reg.secret, turn: 'session', receive: false, turnRunning: true })
+
+    const afterAck = await call('/api/board?shelves=all')
+    const ackCard = afterAck.body.model.finished.find(one => one.title === 'Finished busy')
+    assert.equal(ackCard.send, undefined)
+    assert.equal(ackCard.lineText, EN.claudeWorking)
+    assert.equal(ackCard.receipt?.status, 'acknowledged')
+    const domAfterAck = await pageDom(servePage(EN, 'synthetic'), afterAck.body.model)
+    openBoardView(domAfterAck, 'all', EN.pgDone)
+    const renderedAfterAck = domAfterAck.node('board').readText
+    assert.ok(renderedAfterAck.includes(EN.claudeWorking), 'Read receipt must not hide Claude is working')
+    assert.ok(renderedAfterAck.includes('Earlier reply'))
   })
 })
 

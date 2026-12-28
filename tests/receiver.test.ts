@@ -874,20 +874,107 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
   expect(w.submitted).toHaveLength(0)
 
+  // While still busy, the deferred message sends neither a duplicate receipt nor a prompt.
   await r.tick()
   await settle()
   expect(w.submitted).toHaveLength(0)
   expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
 
+  // Once idle, a contested, rejected, or unreachable poll never submits the deferred claim.
   w.get().busy = false
+  for (const unowned of [
+    { status: 200, json: { messages: [], leaseMs: 15000, contested: true } },
+    { status: 409, json: { error: 'CONNECTOR_NOT_CONNECTED' } },
+    { status: 503, json: { error: 'MESSAGE_STORE_BUSY' } },
+  ] as HubAnswer[]) {
+    w.get().answers.set('poll', unowned)
+    await r.tick()
+    await settle()
+    expect(w.submitted).toHaveLength(0)
+  }
+  w.get().answers.delete('poll')
+
+  // A successful idle poll re-verifies accepted and submits once.
   await r.tick()
   await settle()
   expect(w.submitted).toHaveLength(1)
-  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
+  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted', 'accepted'])
 
   await r.tick()
   await settle()
   expect(w.submitted).toHaveLength(1)
+
+  // A turn that starts during the phase='submitted' save defers and restores claimed without submittedAt.
+  const s1 = world()
+  const box1 = s1.get()
+  box1.queue.push(MESSAGE)
+  let saveDeferred = false
+  const save1 = createReceiver({
+    session: async () => box1.session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box1.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box1.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box1.busy,
+    now: async () => box1.at,
+    submit: (...args: unknown[]) => { box1.submitted.push(args); return box1.engine() },
+    load: async () => box1.kept,
+    save: async state => {
+      box1.kept = state
+      if (!saveDeferred && state.pending?.phase === 'submitted') {
+        saveDeferred = true
+        box1.busy = true
+      }
+    },
+  })
+  await save1.tick()
+  await settle()
+  expect(saveDeferred).toBe(true)
+  expect(box1.submitted).toHaveLength(0)
+  expect(box1.kept?.pending?.phase).toBe('claimed')
+  expect(box1.kept?.pending?.submittedAt).toBeUndefined()
+  box1.busy = false
+  await save1.tick()
+  await settle()
+  expect(box1.submitted).toHaveLength(1)
+
+  // A message dismissed while deferred is dropped on the next owned idle tick without submitting.
+  const s2 = world()
+  s2.get().queue.push(MESSAGE)
+  s2.get().onReceipt = async () => { s2.get().busy = true }
+  const r2 = s2.receiver()
+  await r2.tick()
+  await settle()
+  expect(s2.submitted).toHaveLength(0)
+  s2.get().busy = false
+  s2.get().says = () => ({ status: 409, json: { error: 'MESSAGE_DISMISSED' } })
+  await r2.tick()
+  await settle()
+  expect(s2.submitted).toHaveLength(0)
+  expect(s2.get().kept?.pending).toBeNull()
+
+  // A deferred message from session A is cleared on switch to session B even after a 409 poll cleared credentials.
+  const s3 = world()
+  s3.get().queue.push(MESSAGE)
+  s3.get().onReceipt = async () => { s3.get().busy = true }
+  const r3 = s3.receiver()
+  await r3.tick()
+  await settle()
+  s3.get().answers.set('poll', { status: 409, json: { error: 'CONNECTOR_NOT_CONNECTED' } })
+  await r3.tick()
+  await settle()
+  expect(s3.get().kept?.connection).toBe('')
+  expect(s3.get().kept?.pending?.id).toBe(MESSAGE.id)
+  s3.get().answers.delete('poll')
+  s3.get().session = '22222222-2222-3333-4444-555555555555'
+  s3.get().busy = false
+  await r3.tick()
+  await settle()
+  expect(s3.submitted).toHaveLength(0)
+  expect(s3.get().kept?.pending).toBeNull()
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {

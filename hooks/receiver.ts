@@ -196,17 +196,21 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   const deliver = async (pending: ReceiverPending): Promise<void> => {
     // The boundary: past this receipt the message may have reached Claude. Refused (taken back),
     // it never reaches the engine. Unanswered, nothing has reached Claude yet, so it is asked again.
-    if (pending.accepted !== true) {
-      const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
-      if (accepted === 'unreached') return
-      if (accepted !== 'done') return set({ pending: null })
-    }
+    const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
+    if (accepted === 'unreached') return
+    if (accepted !== 'done') return set({ pending: null })
     const submittedAt = await deps.now()
     // A /clear during that receipt ended this message's session: it stays out of the next one.
     if ((await state()).pending?.id !== pending.id) return
     // A turn that started while the receipt was answered holds the prompt until it ends (#2667).
-    if (deps.isBusy()) return set({ pending: { ...pending, accepted: true } })
-    await set({ pending: { ...pending, accepted: true, phase: 'submitted', submittedAt } })
+    if (deps.isBusy()) return
+    await set({ pending: { ...pending, phase: 'submitted', submittedAt } })
+    // A /clear or turn start during that save drops or defers the prompt right before submit (#2667).
+    if ((await state()).pending?.id !== pending.id) return
+    if (deps.isBusy()) {
+      const { submittedAt: _dropped, ...claimedAgain } = pending
+      return set({ pending: { ...claimedAgain, phase: 'claimed' } })
+    }
     isSubmitting = true
     deps.submit(pending.prompt).then(async entered => {
       isSubmitting = false
@@ -266,18 +270,19 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         const session = await deps.session()
         const now = await deps.now()
         const before = await state()
-        // /clear and the like make this another session: the old address ends with it.
-        if (before.session !== '' && before.session !== session && before.connection !== '') {
-          if (address !== null) await call('disconnect', { connection: before.connection, secret: before.secret, turn: 'session' })
+        // /clear and the like make this another session: drop session-bound state even if credentials were already cleared (#2667).
+        if (before.session !== '' && before.session !== session) {
+          if (before.connection !== '' && address !== null) await call('disconnect', { connection: before.connection, secret: before.secret, turn: 'session' })
           takesTurnRunning = false
-          await set({ connection: '', secret: '', leaseUntil: 0, pending: null, owed: [], isStopped: false })
+          await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
         }
         if (address === null || (await state()).connection === '') await register(session, now)
         if (address === null || (await state()).connection === '') return
-        if (await poll(now)) await pay()
+        const isOwned = await poll(now)
+        if (isOwned) await pay()
         const { pending } = await state()
         if (pending === null) return
-        if (pending.phase === 'claimed' && !deps.isBusy()) await deliver(pending)
+        if (isOwned && pending.phase === 'claimed' && !deps.isBusy()) await deliver(pending)
         // Handed over and nothing came of it, as after a reload that lost the engine's answer.
         else if (pending.phase === 'submitted' && !isSubmitting && !deps.isBusy() && now - (pending.submittedAt ?? now) >= SUBMIT_GRACE_MS) {
           await settle(pending, { status: 'uncertain', error: 'DELIVERY_UNCERTAIN' }, { pending: null, late: pending })

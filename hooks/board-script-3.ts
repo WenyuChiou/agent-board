@@ -10545,7 +10545,7 @@ export const LINES = [
 "      (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', wholeWords(question))); });",
 "      // A Done row whose session the board can reach now takes the next instruction in the same box an idle row has, with the",
 "      // same line on how it arrives (#2504).",
-"      if (row.lineText && (sends(row.send) || !row.receipt)) add(inner, el('p', 'context', row.lineText));",
+"      if (row.lineText && (sends(row.send) || !(row.receipt && row.receipt.shown && row.receipt.shown.line && row.receipt.shown.line.indexOf(row.lineText) >= 0))) add(inner, el('p', 'context', row.lineText));",
 "      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, '', row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends, held: row.held }));",
 "      if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));",
 "      if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));",
