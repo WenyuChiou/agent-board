@@ -959,6 +959,55 @@ test("agy give-back tries until the claim's lease ends, from the store's claim t
   assert.ok(Number(late.log[1].split(' ')[1]) > claimed + lease - 300)
 })
 
+// #2732: when a failed give-back try leaves less than STOP_WAIT_RELEASE_GAP_MS (150 ms),
+// one final shortened gap leaves room for a last try before the lease or hook deadline.
+test('agy give-back loop: a claim of 185 ms and a store refused for 210 ms within a 485 ms lease still queues the answer (#2732)', async () => {
+  const leaseEnd = 485
+  const claimMs = 185
+  const freeAt = claimMs + 210
+  const log = []
+  let t = claimMs
+  const io = {
+    now: () => t,
+    sleep: async ms => { log.push(`sleep ${ms}`); t += ms },
+    release: async wait => {
+      log.push(`release ${t} ${wait}`)
+      if (t < freeAt) {
+        t += 185
+        throw new Error('STORE_BUSY')
+      }
+      t += 10
+    },
+  }
+  assert.equal(await delivery.runGiveBack(leaseEnd, 0, io), null)
+  assert.equal(log.filter(line => line.startsWith('release ')).length, 2)
+  assert.ok(t < leaseEnd, `finished at ${t}, past lease ${leaseEnd}`)
+})
+
+test('agy give-back loop: a shortened last try runs at most once when the store stays refused (#2732)', async () => {
+  const { io, log } = simulatedGiveBack(370, [{ ms: 0, isOk: false }, { ms: 0, isOk: false }])
+  assert.equal(await delivery.runGiveBack(485, 0, io), 'SYNTHETIC_REFUSED')
+  assert.equal(log.length, 2)
+  assert.ok(Number(log[1].split(' ')[1]) < 485)
+})
+
+test('agy give-back loop: a lease already over makes no try and none runs past the hook end (#2732)', async () => {
+  const over = simulatedGiveBack(485, [])
+  assert.equal(await delivery.runGiveBack(485, 0, over.io), 'MAILBOX_FAILED')
+  assert.deepEqual(over.log, [])
+
+  // Even when a sleep overshoots the deadline, no release runs at or after it.
+  let t = 370
+  const calls = []
+  const overshoot = {
+    now: () => t,
+    sleep: async () => { t = 485 },
+    release: async wait => { calls.push(`release ${t} ${wait}`); throw new Error('STORE_BUSY') },
+  }
+  assert.equal(await delivery.runGiveBack(485, 0, overshoot), 'STORE_BUSY')
+  assert.deepEqual(calls, ['release 370 115'])
+})
+
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
 // stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
 const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0, goneAfterPoll = 0 }) => {
