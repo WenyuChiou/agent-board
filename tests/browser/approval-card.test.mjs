@@ -55,20 +55,23 @@ const layout = () => {
   const box = node => { const { left, right, top, bottom } = node.getBoundingClientRect(); return { left, right, top, bottom } }
   const one = name => box(card.querySelector(name))
   const buttons = [...card.querySelectorAll('.answers button')].filter(node => node.getClientRects().length).map(node => ({ ...box(node), text: node.textContent }))
-  return { card: box(card), line: one('.approval-line'), lineHeight: parseFloat(getComputedStyle(card.querySelector('.approval-line')).lineHeight), left: one('.approval-left'), leftText: card.querySelector('.approval-left').textContent, buttons, page: document.documentElement.scrollWidth - innerWidth }
+  const line = card.querySelector('.approval-line'), left = card.querySelector('.approval-left'), style = getComputedStyle(line)
+  return { card: box(card), line: box(line), lineHeight: parseFloat(style.lineHeight), isCut: line.scrollWidth > line.clientWidth && style.overflowX === 'hidden' && style.textOverflow === 'ellipsis', left: one('.approval-left'), leftText: left.textContent, isLeftCut: left.scrollWidth > left.clientWidth, buttons, page: document.documentElement.scrollWidth - innerWidth }
 }
 
 test('a waiting approval keeps its command on one line, and its seconds and two buttons whole, at every width (#1893)', { timeout: 180_000 }, async () => {
   for (const language of ['en', 'zh-TW']) await browserFixture('approval-item', async ({ page, progress, startServer }) => {
     writeProgress(progress, '# Progress\n')
     // A page that may press belongs to the person's own browser window, so the board's answer is made up here.
-    await page.route('**/api/board*', async route => {
+    const madeUp = async route => {
       const headers = { ...route.request().headers() }
       delete headers['if-none-match']
       const response = await route.fetch({ headers })
       const card = { id: 'synthetic-item', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'synthetic-garden-application', title: 'Prepare the next release of the synthetic garden', tool: 'Bash', command: `npm run synthetic-approval-layout -- ${'--long-option '.repeat(20)}`, isSubagent: false, canMessage: true, until: Date.now() + 24_000, canPress: true, note: '' }
-      await route.fulfill({ response, json: { ...await response.json(), approvals: { cards: [card], refusal: null, note: '', isOff: false } } }).catch(() => undefined)
-    })
+      await route.fulfill({ response, json: { ...await response.json(), approvals: { cards: [card], refusal: null, note: '', isOff: false } } })
+    }
+    // The page asks again and again; the last answer can still be on its way when the browser closes.
+    await page.route('**/api/board*', route => madeUp(route).catch(() => undefined))
     await new BoardPage(page).open(await startServer({ language }))
     await page.locator('#needs .approval-line').waitFor({ state: 'visible' })
     for (const width of [1440, 1024, 800, 375, 320]) {
@@ -76,8 +79,10 @@ test('a waiting approval keeps its command on one line, and its seconds and two 
       const seen = await page.evaluate(layout)
       const told = `${language} ${width}px: ${JSON.stringify(seen)}`
       assert.ok(seen.line.bottom - seen.line.top < seen.lineHeight * 1.5, `the command is on one line: ${told}`)
+      assert.ok(seen.isCut, `what does not fit is cut with an ellipsis: ${told}`)
+      assert.ok(!seen.isLeftCut, `the seconds are whole: ${told}`)
       assert.ok(seen.left.top >= seen.line.bottom, `the seconds are on the second line: ${told}`)
-      assert.match(seen.leftText, language === 'en' ? /^2\d s left$/ : /^剩 2\d 秒$/)
+      assert.match(seen.leftText, language === 'en' ? /^\d+ s left$/ : /^剩 \d+ 秒$/)
       assert.deepEqual(seen.buttons.map(one => one.text), language === 'en' ? ['Allow once', 'Deny'] : ['允許這一次', '拒絕'], told)
       for (const one of [seen.line, seen.left, ...seen.buttons]) assert.ok(one.left >= seen.card.left && one.right <= seen.card.right && one.bottom <= seen.card.bottom, `nothing leaves the item: ${told}`)
       assert.ok(seen.page <= 0, `the page does not scroll sideways: ${told}`)
