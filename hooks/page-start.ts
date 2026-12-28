@@ -1,4 +1,5 @@
 // The board before its first task (#2681): the AIs found on this computer, each with a button that goes to its question in Settings.
+// The same button stands on a question that can only be copied while its AI is not connected yet (#1893).
 export const startCss = `
 .fresh p:empty{display:none}
 .start-agents{grid-column:2;list-style:none;margin:var(--s3) 0 0;padding:0;border-top:1px solid var(--line)}
@@ -14,6 +15,8 @@ export const startScript = String.raw`
   // list says what the board last answered and nothing else: a press goes to that AI's question in Settings, which has the
   // one question, the one wait and the one result.
   var START_LOOK_MS = 1000, START_CACHE_MS = 10000;
+  // The AIs whose question cards offer that step. The ones that 0.26.0 leaves as they are keep the paste tag.
+  var SETUP_STEP_AGENTS = ['codex', 'grok', 'hermes', 'openclaw', 'antigravity', 'deepseek'];
   var startLine = document.createElement('p'); startLine.tabIndex = -1; startLine.setAttribute('data-start', 'line');
   var startList = document.createElement('ul'); startList.className = 'start-agents'; startList.hidden = true;
   // The AIs that hold a connection now, and the rows of the last answer. The page on the network asks for none.
@@ -61,6 +64,41 @@ export const startScript = String.raw`
     // A look that takes long leaves the person with the command meanwhile, not with an empty page.
     setTimeout(function startLookLate() { isStartLate = true; drawStart(); }, START_LOOK_MS);
   }
+  function setupRow(agent) { return (startRows || []).find(function (row) { return row.agent === agent && row.button === 'setup'; }); }
+  // The step of one card, or null for a card that never offers it. paintRoute says whether it shows.
+  function setupStep(agent, key) {
+    if (isLan || SETUP_STEP_AGENTS.indexOf(agent) === -1) return null;
+    var go = navButton(w('settingsAgentSetup'), function () {
+      var row = setupRow(agent);
+      if (!row) return;
+      openSettings(function () { return cardParts[key] ? setupPlace(cardParts[key]) : null; });
+      previewSettingsAgent(row);
+    });
+    go.className = 'btn setup-step';
+    go.setAttribute('aria-label', w('settingsAgentSetup') + ' ' + agentName(agent));
+    go.hidden = true;
+    return go;
+  }
+  // Where the keyboard goes when the step had it: the step, and with that gone the panel or the card it stood in.
+  function setupPlace(parts) {
+    return parts.setupStep && !parts.setupStep.hidden ? parts.setupStep : parts.isInPanel ? document.getElementById('detail-close') : parts.toggle;
+  }
+  // The tag that says how the answer travels, or the step that does away with it. Neither once the answer has left the card.
+  function paintRoute(parts) {
+    var isOffered = !!parts.setupStep && !!setupRow(parts.agent);
+    var isHeld = !!parts.setupStep && document.activeElement === parts.setupStep;
+    if (parts.setupStep) parts.setupStep.hidden = parts.isRouteOver || !isOffered;
+    if (parts.routePill) parts.routePill.hidden = parts.isRouteOver || isOffered;
+    if (isHeld) setupPlace(parts).focus({ preventScroll: true });
+  }
+  // The board is asked when such a card is opened, and not again while its last answer is still the one it would give.
+  var setupAskedAt = 0;
+  function askSetupStep(parts) {
+    if (!parts.setupStep || Date.now() - setupAskedAt < START_CACHE_MS) return;
+    setupAskedAt = Date.now();
+    refreshSettingsAgents();
+  }
+  function isSetupStepShown() { return Object.keys(cardParts).some(function (key) { var step = cardParts[key].setupStep; return !!step && !step.hidden; }); }
   if (!isLan) {
     agentsRead = function (rows) {
       if (rows) startRows = rows.filter(function (row) { return row.button; });
@@ -70,11 +108,12 @@ export const startScript = String.raw`
         if (isSettingsAgentsOld) startRows = null;
       }
       drawStart();
+      Object.keys(cardParts).forEach(function (key) { paintRoute(cardParts[key]); });
     };
     // An AI that was set up in a terminal shows when the person comes back to the page. The board keeps an answer for ten
     // seconds, so one more look follows then.
     var startAgain = 0;
-    var readStart = function readStart() { if (isStartShown() && !isClosed && !settingsAgentPending) refreshSettingsAgents(); };
+    var readStart = function readStart() { if ((isStartShown() || isSetupStepShown()) && !isClosed && !settingsAgentPending) refreshSettingsAgents(); };
     if (typeof window.addEventListener === 'function') window.addEventListener('focus', function () {
       clearTimeout(startAgain);
       readStart();
