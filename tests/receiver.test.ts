@@ -1027,6 +1027,7 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(switchedInSave).toBe(true)
   expect(box5.submitted).toHaveLength(0)
   expect(box5.kept?.pending).toBeNull()
+  expect(receipts(box5.sent).at(-1)).toMatchObject({ id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' })
 
   // A concurrent end() whose disconnect call is delayed still invalidates an in-flight deliver() synchronously.
   const s6 = world()
@@ -1061,9 +1062,90 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await settle()
   expect(ending).not.toBeNull()
   expect(box6.submitted).toHaveLength(0)
+  expect(receipts(box6.sent).at(-1)).toMatchObject({ id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' })
   releaseDisconnect()
   await ending
   expect(box6.kept?.pending).toBeNull()
+
+  // A transient deps.session() error after saving phase='submitted' reverts to claimed instead of reporting DELIVERY_UNCERTAIN.
+  const s7 = world()
+  const box7 = s7.get()
+  box7.queue.push(MESSAGE)
+  let savedSubmitted = false
+  let threwSession = false
+  const save7 = createReceiver({
+    session: async () => {
+      if (savedSubmitted && !threwSession) {
+        threwSession = true
+        throw new Error('session lookup failed')
+      }
+      return box7.session
+    },
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box7.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box7.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box7.busy,
+    now: async () => box7.at,
+    submit: (...args: unknown[]) => { box7.submitted.push(args); return box7.engine() },
+    load: async () => box7.kept,
+    save: async state => {
+      box7.kept = state
+      if (state.pending?.phase === 'submitted') savedSubmitted = true
+    },
+  })
+  await save7.tick()
+  await settle()
+  expect(threwSession).toBe(true)
+  expect(box7.submitted).toHaveLength(0)
+  expect(box7.kept?.pending?.phase).toBe('claimed')
+  expect(box7.kept?.pending?.submittedAt).toBeUndefined()
+  box7.busy = true
+  box7.at += 30_000
+  await save7.tick()
+  await settle()
+  expect(box7.submitted).toHaveLength(0)
+  expect(receipts(box7.sent).map(one => one.status)).toEqual(['accepted'])
+  box7.busy = false
+  await save7.tick()
+  await settle()
+  expect(box7.submitted).toHaveLength(1)
+  expect(receipts(box7.sent).map(one => one.status)).toEqual(['accepted', 'accepted'])
+
+  // A deferred message cleared by a session switch sends rejected/STOPPED before disconnect.
+  const s8 = world()
+  s8.get().queue.push(MESSAGE)
+  s8.get().onReceipt = async () => { s8.get().busy = true }
+  const r8 = s8.receiver()
+  await r8.tick()
+  await settle()
+  expect(s8.submitted).toHaveLength(0)
+  s8.get().session = '22222222-2222-3333-4444-555555555555'
+  await r8.tick()
+  await settle()
+  expect(receipts(s8.sent).map(one => one.status)).toEqual(['accepted', 'rejected'])
+  expect(receipts(s8.sent).at(-1)).toMatchObject({ id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' })
+  expect(s8.sent.findIndex(one => one.action === 'receipt' && one.body.status === 'rejected')).toBeLessThan(s8.sent.findIndex(one => one.action === 'disconnect'))
+  expect(s8.submitted).toHaveLength(0)
+  expect(s8.get().kept?.pending).toBeNull()
+
+  // A deferred message dropped by end() sends rejected/STOPPED before disconnect.
+  const s9 = world()
+  s9.get().queue.push(MESSAGE)
+  s9.get().onReceipt = async () => { s9.get().busy = true }
+  const r9 = s9.receiver()
+  await r9.tick()
+  await settle()
+  expect(s9.submitted).toHaveLength(0)
+  await r9.end()
+  expect(receipts(s9.sent).map(one => one.status)).toEqual(['accepted', 'rejected'])
+  expect(receipts(s9.sent).at(-1)).toMatchObject({ id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' })
+  expect(s9.sent.findIndex(one => one.action === 'receipt' && one.body.status === 'rejected')).toBeLessThan(s9.sent.findIndex(one => one.action === 'disconnect'))
+  expect(s9.submitted).toHaveLength(0)
+  expect(s9.get().kept?.pending).toBeNull()
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {

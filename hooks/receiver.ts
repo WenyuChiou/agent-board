@@ -118,6 +118,25 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   let takesTurnRunning = false
   // Bumped synchronously whenever the session changes or ends, aborting any in-flight delivery (#2667).
   let sessionEpoch = 0
+  // Names the prompt saved as 'submitted' before deps.submit() runs in this instance (#2667).
+  let unhandedId: string | null = null
+  let rejectedKey = ''
+  const isUnsubmitted = (one: ReceiverPending | null): one is ReceiverPending =>
+    one !== null && (one.phase === 'claimed' || unhandedId === one.id)
+  const rejectUnsubmitted = async (one: ReceiverPending | null, connection: string, secret: string): Promise<boolean> => {
+    if (!isUnsubmitted(one)) return true
+    if (unhandedId === one.id) unhandedId = null
+    const key = `${one.id}:${one.nonce}`
+    if (rejectedKey === key) return true
+    if (connection === '' || address === null) return true
+    rejectedKey = key
+    const answer = await call('receipt', { connection, secret, id: one.id, nonce: one.nonce, status: 'rejected', error: 'STOPPED' })
+    if (answer === null || answer.status >= 500) {
+      rejectedKey = ''
+      return false
+    }
+    return true
+  }
 
   // Two first reads can overlap after a reload: the later answer must not put the stored state back over a change made meanwhile.
   const state = async (): Promise<ReceiverState> => {
@@ -199,24 +218,57 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     // The boundary: past this receipt the message may have reached Claude. Refused (taken back),
     // it never reaches the engine. Unanswered, nothing has reached Claude yet, so it is asked again.
     const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
+    if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
     if (accepted === 'unreached' || accepted === 'refused') return
     if (accepted === 'settled') return set({ pending: null })
     const submittedAt = await deps.now()
     // A /clear or end during that receipt ended this message's session: it stays out of the next one.
     const afterReceiptSession = await deps.session()
     if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
-    if (afterReceiptSession !== session) return set({ pending: null })
+    if (afterReceiptSession !== session) {
+      const { connection, secret } = await state()
+      const isRejected = await rejectUnsubmitted(pending, connection, secret)
+      if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
+      return isRejected ? set({ pending: null }) : undefined
+    }
     // A turn that started while the receipt was answered holds the prompt until it ends (#2667).
     if (deps.isBusy()) return
+    unhandedId = pending.id
     await set({ pending: { ...pending, phase: 'submitted', submittedAt } })
+    if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) {
+      if (unhandedId === pending.id) unhandedId = null
+      return
+    }
     // A /clear, end, or turn start during that save drops or defers the prompt right before submit (#2667).
-    const beforeSubmitSession = await deps.session()
-    if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
-    if (beforeSubmitSession !== session) return set({ pending: null })
-    if (deps.isBusy()) {
+    let beforeSubmitSession: string
+    try {
+      beforeSubmitSession = await deps.session()
+    } catch {
+      if (unhandedId === pending.id) unhandedId = null
+      if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
       const { submittedAt: _dropped, ...claimedAgain } = pending
       return set({ pending: { ...claimedAgain, phase: 'claimed' } })
     }
+    if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) {
+      if (unhandedId === pending.id) unhandedId = null
+      return
+    }
+    if (beforeSubmitSession !== session) {
+      const { connection, secret } = await state()
+      const isRejected = await rejectUnsubmitted(pending, connection, secret)
+      if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
+      if (!isRejected) {
+        const { submittedAt: _dropped, ...claimedAgain } = pending
+        return set({ pending: { ...claimedAgain, phase: 'claimed' } })
+      }
+      return set({ pending: null })
+    }
+    if (deps.isBusy()) {
+      if (unhandedId === pending.id) unhandedId = null
+      const { submittedAt: _dropped, ...claimedAgain } = pending
+      return set({ pending: { ...claimedAgain, phase: 'claimed' } })
+    }
+    unhandedId = null
     isSubmitting = true
     deps.submit(pending.prompt).then(async entered => {
       isSubmitting = false
@@ -279,6 +331,7 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         // /clear and the like make this another session: drop session-bound state even if credentials were already cleared (#2667).
         if (before.session !== '' && before.session !== session) {
           sessionEpoch += 1
+          await rejectUnsubmitted(before.pending, before.connection, before.secret)
           if (before.connection !== '' && address !== null) await call('disconnect', { connection: before.connection, secret: before.secret, turn: 'session' })
           takesTurnRunning = false
           await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
@@ -337,7 +390,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     end: async () => {
       sessionEpoch += 1
       takesTurnRunning = false
-      const { connection, secret } = await state()
+      const { connection, secret, pending } = await state()
+      await rejectUnsubmitted(pending, connection, secret)
       if (connection !== '' && address !== null) await call('disconnect', { connection, secret, turn: 'session' })
       await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
       registerAfter = 0
