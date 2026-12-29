@@ -1003,9 +1003,20 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
   assert.deepEqual(log, ['release 370 115', 'release 435 50'])
   assert.ok(Number(log[1].split(' ')[1]) < 485)
 
+  // Early wake leaving 51 ms exercises the isLastTried latch independently.
+  let earlyT = 370
+  const earlyLog = []
+  const earlyErr = await delivery.runGiveBack(485, 0, {
+    now: () => earlyT,
+    sleep: async ms => { earlyLog.push(`sleep ${ms}`); earlyT += ms - 1 },
+    release: async wait => { earlyLog.push(`release ${earlyT} ${wait}`); throw new Error('SYNTHETIC_REFUSED') },
+  })
+  assert.equal(earlyErr, 'SYNTHETIC_REFUSED')
+  assert.deepEqual(earlyLog, ['release 370 115', 'sleep 65', 'release 434 51'])
+
   // Real offline hookMailbox.release -> replaceFile path under EPERM contention.
   const cjsFs = createRequire(import.meta.url)('node:fs')
-  const runOfflineReleaseScenario = async ({ freeAt, overshootAt485 = 0 }) => {
+  const runOfflineReleaseScenario = async ({ freeAt, overshootAt485 = 0, startAt = 185, tempWriteMs = 0 }) => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-2732-release-'))
     const ttlMs = 60_000
     const enrolled = tsMod.enrollMailbox({ messages: [] }, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, 0, ttlMs)
@@ -1017,7 +1028,8 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
     const realNow = Date.now
     const realWait = Atomics.wait
     const realRename = cjsFs.renameSync
-    let t = 185
+    const realWrite = cjsFs.writeFileSync
+    let t = startAt
     const renames = []
     try {
       Date.now = () => t
@@ -1025,6 +1037,11 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
         const next = t + ms
         t = next + (next === 485 ? overshootAt485 : 0)
         return 'timed-out'
+      }
+      cjsFs.writeFileSync = (file, ...rest) => {
+        const out = realWrite(file, ...rest)
+        if (tempWriteMs > 0 && String(file).startsWith(dir) && String(file).includes('messages.json.') && String(file).endsWith('.tmp')) t += tempWriteMs
+        return out
       }
       cjsFs.renameSync = (from, to) => {
         if (String(to).endsWith('messages.json')) {
@@ -1037,7 +1054,7 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
       const err = await delivery.runGiveBack(485, 0, {
         now: () => t,
         sleep: async ms => { t += ms },
-        release: wait => tsMod.hookMailbox(dir, wait, wait, wait).release('antigravity', session, 'aabbccddeeff', t),
+        release: wait => tsMod.hookMailbox(dir, 1000, 1000, wait).release('antigravity', session, 'aabbccddeeff', t),
       })
       const stored = JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2732-DISK')
       return { err, t, renames, stored }
@@ -1045,6 +1062,7 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
       Date.now = realNow
       Atomics.wait = realWait
       cjsFs.renameSync = realRename
+      cjsFs.writeFileSync = realWrite
       syncBuiltinESMExports()
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     }
@@ -1075,6 +1093,13 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
   assert.equal(freedInFinal.stored?.status, 'queued')
   assert.equal(freedInFinal.stored?.error, '')
   assert.equal(freedInFinal.stored?.ref, undefined)
+
+  // Pre-replacement deadline guard: when writing the temp file exhausts the store budget, no rename runs.
+  const slowTempWrite = await runOfflineReleaseScenario({ freeAt: 0, startAt: 435, tempWriteMs: 50 })
+  assert.equal(slowTempWrite.err, 'BOARD_NOT_RUNNING')
+  assert.equal(slowTempWrite.t, 485)
+  assert.deepEqual(slowTempWrite.renames, [])
+  assert.equal(slowTempWrite.stored?.status, 'uncertain')
 })
 
 test('agy give-back loop: a lease already over makes no try and none runs past the hook end (#2732)', async () => {
@@ -1092,6 +1117,29 @@ test('agy give-back loop: a lease already over makes no try and none runs past t
   }
   assert.equal(await delivery.runGiveBack(485, 0, overshoot), 'STORE_BUSY')
   assert.deepEqual(calls, ['release 370 115'])
+
+  let strictT = 370
+  const strictCalls = []
+  assert.equal(await delivery.runGiveBack(485, 0, {
+    now: () => strictT,
+    sleep: async () => { strictT = 490 },
+    release: async wait => { strictCalls.push(`release ${strictT} ${wait}`); throw new Error('STORE_BUSY') },
+  }), 'STORE_BUSY')
+  assert.deepEqual(strictCalls, ['release 370 115'])
+
+  // Nonzero keep reserves trailing budget before the hook deadline.
+  const keptOver = simulatedGiveBack(485, [])
+  assert.equal(await delivery.runGiveBack(505, 20, keptOver.io), 'MAILBOX_FAILED')
+  assert.deepEqual(keptOver.log, [])
+
+  let keptT = 370
+  const keptCalls = []
+  assert.equal(await delivery.runGiveBack(505, 20, {
+    now: () => keptT,
+    sleep: async () => { keptT = 486 },
+    release: async wait => { keptCalls.push(`release ${keptT} ${wait}`); throw new Error('STORE_BUSY') },
+  }), 'STORE_BUSY')
+  assert.deepEqual(keptCalls, ['release 370 115'])
 })
 
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
