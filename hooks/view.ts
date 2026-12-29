@@ -21,7 +21,7 @@ import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
 import { sha256 } from './sha256'
 import { splitStepText } from './step-words'
-import { emptyQuestions, inboxQuestionOrigin, isClosedInboxQuestion, isFrozenQuestion, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
+import { emptyQuestions, inboxQuestionOrigin, isClosedInboxQuestion, isFrozenQuestion, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopeResolvers, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
 import type { QuestionLedger, QuestionProofs } from './questions'
 import { questionAge, questionTime } from './question-aging'
 import { identity, isSilenceTask, isWorkingTask } from './grouping'
@@ -1052,7 +1052,7 @@ export const buildView = (
     ...[...extraByProject.entries()].filter(([n]) => folded.projects.every(p => p.name !== n)).map(([name, tasks]) => ({ name, tasks })),
   ]
   const observed = questions === undefined ? null : observe(questions, observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
-  const scopeOf = questionScopes(projects, mine, observed?.ledger ?? questions)
+  const { scopeOf, inboxScopeOf } = questionScopeResolvers(projects, mine, observed?.ledger ?? questions)
   // A kept copy of a question its block has since dropped is answered when another block of the
   // twin pair ticked it in a write at or after the question was asked (#1829). An older tick
   // answers no later ask. A question a block still asks is never hidden by a twin's tick: the board
@@ -1273,7 +1273,7 @@ export const buildView = (
         const covering = scopeRecords.filter(record => {
           if (record.producer && token !== '' && record.producer !== token) return false
           if (record.isUnresolved) return record.source !== undefined
-          return token !== '' && token === record.producer || pending.some(turn => turn.isQuestion && turn.id !== undefined && questionScope(turn.project, turn.agent, turn.id) === scope && questionWords(turn.text) === record.words && turn.sourceRevisions !== undefined && turn.sourceRevisions.length > 0 && turn.sourceRevisions.every(revision => record.producerRevisions?.includes(revision)))
+          return token !== '' && token === record.producer || pending.some(turn => turn.isQuestion && turn.id !== undefined && (inboxScopeOf(turn.project, turn.agent, turn.id, turn.session) === scope || (questionScope(turn.project, turn.agent, turn.id) === scope && (turn.session === undefined || task.auto?.resume == null || task.auto.resume === turn.session))) && questionWords(turn.text) === record.words && turn.sourceRevisions !== undefined && turn.sourceRevisions.length > 0 && turn.sourceRevisions.every(revision => record.producerRevisions?.includes(revision)))
         })
         const same = covering.filter(record => record.words === words)
         const candidates = same.length > 0 || words === '' || index !== task.steps.length - 1 ? same : covering.filter(record => record.words.startsWith(words))
@@ -1677,8 +1677,9 @@ export const buildView = (
 
   for (const turn of pending) {
     if (turn.isQuestion && turn.id !== undefined && turn.replied !== undefined && turn.replied > turn.at) {
-      const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
-      const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
+      const scope = inboxScopeOf(turn.project, turn.agent, turn.id ?? '', turn.session)
+      const blockScope = scopeOf(turn.project, turn.agent, turn.id ?? '', turn.session)
+      const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => (record.scope === scope || record.scope === blockScope) && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
       if (id !== undefined) repliedQuestions.add(id)
     }
   }
@@ -1714,8 +1715,9 @@ export const buildView = (
   const shownInBlock = new Set<string>()
   const foldedHide = new Map<string, Seen & { id: string }>()
   const pendingIdOf = (turn: PendingTurn): string | undefined => {
-    const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
-    return observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
+    const scope = inboxScopeOf(turn.project, turn.agent, turn.id ?? '', turn.session)
+    const blockScope = scopeOf(turn.project, turn.agent, turn.id ?? '', turn.session)
+    return observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => (record.scope === scope || record.scope === blockScope) && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
   }
   // Every pending question's record, read once: one the inbox loop skips as replied or superseded is still the
   // inbox's, so the pass for captures that have left the inbox leaves it alone.
@@ -1728,7 +1730,7 @@ export const buildView = (
   }
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
     if (replyFor(turn.agent, turn.id!, turn.session, turn.sourceAt ?? turn.at) !== undefined) return []
-    const updated = inactiveScopes.get(questionScope(turn.project, turn.agent, turn.id ?? ''))
+    const updated = inactiveScopes.get(inboxScopeOf(turn.project, turn.agent, turn.id ?? '', turn.session))
     if (updated !== undefined && turn.at <= updated) return []
     const id = pendingIds.get(turn)
     if (id === undefined || waiting.some(item => item.questionId === id)) return []

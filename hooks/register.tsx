@@ -159,7 +159,7 @@ import { withQueuedAnswers } from './board-status'
 import { messagesFolder, queuedMessagingOf } from './queued-store'
 import { agentName, answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, mirrorMatchesTask, parseAnswered, parseSeen, seenJson, seenPath, splitNote, statusLine, SWEEP_ARMED_KEY, viewCache, withAnswered, withSeen } from './view'
 import type { StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
-import { acknowledgementKeys, answeredToken, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
+import { acknowledgementKeys, answeredToken, archiveQuestionsKept, isAnsweredBy, isPendingAnsweredByBlock, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
 import type { HeldCapture, HeldProof, QuestionAnswerEvidence, QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from './questions'
 
 const PANE = 'agent-board'
@@ -3301,12 +3301,10 @@ const keepInboxQuestions = async ($: EngineInterface, captured: readonly Pending
     const frozen = cutOffScopes(projects, cutOffSpans(text, isCutSettled))
     heldInboxQuestions.clear()
     heldInboxQuestionsAt = changedAt
-    for (const [key, turn] of pending) if (turn.id !== undefined && frozen.has(questionScope(turn.project, turn.agent, turn.id))) heldInboxQuestions.add(key)
+    for (const [key, turn] of pending) if (turn.id !== undefined && (frozen.has(questionScope(turn.project, turn.agent, turn.id)) || (turn.session !== undefined && turn.session.length > 8 && frozen.has(questionScope(turn.project, turn.agent, turn.session))))) heldInboxQuestions.add(key)
     pending = pending.filter(([key]) => !heldInboxQuestions.has(key))
     for (const [key, turn] of pending) {
-      const words = questionWords(turn.text)
-      const steps = projects.filter(project => project.name === turn.project).flatMap(project => project.tasks).filter(task => task.auto?.session === turn.id && task.auto.agent === turn.agent).flatMap(task => task.steps).filter(step => questionWords(step.text) === words || questionWords(step.text).endsWith(` — ${words}`))
-      if (steps.length > 0 && !steps.some(step => step.status === 'waiting')) await discard(key)
+      if (isPendingAnsweredByBlock(projects, turn)) await discard(key)
     }
     pending = pending.filter(([key]) => pendingInboxQuestions.has(key))
     // A record created here is settled by the next pollAnsweredQuestions pass, which carries the

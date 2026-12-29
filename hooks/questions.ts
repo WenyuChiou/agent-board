@@ -41,10 +41,18 @@ type QuestionOwner = Pick<ProgressAuto, 'session' | 'agent' | 'resume'>
 type QuestionScopeOf = (project: string, agent: string, session: string, resume?: string | null) => string
 const canonicalOf = (auto: QuestionOwner): string | null => auto.resume ?? (auto.session.length > 8 ? auto.session : null)
 const mirrorOwner = (mine: ProgressMirror): QuestionOwner => ({ session: shortId(mine.sessionId), agent: mine.agent || 'claude', resume: mine.resume ?? (mine.sessionId.length > 8 ? mine.sessionId : null) })
+const inboxSession = (source: QuestionSource): string | undefined => {
+  const data = parsedJson(source.data)
+  return data !== null && typeof data === 'object' && 'session' in data && typeof data.session === 'string' ? data.session : undefined
+}
 const sourceOwner = (source: QuestionSource): QuestionOwner | null => {
   if (source.kind === 'block') {
     const auto = sourceSnapshot(source.data)?.auto ?? null
     return auto?.isRun === true ? null : auto
+  }
+  if (source.kind === 'inbox') {
+    const session = inboxSession(source)
+    return { session: source.session, agent: source.agent, resume: session !== undefined && session.length > 8 ? session : null }
   }
   const data = source.kind === 'own' ? parsedJson(source.data) : null
   if (data === null || typeof data !== 'object' || !('sessionId' in data) || typeof data.sessionId !== 'string') return null
@@ -55,11 +63,12 @@ const sourceOwner = (source: QuestionSource): QuestionOwner | null => {
 // owners that already saved records under it; another owner sharing it uses its canonical id, and
 // so does each owner when two meet with nothing saved. An owner with a record under its canonical
 // id stays there after a peer leaves. Project-heading migration is unchanged (#602).
-const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): { scopeOf: QuestionScopeOf; owners: ReadonlyMap<string, ReadonlySet<string>> } => {
+const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): { scopeOf: QuestionScopeOf; inboxScopeOf: QuestionScopeOf; owners: ReadonlyMap<string, ReadonlySet<string>> } => {
   const owners = new Map<string, Set<string>>()
   const holders = new Map<string, Set<string>>()
   const titled = new Map<string, Set<string>>()
   const saved = new Set<string>()
+  const inboxSaved = new Set<string>()
   const note = (map: Map<string, Set<string>>, key: string, id: string): void => {
     const ids = map.get(key) ?? new Set<string>()
     ids.add(id)
@@ -89,7 +98,7 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
   }
   for (const record of ledger?.records ?? []) {
     const source = record.source
-    if (source === undefined) continue
+    if (source === undefined || source.kind === 'inbox') continue
     const auto = ownerOf(source)
     if (auto === null) {
       // An own copy saved before it held the session id is known only by its alias and title.
@@ -115,11 +124,22 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
     if (source.kind !== 'inbox') taken.add(record.scope)
     else inboxCandidates.push(record)
   }
-  const asks = inboxCandidates.flatMap(record => {
+  const asks: { scope: string; session: string }[] = []
+  for (const record of inboxCandidates) {
     const source = record.source
-    const session = source?.kind === 'inbox' ? inboxSession(source) : undefined
-    return session === undefined || session.length <= 8 || taken.has(record.scope) ? [] : [{ scope: record.scope, session }]
-  })
+    if (source?.kind !== 'inbox') continue
+    const session = inboxSession(source)
+    if (session === undefined || session.length <= 8) continue
+    const shortScope = questionScope(source.project, source.agent, source.session)
+    const fullScope = questionScope(source.project, source.agent, session)
+    if (record.scope === fullScope) {
+      inboxSaved.add(fullScope)
+      if (!holders.get(shortScope)?.has(session)) saved.add(fullScope)
+      if (!taken.has(shortScope)) note(owners, shortScope, session)
+    } else if (!taken.has(record.scope)) {
+      asks.push({ scope: record.scope, session })
+    }
+  }
   // An asker whose block is here comes first: one resolved and gone must not keep it from its block.
   for (const { scope, session } of [...asks.filter(ask => inBlocks.get(ask.scope)?.has(ask.session)), ...asks]) {
     const held = holders.get(scope)
@@ -127,6 +147,15 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
   }
   return {
     owners,
+    inboxScopeOf: (project: string, agent: string, id: string, session?: string | null): string => {
+      const short = questionScope(project, agent, id)
+      if (session == null || session.length <= 8) return short
+      const full = questionScope(project, agent, session)
+      if (inboxSaved.has(full)) return full
+      const held = holders.get(short)
+      if (held !== undefined && held.size === 1 && held.has(session)) return short
+      return full
+    },
     // The same scope is asked for again and again within one view (once per task here, once
     // per task in the view), so it is worked out once per call rather than once per ask (#192).
     // The tables above are fixed by the time this closure runs, so the memo stays correct.
@@ -156,6 +185,10 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
       }
     })(),
   }
+}
+export const questionScopeResolvers = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): { scopeOf: QuestionScopeOf; inboxScopeOf: QuestionScopeOf } => {
+  const { scopeOf, inboxScopeOf } = scopeTables(projects, mine, ledger)
+  return { scopeOf, inboxScopeOf }
 }
 export const questionScopes = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): QuestionScopeOf => scopeTables(projects, mine, ledger).scopeOf
 export const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
@@ -331,13 +364,9 @@ export const answeredToken = (ledger: QuestionLedger, id: string, mine: Progress
   const me = canonicalOf(owner)
   if (me === null) return record.scope === questionScope(mine.project, owner.agent, owner.session) ? producer : null
   if (record.scope === questionScope(mine.project, owner.agent, me)) return producer
-  if (record.scope !== questionScope(mine.project, owner.agent, owner.session) || record.source === undefined) return null
+  if (record.scope !== questionScope(mine.project, owner.agent, owner.session) || record.source === undefined || record.source.kind === 'inbox') return null
   const from = sourceOwner(record.source)
   return from !== null && canonicalOf(from) === me ? producer : null
-}
-const inboxSession = (source: QuestionSource): string | undefined => {
-  const data = parsedJson(source.data)
-  return data !== null && typeof data === 'object' && 'session' in data && typeof data.session === 'string' ? data.session : undefined
 }
 
 export const inboxQuestionOrigin = (source: QuestionSource): { session: string; at: number } | null => {
@@ -392,10 +421,31 @@ export const isAnsweredBy = (record: QuestionRecord, turn: QuestionAnswerEvidenc
 // under its full id. An earlier ask of the same words by the same session is not a record of it.
 export const isTurnRecorded = (ledger: QuestionLedger, turn: PendingTurn): boolean => {
   if (!turn.isQuestion || turn.id === undefined) return true
-  const scope = questionScope(turn.project, turn.agent, turn.id)
+  const scope = turn.session !== undefined && turn.session.length > 8 ? questionScope(turn.project, turn.agent, turn.session) : questionScope(turn.project, turn.agent, turn.id)
   const json = JSON.stringify(turn)
   const revisions = turn.sourceRevisions ?? []
   return ledger.records.some(record => (record.scope === scope || (record.source?.project === turn.project && record.source.session === turn.id && (record.source.agent || 'claude') === (turn.agent || 'claude') && isOwnerOf(record.source, turn.session))) && record.words === questionWords(turn.text) && (record.producerSources?.includes(json) || revisions.length > 0 && revisions.every(revision => record.producerRevisions?.includes(revision))))
+}
+export const isPendingAnsweredByBlock = (projects: readonly ProgressProject[], turn: PendingTurn): boolean => {
+  if (turn.id === undefined) return false
+  const agent = turn.agent || 'claude'
+  const words = questionWords(turn.text)
+  const hasFull = turn.session !== undefined && turn.session.length > 8
+  const matching = projects
+    .filter(project => project.name === turn.project)
+    .flatMap(project => project.tasks)
+    .filter(task => task.auto !== null && task.auto.session === turn.id && (task.auto.agent || 'claude') === agent)
+  const tasks = hasFull
+    ? matching.filter(task => {
+        const owner = canonicalOf(task.auto!)
+        return owner === null || owner === turn.session
+      })
+    : (() => {
+        const ids = new Set(matching.map(task => canonicalOf(task.auto!)).filter((id): id is string => id !== null))
+        return ids.size > 1 ? [] : matching
+      })()
+  const steps = tasks.flatMap(task => task.steps).filter(step => questionWords(step.text) === words || questionWords(step.text).endsWith(` — ${words}`))
+  return steps.length > 0 && !steps.some(step => step.status === 'waiting')
 }
 export const questionProofPath = (path: string, kind: keyof QuestionProofs, hash: string): string => `${path.replace(/\.md$/i, '')}-questions-${kind}-${hash}.json`
 export const questionProofOf = (path: string, name: string): { kind: keyof QuestionProofs; hash: string } | null => {
@@ -753,7 +803,12 @@ const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questi
 export const ownQuestionsKey = (mine: ProgressMirror | null): string =>
   JSON.stringify(mine === null ? null : [shortId(mine.sessionId), mine.project, ownObservations(mine)])
 
-const observations = (projects: readonly ProgressProject[], mine: ProgressMirror | null, pending: readonly PendingTurn[], frozen: ReadonlySet<string> = new Set(), scopeOf = questionScopes(projects, mine)): Observation[] => {
+const observations = (projects: readonly ProgressProject[], mine: ProgressMirror | null, pending: readonly PendingTurn[], frozen: ReadonlySet<string> = new Set(), scopeOf?: QuestionScopeOf, inboxScopeOf?: QuestionScopeOf): Observation[] => {
+  if (scopeOf === undefined || inboxScopeOf === undefined) {
+    const tables = scopeTables(projects, mine)
+    scopeOf ??= tables.scopeOf
+    inboxScopeOf ??= tables.inboxScopeOf
+  }
   const rows: Observation[] = []
   const scopes = new Set<string>()
   const ambiguous = new Set<string>()
@@ -783,8 +838,8 @@ const observations = (projects: readonly ProgressProject[], mine: ProgressMirror
   if (mine !== null) rows.push(...ownObservations(mine, scopeOf))
   for (const turn of pending) {
     if (!turn.isQuestion || turn.id === undefined) continue
-    const scope = questionScope(turn.project, turn.agent, turn.id)
-    if (frozen.has(scope)) continue
+    const scope = inboxScopeOf(turn.project, turn.agent, turn.id, turn.session)
+    if (frozen.size > 0 && (frozen.has(scope) || frozen.has(questionScope(turn.project, turn.agent, turn.id)))) continue
     // A turn saved with no full session could be any holder's. While its alias has two, it stays
     // held: matching words on one of them do not show that one asked it.
     if (turn.session === undefined && (holders.get(partsKey3(turn.project, turn.agent || 'claude', turn.id))?.size ?? 0) > 1) continue
@@ -811,8 +866,8 @@ const observations = (projects: readonly ProgressProject[], mine: ProgressMirror
 // Seeing the source without its question ends a no-token resolution's lifetime.
 // A missing source alone cannot prove that an unchanged question was renewed.
 export const resolvedQuestionsToRetire = (ledger: QuestionLedger, projects: readonly ProgressProject[], mine: ProgressMirror | null, pending: readonly PendingTurn[], frozen: ReadonlySet<string> = new Set()): string[] => {
-  const scopeOf = questionScopes(projects, mine, ledger)
-  const seen = observations(projects, mine, pending, frozen, scopeOf)
+  const { scopeOf, inboxScopeOf } = scopeTables(projects, mine, ledger)
+  const seen = observations(projects, mine, pending, frozen, scopeOf, inboxScopeOf)
   const scopes = new Set([
     ...projects.flatMap(project => project.tasks.map(task => scopeOf(project.name, task.auto?.agent ?? 'manual', task.auto?.session ?? task.title, task.auto?.resume))),
     ...(mine === null ? [] : [scopeOf(mine.project, mine.agent || 'claude', shortId(mine.sessionId), mirrorOwner(mine).resume)]),
@@ -837,7 +892,7 @@ export const observeQuestions = (
   answeredTurns: readonly (AgentTurn | QuestionAnswerEvidence)[] = [],
   frozen: ReadonlySet<string> = new Set(),
 ): { ledger: QuestionLedger; keys: Record<string, string>; marked: string[] } => {
-  const { scopeOf, owners } = scopeTables(projects, mine, ledger)
+  const { scopeOf, inboxScopeOf, owners } = scopeTables(projects, mine, ledger)
   const records = ledger.records.map(row => ({ ...row }))
   for (const record of records) {
     if (record.source?.kind !== 'inbox' || !record.isUnresolved) continue
@@ -853,7 +908,7 @@ export const observeQuestions = (
   }
   // Producer receipts and an explicit resolution suppress only the resolved incarnation.
   // A new file/content revision can still prove a fresh ask without changing its words.
-  const seen = observations(projects, mine, pending, frozen, scopeOf)
+  const seen = observations(projects, mine, pending, frozen, scopeOf, inboxScopeOf)
   // Record lookups, keyed exactly as the scans below match them, so a lookup returns the same
   // records, in the same order, as the scan it replaces (#192). The lists hold the record
   // references, so flag checks still read the live record and mutations during the pass stay
@@ -906,9 +961,12 @@ export const observeQuestions = (
   // no full id, an answer can't be told from another session's once the alias has two: it shows again,
   // and stays on that open record after a peer with nothing saved leaves.
   const isAnotherOwners = (record: QuestionRecord, row: Observation): boolean => {
-    const asker = record.source === undefined || record.source.kind === 'inbox' ? undefined : sourceOwner(record.source)
+    const asker = record.source === undefined ? undefined : sourceOwner(record.source)
     const owner = sourceOwner(row.source)
-    return asker !== undefined && (asker === null || canonicalOf(asker) === null) && owner !== null && canonicalOf(owner) !== null && ((owners.get(record.scope)?.size ?? 0) > 1 || (byScopeWords.get(partsKey2(record.scope, record.words)) ?? []).some(other => other.isUnresolved && other.isPresent && other.occurrence === record.occurrence && other.copies === record.copies))
+    const askerId = asker === undefined || asker === null ? null : canonicalOf(asker)
+    const ownerId = owner === null ? null : canonicalOf(owner)
+    if (askerId !== null && ownerId !== null && askerId !== ownerId) return true
+    return asker !== undefined && askerId === null && ownerId !== null && record.source?.kind !== 'inbox' && ((owners.get(record.scope)?.size ?? 0) > 1 || (byScopeWords.get(partsKey2(record.scope, record.words)) ?? []).some(other => other.isUnresolved && other.isPresent && other.occurrence === record.occurrence && other.copies === record.copies))
   }
   const resolved = seen.flatMap(row => {
     if (!row.isWaiting) return []
