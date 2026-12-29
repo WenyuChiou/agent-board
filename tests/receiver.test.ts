@@ -1146,6 +1146,74 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(s9.sent.findIndex(one => one.action === 'receipt' && one.body.status === 'rejected')).toBeLessThan(s9.sent.findIndex(one => one.action === 'disconnect'))
   expect(s9.submitted).toHaveLength(0)
   expect(s9.get().kept?.pending).toBeNull()
+
+  // Post-save deps.session() resolving right before end() still preserves unhandedId so end() sends rejected/STOPPED before disconnect.
+  const s10 = world()
+  const box10 = s10.get()
+  box10.queue.push(MESSAGE)
+  let savedSubmitted10 = false
+  let resolveSessionLookup!: (id: string) => void
+  const save10 = createReceiver({
+    session: async () => {
+      if (savedSubmitted10) return new Promise<string>(resolve => { resolveSessionLookup = resolve })
+      return box10.session
+    },
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box10.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box10.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box10.busy,
+    now: async () => box10.at,
+    submit: (...args: unknown[]) => { box10.submitted.push(args); return box10.engine() },
+    load: async () => box10.kept,
+    save: async state => {
+      box10.kept = state
+      if (state.pending?.phase === 'submitted') savedSubmitted10 = true
+    },
+  })
+  const tick10 = save10.tick()
+  await settle()
+  expect(savedSubmitted10).toBe(true)
+  resolveSessionLookup(box10.session)
+  const ending10 = save10.end()
+  await Promise.all([tick10, ending10])
+  expect(box10.submitted).toHaveLength(0)
+  expect(receipts(box10.sent).map(one => one.status)).toEqual(['accepted', 'rejected'])
+  expect(receipts(box10.sent).at(-1)).toMatchObject({ id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' })
+  expect(box10.sent.findIndex(one => one.action === 'receipt' && one.body.status === 'rejected')).toBeLessThan(box10.sent.findIndex(one => one.action === 'disconnect'))
+  expect(box10.kept?.pending).toBeNull()
+
+  // A 503 MESSAGE_STORE_BUSY on rejected/STOPPED defers disconnect and keeps the claim until the next tick succeeds.
+  const s11 = world()
+  s11.get().queue.push(MESSAGE)
+  s11.get().onReceipt = async () => { s11.get().busy = true }
+  const r11 = s11.receiver()
+  await r11.tick()
+  await settle()
+  expect(s11.submitted).toHaveLength(0)
+  s11.get().says = body => body.status === 'rejected' ? { status: 503, json: { error: 'MESSAGE_STORE_BUSY' } } : undefined
+  await r11.end()
+  expect(of(s11.sent, 'disconnect')).toHaveLength(0)
+  expect(s11.get().kept?.pending?.id).toBe(MESSAGE.id)
+  s11.get().session = '22222222-2222-3333-4444-555555555555'
+  await r11.tick()
+  expect(of(s11.sent, 'disconnect')).toHaveLength(0)
+  expect(s11.get().kept?.pending?.id).toBe(MESSAGE.id)
+  s11.get().says = null
+  await r11.tick()
+  await settle()
+  const lastRejIdx = s11.sent.map((one, idx) => one.action === 'receipt' && one.body.status === 'rejected' ? idx : -1).filter(idx => idx >= 0).at(-1) ?? -1
+  const discIdx = s11.sent.findIndex(one => one.action === 'disconnect')
+  const reg2Idx = s11.sent.findIndex(one => one.action === 'register' && one.body.session === '22222222-2222-3333-4444-555555555555')
+  expect(lastRejIdx).toBeGreaterThanOrEqual(0)
+  expect(s11.sent[discIdx - 1]).toMatchObject({ action: 'receipt', body: { id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' } })
+  expect(discIdx).toBeGreaterThan(lastRejIdx)
+  expect(reg2Idx).toBeGreaterThan(discIdx)
+  expect(s11.submitted).toHaveLength(0)
+  expect(s11.get().kept?.pending).toBeNull()
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {
