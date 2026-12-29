@@ -1002,6 +1002,79 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
   assert.equal(await delivery.runGiveBack(485, 0, io), 'SYNTHETIC_REFUSED')
   assert.deepEqual(log, ['release 370 115', 'release 435 50'])
   assert.ok(Number(log[1].split(' ')[1]) < 485)
+
+  // Real offline hookMailbox.release -> replaceFile path under EPERM contention.
+  const cjsFs = createRequire(import.meta.url)('node:fs')
+  const runOfflineReleaseScenario = async ({ freeAt, overshootAt485 = 0 }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-2732-release-'))
+    const ttlMs = 60_000
+    const enrolled = tsMod.enrollMailbox({ messages: [] }, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, 0, ttlMs)
+    const mailbox = enrolled.mailboxes[0]
+    const queued = tsMod.queueMessage(enrolled, { id: 'AB-2732-DISK', target: mailbox.id, turn: 'session', text: 'Answer' }, 'board', mailbox, 0)
+    const claimed = tsMod.takeMailboxMessage(queued.state, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, 0, ttlMs, 'abcdef', 'aabbccddeeff')
+    assert.equal(claimed.message?.id, 'AB-2732-DISK')
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, ...claimed.state }))
+    const realNow = Date.now
+    const realWait = Atomics.wait
+    const realRename = cjsFs.renameSync
+    let t = 185
+    const renames = []
+    try {
+      Date.now = () => t
+      Atomics.wait = (_a, _i, _v, ms) => {
+        const next = t + ms
+        t = next + (next === 485 ? overshootAt485 : 0)
+        return 'timed-out'
+      }
+      cjsFs.renameSync = (from, to) => {
+        if (String(to).endsWith('messages.json')) {
+          renames.push(t)
+          if (t < freeAt) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+        }
+        return realRename(from, to)
+      }
+      syncBuiltinESMExports()
+      const err = await delivery.runGiveBack(485, 0, {
+        now: () => t,
+        sleep: async ms => { t += ms },
+        release: wait => tsMod.hookMailbox(dir, wait, wait, wait).release('antigravity', session, 'aabbccddeeff', t),
+      })
+      const stored = JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2732-DISK')
+      return { err, t, renames, stored }
+    } finally {
+      Date.now = realNow
+      Atomics.wait = realWait
+      cjsFs.renameSync = realRename
+      syncBuiltinESMExports()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  }
+
+  const persistent = await runOfflineReleaseScenario({ freeAt: Infinity })
+  assert.equal(persistent.err, 'EPERM')
+  assert.equal(persistent.t, 485)
+  assert.ok(persistent.renames.length > 0 && persistent.renames.every(at => at < 485))
+  assert.equal(persistent.stored?.status, 'uncertain')
+
+  const atExpiry = await runOfflineReleaseScenario({ freeAt: 485, overshootAt485: 0 })
+  assert.equal(atExpiry.err, 'EPERM')
+  assert.equal(atExpiry.t, 485)
+  assert.ok(atExpiry.renames.length > 0 && atExpiry.renames.every(at => at < 485))
+  assert.equal(atExpiry.stored?.status, 'uncertain')
+
+  const overshot = await runOfflineReleaseScenario({ freeAt: 485, overshootAt485: 1 })
+  assert.equal(overshot.err, 'EPERM')
+  assert.equal(overshot.t, 486)
+  assert.ok(overshot.renames.length > 0 && overshot.renames.every(at => at < 485))
+  assert.equal(overshot.stored?.status, 'uncertain')
+
+  const freedInFinal = await runOfflineReleaseScenario({ freeAt: 470 })
+  assert.equal(freedInFinal.err, null)
+  assert.equal(freedInFinal.t, 470)
+  assert.ok(freedInFinal.renames.every(at => at < 485))
+  assert.equal(freedInFinal.stored?.status, 'queued')
+  assert.equal(freedInFinal.stored?.error, '')
+  assert.equal(freedInFinal.stored?.ref, undefined)
 })
 
 test('agy give-back loop: a lease already over makes no try and none runs past the hook end (#2732)', async () => {

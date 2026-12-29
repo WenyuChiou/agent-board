@@ -161,6 +161,7 @@ const replaceFile = (from: string, to: string, deadline?: number): void => {
       const left = deadline === undefined ? wait : Math.min(wait ?? 0, deadline - Date.now())
       if (wait === undefined || left === undefined || left <= 0 || !['EPERM', 'EBUSY', 'EAGAIN'].includes(String((error as NodeJS.ErrnoException).code))) throw error
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left)
+      if (deadline !== undefined && Date.now() >= deadline) throw error
     }
   }
 }
@@ -1050,7 +1051,12 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         }
         try {
           writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(pruneMessages(state, now)) }), { flag: 'wx', mode: 0o600 })
-          replaceFile(temp, file, action === 'mailbox-release' ? started + storeBudget : undefined)
+          const releaseDeadline = action === 'mailbox-release' ? started + storeBudget : undefined
+          if (releaseDeadline !== undefined && Date.now() >= releaseDeadline) {
+            hasDeferred = true
+            throw new Error('BOARD_NOT_RUNNING')
+          }
+          replaceFile(temp, file, releaseDeadline)
         } catch (error) {
           if (WRITE_CONTENTION_ERRNO.has(String((error as NodeJS.ErrnoException | null)?.code ?? ''))) hasDeferred = true
           throw error
