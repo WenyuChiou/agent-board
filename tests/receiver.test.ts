@@ -1152,10 +1152,17 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   const box10 = s10.get()
   box10.queue.push(MESSAGE)
   let savedSubmitted10 = false
+  let onSessionLookup!: () => void
+  const atSessionLookup = new Promise<void>(resolve => { onSessionLookup = resolve })
   let resolveSessionLookup!: (id: string) => void
   const save10 = createReceiver({
     session: async () => {
-      if (savedSubmitted10) return new Promise<string>(resolve => { resolveSessionLookup = resolve })
+      if (savedSubmitted10) {
+        return new Promise<string>(resolve => {
+          resolveSessionLookup = resolve
+          onSessionLookup()
+        })
+      }
       return box10.session
     },
     address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
@@ -1175,7 +1182,7 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
     },
   })
   const tick10 = save10.tick()
-  await settle()
+  await atSessionLookup
   expect(savedSubmitted10).toBe(true)
   resolveSessionLookup(box10.session)
   const ending10 = save10.end()
@@ -1199,6 +1206,7 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(of(s11.sent, 'disconnect')).toHaveLength(0)
   expect(s11.get().kept?.pending?.id).toBe(MESSAGE.id)
   s11.get().session = '22222222-2222-3333-4444-555555555555'
+  s11.get().says = body => body.status === 'rejected' ? { status: 409, json: { error: 'ENOSPC: no space left on device' } } : undefined
   await r11.tick()
   expect(of(s11.sent, 'disconnect')).toHaveLength(0)
   expect(s11.get().kept?.pending?.id).toBe(MESSAGE.id)
@@ -1214,6 +1222,30 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(reg2Idx).toBeGreaterThan(discIdx)
   expect(s11.submitted).toHaveLength(0)
   expect(s11.get().kept?.pending).toBeNull()
+
+  // A single transient 409 ENOSPC on rejected/STOPPED during end() retries immediately and cancels before disconnect.
+  const s12 = world()
+  s12.get().queue.push(MESSAGE)
+  s12.get().onReceipt = async () => { s12.get().busy = true }
+  const r12 = s12.receiver()
+  await r12.tick()
+  await settle()
+  let failedOnce = false
+  s12.get().says = body => {
+    if (body.status === 'rejected' && !failedOnce) {
+      failedOnce = true
+      return { status: 409, json: { error: 'ENOSPC: no space left on device' } }
+    }
+    return undefined
+  }
+  await r12.end()
+  expect(failedOnce).toBe(true)
+  expect(receipts(s12.sent).map(one => one.status)).toEqual(['accepted', 'rejected', 'rejected'])
+  const disc12Idx = s12.sent.findIndex(one => one.action === 'disconnect')
+  expect(disc12Idx).toBeGreaterThan(0)
+  expect(s12.sent[disc12Idx - 1]).toMatchObject({ action: 'receipt', body: { id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' } })
+  expect(s12.submitted).toHaveLength(0)
+  expect(s12.get().kept?.pending).toBeNull()
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {

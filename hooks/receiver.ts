@@ -129,6 +129,12 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   }
   const isUnsubmitted = (one: ReceiverPending | null): one is ReceiverPending =>
     one !== null && (one.phase === 'claimed' || unhandedId === one.id)
+  const classifyReceipt = (answer: HubAnswer | null): 'done' | 'settled' | 'refused' | 'unreached' => {
+    if (answer === null || answer.status >= 500) return 'unreached'
+    if (answer.status === 200) return 'done'
+    const { error } = (answer.json ?? {}) as { error?: unknown }
+    return typeof error === 'string' && SETTLED.includes(error) ? 'settled' : 'refused'
+  }
   const rejectUnsubmitted = async (one: ReceiverPending | null, connection: string, secret: string): Promise<boolean> => {
     if (!isUnsubmitted(one)) return true
     const key = `${one.id}:${one.nonce}`
@@ -139,7 +145,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     rejectedKey = key
     for (let attempt = 0; attempt < 3; attempt++) {
       const answer = await call('receipt', { connection, secret, id: one.id, nonce: one.nonce, status: 'rejected', error: 'STOPPED' })
-      if (answer !== null && answer.status < 500) {
+      const outcome = classifyReceipt(answer)
+      if (outcome === 'done' || outcome === 'settled') {
         if (unhandedId === one.id) unhandedId = null
         return true
       }
@@ -169,11 +176,7 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   // 'unreached' says the hub may not have seen it; 'settled' that it will never take this receipt; 'refused' any other no.
   const receipt = async (one: ReceiverReceipt): Promise<'done' | 'settled' | 'refused' | 'unreached'> => {
     const { connection, secret } = await state()
-    const answer = await call('receipt', { connection, secret, ...one })
-    if (answer === null || answer.status >= 500) return 'unreached'
-    if (answer.status === 200) return 'done'
-    const { error } = (answer.json ?? {}) as { error?: unknown }
-    return typeof error === 'string' && SETTLED.includes(error) ? 'settled' : 'refused'
+    return classifyReceipt(await call('receipt', { connection, secret, ...one }))
   }
   // Each owed receipt once, in order, also one that a turn's end adds meanwhile. A late ACK that took the place of the one being
   // sent, or a /clear that dropped it, stands.
