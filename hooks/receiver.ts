@@ -120,7 +120,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   let sessionEpoch = 0
   // Names the prompt saved as 'submitted' before deps.submit() runs in this instance (#2667).
   let unhandedId: string | null = null
-  let rejectedKey = ''
+  let settledRejectKey = ''
+  let rejecting: { key: string; promise: Promise<boolean> } | null = null
   // Set when end() could not yet cancel an unsubmitted claim (e.g. HTTP 503), so the next tick retries before disconnecting (#2667).
   let endedSession = ''
   const asClaimed = (one: ReceiverPending): ReceiverPending => {
@@ -138,22 +139,27 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   const rejectUnsubmitted = async (one: ReceiverPending | null, connection: string, secret: string): Promise<boolean> => {
     if (!isUnsubmitted(one)) return true
     const key = `${one.id}:${one.nonce}`
-    if (rejectedKey === key || connection === '' || address === null) {
+    if (settledRejectKey === key || connection === '' || address === null) {
       if (unhandedId === one.id) unhandedId = null
       return true
     }
-    rejectedKey = key
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const answer = await call('receipt', { connection, secret, id: one.id, nonce: one.nonce, status: 'rejected', error: 'STOPPED' })
-      const outcome = classifyReceipt(answer)
-      if (outcome === 'done' || outcome === 'settled') {
-        if (unhandedId === one.id) unhandedId = null
-        return true
+    if (rejecting !== null && rejecting.key === key) return rejecting.promise
+    const run = (async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const answer = await call('receipt', { connection, secret, id: one.id, nonce: one.nonce, status: 'rejected', error: 'STOPPED' })
+        const outcome = classifyReceipt(answer)
+        if (outcome === 'done' || outcome === 'settled') {
+          settledRejectKey = key
+          if (unhandedId === one.id) unhandedId = null
+          return true
+        }
+        if (answer === null) break
       }
-      if (answer === null) break
-    }
-    rejectedKey = ''
-    return false
+      return false
+    })()
+    const current = { key, promise: run }
+    rejecting = current
+    try { return await run } finally { if (rejecting === current) rejecting = null }
   }
 
   // Two first reads can overlap after a reload: the later answer must not put the stored state back over a change made meanwhile.

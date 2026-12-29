@@ -1246,6 +1246,113 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(s12.sent[disc12Idx - 1]).toMatchObject({ action: 'receipt', body: { id: MESSAGE.id, nonce: NONCE, status: 'rejected', error: 'STOPPED' } })
   expect(s12.submitted).toHaveLength(0)
   expect(s12.get().kept?.pending).toBeNull()
+
+  // Overlapping end() while deliver() awaits a deferred rejected/STOPPED receipt waits for that in-flight cancellation.
+  const s13a = world()
+  const box13a = s13a.get()
+  box13a.queue.push(MESSAGE)
+  let switched13a = false
+  let rejectCalls13a = 0
+  let onFirstReject13a!: () => void
+  const atFirstReject13a = new Promise<void>(resolve => { onFirstReject13a = resolve })
+  let resolveFirstReject13a!: (answer: HubAnswer) => void
+  const save13a = createReceiver({
+    session: async () => box13a.session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box13a.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box13a.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      if (action === 'receipt' && body.status === 'rejected') {
+        rejectCalls13a += 1
+        if (rejectCalls13a === 1) {
+          return new Promise<HubAnswer>(resolve => {
+            resolveFirstReject13a = resolve
+            onFirstReject13a()
+          })
+        }
+        return { status: 200, json: { ok: true } }
+      }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box13a.busy,
+    now: async () => box13a.at,
+    submit: (...args: unknown[]) => { box13a.submitted.push(args); return box13a.engine() },
+    load: async () => box13a.kept,
+    save: async state => {
+      box13a.kept = state
+      if (!switched13a && state.pending?.phase === 'submitted') {
+        switched13a = true
+        box13a.session = '22222222-2222-3333-4444-555555555555'
+      }
+    },
+  })
+  const tick13a = save13a.tick()
+  await atFirstReject13a
+  const ending13a = save13a.end()
+  await settle()
+  expect(of(box13a.sent, 'disconnect')).toHaveLength(0)
+  resolveFirstReject13a({ status: 409, json: { error: 'ENOSPC: no space left on device' } })
+  await Promise.all([tick13a, ending13a])
+  expect(box13a.submitted).toHaveLength(0)
+  expect(receipts(box13a.sent).map(one => one.status)).toEqual(['accepted', 'rejected', 'rejected'])
+  const disc13aIdx = box13a.sent.findIndex(one => one.action === 'disconnect')
+  const lastRej13aIdx = box13a.sent.map((one, idx) => one.action === 'receipt' && one.body.status === 'rejected' ? idx : -1).filter(idx => idx >= 0).at(-1) ?? -1
+  expect(lastRej13aIdx).toBeGreaterThanOrEqual(0)
+  expect(disc13aIdx).toBeGreaterThan(lastRej13aIdx)
+  expect(box13a.kept?.pending).toBeNull()
+
+  // Persistent 409 ENOSPC across all retries while end() overlaps never disconnects and preserves the claimed prompt.
+  const s13b = world()
+  const box13b = s13b.get()
+  box13b.queue.push(MESSAGE)
+  let switched13b = false
+  let rejectCalls13b = 0
+  let onFirstReject13b!: () => void
+  const atFirstReject13b = new Promise<void>(resolve => { onFirstReject13b = resolve })
+  let resolveFirstReject13b!: (answer: HubAnswer) => void
+  const save13b = createReceiver({
+    session: async () => box13b.session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box13b.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box13b.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      if (action === 'receipt' && body.status === 'rejected') {
+        rejectCalls13b += 1
+        if (rejectCalls13b === 1) {
+          return new Promise<HubAnswer>(resolve => {
+            resolveFirstReject13b = resolve
+            onFirstReject13b()
+          })
+        }
+        return { status: 409, json: { error: 'ENOSPC: no space left on device' } }
+      }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box13b.busy,
+    now: async () => box13b.at,
+    submit: (...args: unknown[]) => { box13b.submitted.push(args); return box13b.engine() },
+    load: async () => box13b.kept,
+    save: async state => {
+      box13b.kept = state
+      if (!switched13b && state.pending?.phase === 'submitted') {
+        switched13b = true
+        box13b.session = '22222222-2222-3333-4444-555555555555'
+      }
+    },
+  })
+  const tick13b = save13b.tick()
+  await atFirstReject13b
+  const ending13b = save13b.end()
+  await settle()
+  expect(of(box13b.sent, 'disconnect')).toHaveLength(0)
+  resolveFirstReject13b({ status: 409, json: { error: 'ENOSPC: no space left on device' } })
+  await Promise.all([tick13b, ending13b])
+  expect(box13b.submitted).toHaveLength(0)
+  expect(of(box13b.sent, 'disconnect')).toHaveLength(0)
+  expect(box13b.kept?.pending?.id).toBe(MESSAGE.id)
+  expect(box13b.kept?.pending?.phase).toBe('claimed')
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {
