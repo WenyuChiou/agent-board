@@ -995,6 +995,75 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await settle()
   expect(s4.submitted).toHaveLength(1)
   expect(s4.get().kept?.pending?.phase).toBe('submitted')
+
+  // A session switch during the phase='submitted' save (while busy stays false) drops the prompt without submitting.
+  const s5 = world()
+  const box5 = s5.get()
+  box5.queue.push(MESSAGE)
+  let switchedInSave = false
+  const save5 = createReceiver({
+    session: async () => box5.session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box5.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box5.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box5.busy,
+    now: async () => box5.at,
+    submit: (...args: unknown[]) => { box5.submitted.push(args); return box5.engine() },
+    load: async () => box5.kept,
+    save: async state => {
+      box5.kept = state
+      if (!switchedInSave && state.pending?.phase === 'submitted') {
+        switchedInSave = true
+        box5.session = '22222222-2222-3333-4444-555555555555'
+      }
+    },
+  })
+  await save5.tick()
+  await settle()
+  expect(switchedInSave).toBe(true)
+  expect(box5.submitted).toHaveLength(0)
+  expect(box5.kept?.pending).toBeNull()
+
+  // A concurrent end() whose disconnect call is delayed still invalidates an in-flight deliver() synchronously.
+  const s6 = world()
+  const box6 = s6.get()
+  box6.queue.push(MESSAGE)
+  let releaseDisconnect!: () => void
+  const disconnectWait = new Promise<void>(resolve => { releaseDisconnect = resolve })
+  let ending: Promise<void> | null = null
+  const save6 = createReceiver({
+    session: async () => box6.session,
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+    call: async (_, action, body) => {
+      box6.sent.push({ action, body })
+      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
+      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box6.queue.splice(0, 1) : [], leaseMs: 15000 } }
+      if (action === 'disconnect') {
+        await disconnectWait
+        return { status: 200, json: { ok: true } }
+      }
+      return { status: 200, json: { ok: true } }
+    },
+    isBusy: () => box6.busy,
+    now: async () => box6.at,
+    submit: (...args: unknown[]) => { box6.submitted.push(args); return box6.engine() },
+    load: async () => box6.kept,
+    save: async state => {
+      box6.kept = state
+      if (ending === null && state.pending?.phase === 'submitted') ending = save6.end()
+    },
+  })
+  await save6.tick()
+  await settle()
+  expect(ending).not.toBeNull()
+  expect(box6.submitted).toHaveLength(0)
+  releaseDisconnect()
+  await ending
+  expect(box6.kept?.pending).toBeNull()
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {

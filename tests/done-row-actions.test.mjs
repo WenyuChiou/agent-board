@@ -1399,6 +1399,15 @@ test('a stale finished Claude task gets no Send (#2667)', () => {
   const card = doneCardOf(model, 'Stale done')
   assert.equal(card.send, undefined)
   assert.notEqual(typedOn(view, card, connection, session).type, 'message')
+
+  // A state=done block with no updated timestamp (updated === 0) never emits doneState 'done' or Send.
+  const noTimeSession = 'c2667206'
+  const noTimeSource = `## demo\n\n<!-- auto session=${noTimeSession} agent=claude state=done -->\n### No time done\n- [x] Read\n- [x] Write\n<!-- /auto session=${noTimeSession} -->\n`
+  const noTimeConn = { ...liveConnection(noTimeSession), turnRunning: false }
+  const noTimeResult = doneViewOf(noTimeSource, [noTimeConn])
+  assert.equal(doneRowOf(noTimeResult.view, 'No time done')?.doneState, undefined)
+  assert.equal(sessionState(noTimeResult.view, 'claude', noTimeSession, [noTimeConn], NOW), undefined)
+  assert.equal(doneCardOf(noTimeResult.model, 'No time done')?.send, undefined)
 })
 
 test('only a local Claude finished task takes the turn word (#2667)', () => {

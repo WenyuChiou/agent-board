@@ -5889,7 +5889,7 @@ export const LINES = [
 "      };",
 "      if (isDoneRow) {",
 "        const { nativeSession, ...doneRow } = row;",
-"        const doneState = task.auto === null || !isOnlyBlock(task.auto) ? undefined : task.auto.state === \"waiting\" ? !isGone ? \"idle\" : undefined : (task.auto.agent || \"claude\") === \"claude\" && task.auto.state === \"done\" && !(updated > 0 && now - updated > staleMs) ? \"done\" : undefined;",
+"        const doneState = task.auto === null || !isOnlyBlock(task.auto) ? undefined : task.auto.state === \"waiting\" ? !isGone ? \"idle\" : undefined : (task.auto.agent || \"claude\") === \"claude\" && task.auto.state === \"done\" && updated > 0 && now - updated <= staleMs ? \"done\" : undefined;",
 "        doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...doneState === undefined ? {} : { doneState } });",
 "        continue;",
 "      }",

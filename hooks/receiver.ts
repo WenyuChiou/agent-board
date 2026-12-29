@@ -116,6 +116,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   let isPaying = false
   // Set only when the board advertises `takesTurnRunning: true` on register; forgotten with the connection (#2667).
   let takesTurnRunning = false
+  // Bumped synchronously whenever the session changes or ends, aborting any in-flight delivery (#2667).
+  let sessionEpoch = 0
 
   // Two first reads can overlap after a reload: the later answer must not put the stored state back over a change made meanwhile.
   const state = async (): Promise<ReceiverState> => {
@@ -193,20 +195,24 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     await set({ session, connection: made.id, secret: made.secret, leaseUntil: now + (typeof made.leaseMs === 'number' ? made.leaseMs : LEASE_FALLBACK_MS), ...(was === session ? {} : { owed: [] }) })
   }
 
-  const deliver = async (pending: ReceiverPending): Promise<void> => {
+  const deliver = async (pending: ReceiverPending, session: string, epoch: number): Promise<void> => {
     // The boundary: past this receipt the message may have reached Claude. Refused (taken back),
     // it never reaches the engine. Unanswered, nothing has reached Claude yet, so it is asked again.
     const accepted = await receipt({ id: pending.id, nonce: pending.nonce, status: 'accepted' })
     if (accepted === 'unreached' || accepted === 'refused') return
     if (accepted === 'settled') return set({ pending: null })
     const submittedAt = await deps.now()
-    // A /clear during that receipt ended this message's session: it stays out of the next one.
-    if ((await state()).pending?.id !== pending.id) return
+    // A /clear or end during that receipt ended this message's session: it stays out of the next one.
+    const afterReceiptSession = await deps.session()
+    if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
+    if (afterReceiptSession !== session) return set({ pending: null })
     // A turn that started while the receipt was answered holds the prompt until it ends (#2667).
     if (deps.isBusy()) return
     await set({ pending: { ...pending, phase: 'submitted', submittedAt } })
-    // A /clear or turn start during that save drops or defers the prompt right before submit (#2667).
-    if ((await state()).pending?.id !== pending.id) return
+    // A /clear, end, or turn start during that save drops or defers the prompt right before submit (#2667).
+    const beforeSubmitSession = await deps.session()
+    if (sessionEpoch !== epoch || held?.pending?.id !== pending.id) return
+    if (beforeSubmitSession !== session) return set({ pending: null })
     if (deps.isBusy()) {
       const { submittedAt: _dropped, ...claimedAgain } = pending
       return set({ pending: { ...claimedAgain, phase: 'claimed' } })
@@ -272,17 +278,19 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         const before = await state()
         // /clear and the like make this another session: drop session-bound state even if credentials were already cleared (#2667).
         if (before.session !== '' && before.session !== session) {
+          sessionEpoch += 1
           if (before.connection !== '' && address !== null) await call('disconnect', { connection: before.connection, secret: before.secret, turn: 'session' })
           takesTurnRunning = false
           await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
         }
         if (address === null || (await state()).connection === '') await register(session, now)
         if (address === null || (await state()).connection === '') return
+        const epoch = sessionEpoch
         const isOwned = await poll(now)
         if (isOwned) await pay()
         const { pending } = await state()
         if (pending === null) return
-        if (isOwned && pending.phase === 'claimed' && !deps.isBusy()) await deliver(pending)
+        if (isOwned && pending.phase === 'claimed' && !deps.isBusy()) await deliver(pending, session, epoch)
         // Handed over and nothing came of it, as after a reload that lost the engine's answer.
         else if (pending.phase === 'submitted' && !isSubmitting && !deps.isBusy() && now - (pending.submittedAt ?? now) >= SUBMIT_GRACE_MS) {
           await settle(pending, { status: 'uncertain', error: 'DELIVERY_UNCERTAIN' }, { pending: null, late: pending })
@@ -327,9 +335,10 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
       return { isDelivery: true, answers: line === null ? null : pending.answers ?? null }
     },
     end: async () => {
+      sessionEpoch += 1
+      takesTurnRunning = false
       const { connection, secret } = await state()
       if (connection !== '' && address !== null) await call('disconnect', { connection, secret, turn: 'session' })
-      takesTurnRunning = false
       await set({ connection: '', secret: '', leaseUntil: 0, pending: null, late: null, owed: [], isStopped: false })
       registerAfter = 0
     },

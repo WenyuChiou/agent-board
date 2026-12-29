@@ -902,10 +902,11 @@ test('a running background subagent does not make the session read as in a turn 
   await $.tool.call({ tool: 'TaskCreate', subject: 'Wait for child', description: '' })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
   await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  const beforeSubagent = sent.filter(one => one.action === 'poll').length
   await $.turn.start({ text: 'child work', turnId: 'sub1', agentId: 'synthetic-subagent' } as never)
   await clock.advance(2100)
   const polls = sent.filter(one => one.action === 'poll')
-  expect(polls.length).toBeGreaterThan(0)
+  expect(polls.length).toBeGreaterThan(beforeSubagent)
   expect(polls.at(-1)?.body.turnRunning).toBe(false)
 })
 

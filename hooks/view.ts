@@ -1622,7 +1622,7 @@ export const buildView = (
         const { nativeSession, ...doneRow } = row
         const doneState = task.auto === null || !isOnlyBlock(task.auto) ? undefined
           : task.auto.state === 'waiting' ? (!isGone ? 'idle' as const : undefined)
-          : (task.auto.agent || 'claude') === 'claude' && task.auto.state === 'done' && !(updated > 0 && now - updated > staleMs) ? 'done' as const
+          : (task.auto.agent || 'claude') === 'claude' && task.auto.state === 'done' && updated > 0 && now - updated <= staleMs ? 'done' as const
           : undefined
         doneRows.push(nativeSession === undefined ? doneRow : { ...doneRow, doneOf: nativeSession, ...(doneState === undefined ? {} : { doneState }) })
         continue
