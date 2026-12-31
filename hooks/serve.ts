@@ -2848,6 +2848,7 @@ const PAGE_SCRIPT = String.raw`
       sentText[attempt.id] = text;
       ownSends.push({ id: attempt.id, key: key, text: text, isTaken: false });
     }
+    if (sentLast[key] && sentLast[key].text === text) sentLast[key].id = attempt.id;
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
     busyOn(go);
@@ -2958,14 +2959,14 @@ const PAGE_SCRIPT = String.raw`
   // Take back and Dismiss both end a message on the hub, and free the session for the next one, on every AI's card.
   // Take back is offered only while the message waits, when it does keep it from the AI. Once
   // delivered, Dismiss clears the card and stops nothing in the AI's window. isOther: the message is not this card's own,
-  // so what was sent from the card stays as it is.
+  // so what was sent from the card stays as it is. A press that fails offers no Send again: it sent no words (#2265).
   function dismissButton(label, receipt, key, isOther) {
     return button(label, function () {
       call('/api/messages/dismiss', { id: receipt.id }).then(function (data) {
-        if (!data.ok) say(w('pressFailed'), 'alert', key, undefined, true);
+        if (!data.ok) say(w('pressFailed'), 'alert', key);
         else if (!isOther && key && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) setMode(key, 'ask');
         refresh();
-      }, function () { say(w('pressFailed'), 'alert', key, undefined, true); });
+      }, function () { say(w('pressFailed'), 'alert', key); });
     });
   }
   // A finished message's attempt id is done with, so the next send of the same words is a new message. Transport
@@ -3012,7 +3013,7 @@ const PAGE_SCRIPT = String.raw`
   // here to repeat or copy (#2265).
   function lastSent(receipt, key) {
     var last = key && sentLast[key];
-    return last && sentText[receipt.id] === last.text ? last : null;
+    return last && last.id === receipt.id ? last : null;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
@@ -3028,7 +3029,7 @@ const PAGE_SCRIPT = String.raw`
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
     var last = lastSent(receipt, key);
     // The hub lets go of a finished message's words; this page may still hold them.
-    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
+    var words = receipt.text || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
     var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
       : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt, endButton(receipt, key))
@@ -3052,7 +3053,7 @@ const PAGE_SCRIPT = String.raw`
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
     var last = lastSent(receipt, key);
-    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
+    var words = receipt.text || sentText[receipt.id] || '';
     if (isSurfaceLost) {
       var acts = add(el('div', 'acts'), words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null, dismissButton(w('messageTakeBack'), receipt, key));
       return add(el('div', 'receipt-box'), lineEl, acts);
