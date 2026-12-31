@@ -385,7 +385,15 @@ test('AskUserQuestion writes its question once with the options on a native line
 const approval = { tool: 'Bash', input: { command: 'synthetic' }, approver: 'person' } as never
 // The dialog of the call that a test names as the person's. A newer host also checks each call the test itself makes, with
 // nobody to ask, and an ask there would refuse the call (#1135).
-const asksPerson = (on: On): void => { on('tool.check', ($, e) => ({ decision: e.approver === 'person' ? 'ask' as const : 'allow' as const })) }
+// `answers` stands for the settings hooks that Claude Code asks beneath the board's.
+const asksPerson = (on: On, answers: () => object | Promise<object> = () => ({})): void => {
+  on('tool.check', ($, e) => ({ decision: e.approver === 'person' ? 'ask' as const : 'allow' as const }))
+  on('classic.PermissionRequest', () => answers() as never)
+}
+// What Claude Code raises when it is about to ask a person. For the same check, auto mode asks its classifier and raises
+// none (#2505). It names no call, and a main session's has the key `agent_id` with no value.
+const asked = ($: Engine, over: Record<string, unknown> = {}) =>
+  $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'synthetic' }, permission_mode: 'default', agent_id: undefined, ...over } as never)
 
 test('a tool approval the person has waited on for 3 seconds shows a waiting step with a native line, and the tool finishing takes it back', async ($, on) => {
   const world: World = { ...worldOf(), hasTasks: true }
@@ -400,6 +408,7 @@ test('a tool approval the person has waited on for 3 seconds shows a waiting ste
   await start($, 'Update colors')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-approval' } as never)
+  await asked($)
   const call = $.tool.call({ tool: 'Bash', tool_use_id: 'synthetic-approval', command: 'synthetic' })
   await clock.advance(2000)
   expect(world.files.get(FILE) ?? '').not.toContain('- [?]')
@@ -438,6 +447,7 @@ test('a tool approval that waits behind an open question goes up once that quest
   const ask = $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'synthetic-held', questions: [{ question: 'Blue or green?', header: 'Color', options: [{ label: 'Blue', description: 'Blue palette' }, { label: 'Green', description: 'Green palette' }], multiSelect: false }] })
   await asking
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-behind' } as never)
+  await asked($)
   const call = $.tool.call({ tool: 'Bash', tool_use_id: 'synthetic-behind', command: 'synthetic' })
   try {
     await clock.advance(3500)
@@ -476,6 +486,7 @@ test('a tool approval answered within 3 seconds never reaches the board', async 
   await start($, 'Update colors')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-quick' } as never)
+  await asked($)
   await $.tool.call({ tool: 'Bash', tool_use_id: 'synthetic-quick', command: 'synthetic' })
   await clock.advance(5000)
   expect(world.files.get(FILE) ?? '').not.toContain('- [?]')
@@ -489,9 +500,312 @@ test('a tool approval in a subagent or for AskUserQuestion shows no approval ste
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-sub', agentId: 'synthetic-agent' } as never)
   await $.tool.check({ tool: 'AskUserQuestion', input: {}, approver: 'person', tool_use_id: 'synthetic-ask' } as never)
+  await asked($, { agent_id: 'synthetic-agent' })
+  await asked($, { tool_name: 'AskUserQuestion', tool_input: {} })
   await clock.advance(5000)
   expect(world.files.get(FILE) ?? '').not.toContain('- [?]')
 })
+
+// A session with a Task list whose Bash calls run until the test ends them.
+const asking = async ($: Engine, on: On, answers?: () => object | Promise<object>) => {
+  const world: World = { ...worldOf(), hasTasks: true }
+  const clock = engineBeneath(on, world)
+  asksPerson(on, answers)
+  const ends = new Map<string, () => void>()
+  for (const tool of ['Bash', 'Write'] as const) on('tool.call', { tool }, async ($, e) => {
+    await new Promise<void>(resolve => { ends.set(e.tool_use_id ?? '', resolve) })
+    return { result: 'done' } as never
+  })
+  await start($, 'Update colors')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Check palette', description: '' })
+  return {
+    clock,
+    world,
+    steps: () => (world.files.get(FILE) ?? '').split('- [?] Claude asks to run Bash').length - 1,
+    // The tools the board says Claude asks to run.
+    shown: () => [...(world.files.get(FILE) ?? '').matchAll(/- \[\?\] Claude asks to run (\w+)/g)].map(found => found[1]),
+    // The approvals the question ledger holds, in the order they were written.
+    records: () => (parseQuestions(world.files.get(FILE.replace('.md', '-questions.json')) ?? '')?.records ?? [])
+      .filter(record => record.words.startsWith('Claude asks to run')),
+    // Checked as `ask`, by a person or a classifier, and still running. Answers how to end it.
+    begin: async (id: string, command: string | { command: string; description: string } = 'synthetic', tool = 'Bash') => {
+      const input = typeof command === 'string' ? { command } : command
+      await $.tool.check({ tool, input, approver: 'person', tool_use_id: id } as never)
+      const call = $.tool.call({ tool, tool_use_id: id, ...input } as never)
+      await clock.advance(1)
+      return async () => {
+        ends.get(id)!()
+        await call
+        await clock.advance(10)
+      }
+    },
+  }
+}
+
+test('a command that auto mode decides about by itself shows no approval step while it runs (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  for (let second = 1; second <= 6; second += 1) {
+    await clock.advance(1000)
+    expect(steps()).toBe(0)
+  }
+  await end()
+  expect(steps()).toBe(0)
+})
+
+test('a person who is asked five seconds after the check sees the approval step three seconds after being asked (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  await clock.advance(5000)
+  await asked($)
+  await clock.advance(10)
+  expect(steps()).toBe(0)
+  await clock.advance(2890)
+  expect(steps()).toBe(0)
+  await clock.advance(200)
+  expect(steps()).toBe(1)
+  await end()
+  expect(steps()).toBe(0)
+})
+
+test('a request of a subagent for the same command shows no approval step (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  await asked($, { agent_id: 'synthetic-agent', agent_type: 'general-purpose' })
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+  await end()
+})
+
+test('a request of the main session leaves a subagent call with the same command alone (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  await $.tool.check({ tool: 'Bash', input: { command: 'synthetic' }, approver: 'person', tool_use_id: 'sub', agentId: 'synthetic-agent' } as never)
+  const end = await begin('one')
+  await asked($)
+  await clock.advance(1000)
+  await end()
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+})
+
+test('a request that names the keys of its command in another order is still about that command alone (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const first = await begin('one', 'first')
+  const second = await begin('two', { command: 'second', description: 'demo' })
+  await asked($, { tool_input: { description: 'demo', command: 'second' } })
+  await clock.advance(1000)
+  await second()
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+  await first()
+})
+
+test('of two commands that run at once the approval step belongs to the one the person was asked about (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const endFirst = await begin('one', 'first')
+  const endSecond = await begin('two', 'second')
+  await asked($, { tool_input: { command: 'second' } })
+  await clock.advance(3500)
+  expect(steps()).toBe(1)
+  await endSecond()
+  expect(steps()).toBe(0)
+  await endFirst()
+  expect(steps()).toBe(0)
+})
+
+test('of two tools that wait at once the approval step names the one the person was asked about last (#2505)', async ($, on) => {
+  const { clock, shown, records, begin } = await asking($, on)
+  const endBash = await begin('one')
+  const endWrite = await begin('two', 'synthetic', 'Write')
+  await clock.advance(1000)
+  await asked($, { tool_name: 'Write' })
+  await clock.advance(2900)
+  expect(shown()).toEqual([])
+  await clock.advance(200)
+  expect(shown()).toEqual(['Write'])
+  await clock.advance(900)
+  await asked($)
+  await clock.advance(2900)
+  expect(shown()).toEqual(['Write'])
+  await clock.advance(200)
+  expect(shown()).toEqual(['Bash'])
+  await endWrite()
+  expect(shown()).toEqual(['Bash'])
+  await endBash()
+  await clock.advance(5000)
+  expect(shown()).toEqual([])
+  expect(records().map(record => [record.words, record.isUnresolved])).toEqual([['Claude asks to run Write', false], ['Claude asks to run Bash', false]])
+})
+
+test('a tool nobody was asked about yet does not hold the step of one that ended (#2505)', async ($, on) => {
+  const { clock, shown, begin } = await asking($, on)
+  const endBash = await begin('one')
+  const endWrite = await begin('two', 'synthetic', 'Write')
+  await asked($)
+  await clock.advance(4500)
+  expect(shown()).toEqual(['Bash'])
+  await endBash()
+  expect(shown()).toEqual([])
+  await clock.advance(500)
+  await asked($, { tool_name: 'Write' })
+  await clock.advance(2900)
+  expect(shown()).toEqual([])
+  await clock.advance(200)
+  expect(shown()).toEqual(['Write'])
+  await endWrite()
+  expect(shown()).toEqual([])
+})
+
+test('an equal command that is checked after the request takes no approval step from the first (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const endFirst = await begin('one')
+  await asked($)
+  await clock.advance(2000)
+  const endSecond = await begin('two')
+  await clock.advance(500)
+  await endFirst()
+  for (let second = 1; second <= 6; second += 1) {
+    await clock.advance(1000)
+    expect(steps()).toBe(0)
+  }
+  await endSecond()
+  expect(steps()).toBe(0)
+})
+
+test('of two equal commands the approval step stays when the first ends before it is due (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const endFirst = await begin('one')
+  const endSecond = await begin('two')
+  await asked($)
+  await clock.advance(1000)
+  await endFirst()
+  await clock.advance(1890)
+  expect(steps()).toBe(0)
+  await clock.advance(200)
+  expect(steps()).toBe(1)
+  await endSecond()
+  expect(steps()).toBe(0)
+})
+
+test('of two equal commands the approval step stays when the second ends while it shows (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const endFirst = await begin('one')
+  const endSecond = await begin('two')
+  await asked($)
+  await clock.advance(2900)
+  expect(steps()).toBe(0)
+  await clock.advance(200)
+  expect(steps()).toBe(1)
+  await clock.advance(900)
+  expect(steps()).toBe(1)
+  await endSecond()
+  expect(steps()).toBe(1)
+  await endFirst()
+  expect(steps()).toBe(0)
+})
+
+test('a request for another tool shows no approval step for a command that runs beside it (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  // A plan is asked about too, and has a step of its own.
+  await asked($, { tool_name: 'ExitPlanMode', tool_input: { plan: 'synthetic' } })
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+  await end()
+})
+
+test('a request whose command another plugin rewrote still shows its approval step (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  await asked($, { tool_input: { command: 'rewritten' } })
+  await clock.advance(3500)
+  expect(steps()).toBe(1)
+  await end()
+  expect(steps()).toBe(0)
+})
+
+for (const [name, isFirstEarly] of [['first', true], ['second', false]] as const) test(`a rewritten request with two commands it can be about shows its approval step when the ${name} one ends early (#2505)`, async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const first = await begin('one', 'first')
+  const second = await begin('two', 'second')
+  await asked($, { tool_input: { command: 'rewritten' } })
+  await clock.advance(1000)
+  await (isFirstEarly ? first : second)()
+  await clock.advance(1890)
+  expect(steps()).toBe(0)
+  await clock.advance(200)
+  expect(steps()).toBe(1)
+  await clock.advance(2400)
+  expect(steps()).toBe(1)
+  await (isFirstEarly ? second : first)()
+  expect(steps()).toBe(0)
+})
+
+test('a request that comes twice for one command makes one approval record (#2505)', async ($, on) => {
+  const { clock, steps, records, begin } = await asking($, on)
+  const end = await begin('one')
+  await asked($)
+  await clock.advance(2000)
+  await asked($)
+  await clock.advance(1100)
+  expect(steps()).toBe(1)
+  await clock.advance(2400)
+  expect(steps()).toBe(1)
+  expect(records().length).toBe(1)
+  await end()
+  expect(steps()).toBe(0)
+})
+
+test('a request that comes after its command ended shows no approval step (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  await end()
+  await asked($)
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+})
+
+const stopTurn = ($: Engine) => $.turn.complete({ answer: 'Stopped.', durationMs: 1, isAborted: true, turnId: 't1', reason: 'answer' })
+for (const [name, stop] of [
+  ['turn', stopTurn],
+  ['session', ($: Engine) => $.session.end({ reason: 'other', sessionId: SESSION, resume: { id: SESSION } as never })],
+] as const) test(`a ${name} that ends before the three seconds are over leaves no approval step (#2505)`, async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  await asked($)
+  await clock.advance(1000)
+  await stop($)
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+  await end()
+  expect(steps()).toBe(0)
+})
+
+test('a command that was still running when its turn ended takes no request that comes later (#2505)', async ($, on) => {
+  const { clock, steps, begin } = await asking($, on)
+  const end = await begin('one')
+  await stopTurn($)
+  await asked($)
+  await clock.advance(5000)
+  expect(steps()).toBe(0)
+  await end()
+})
+
+for (const answer of [{ decision: { behavior: 'deny' as const, message: 'synthetic' } }, {}]) {
+  test(`the answer to a permission request passes the board unchanged, and its step does not wait for one: ${Object.keys(answer)[0] ?? 'no decision'} (#2505)`, async ($, on) => {
+    let release!: () => void
+    const answered = new Promise<void>(resolve => { release = resolve })
+    const { clock, steps, begin } = await asking($, on, async () => { await answered; return answer })
+    const end = await begin('one')
+    const request = asked($)
+    await clock.advance(3500)
+    expect(steps()).toBe(1)
+    release()
+    expect(await request).toEqual(answer)
+    await end()
+    expect(steps()).toBe(0)
+  })
+}
 
 for (const fault of ['capture', 'mirror'] as const) test(`a failed approval ${fault} write preserves its evidence until a later successful pass`, async ($, on) => {
   const world: World = { ...worldOf(), hasTasks: true }
@@ -504,6 +818,7 @@ for (const fault of ['capture', 'mirror'] as const) test(`a failed approval ${fa
   await start($, 'Update synthetic colors')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check synthetic palette', description: '' })
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-approval-fault' } as never)
+  await asked($)
   const call = $.tool.call({ tool: 'Bash', tool_use_id: 'synthetic-approval-fault', command: 'synthetic' })
   await clock.advance(3500)
   const ledgerPath = FILE.replace('.md', '-questions.json')
@@ -553,6 +868,7 @@ test('a delayed completion does not clear an approval opened during closure pers
   await start($, 'Update synthetic colors')
   await $.tool.call({ tool: 'TaskCreate', subject: 'Check synthetic palette', description: '' })
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-first' } as never)
+  await asked($)
   const firstCall = $.tool.call({ tool: 'Bash', tool_use_id: 'synthetic-first', command: 'synthetic' })
   await clock.advance(3500)
   const ledgerPath = FILE.replace('.md', '-questions.json')
@@ -564,6 +880,7 @@ test('a delayed completion does not clear an approval opened during closure pers
   releaseFirst()
   await held
   await $.tool.check({ ...(approval as object), tool_use_id: 'synthetic-second' } as never)
+  await asked($)
   const secondCall = $.tool.call({ tool: 'Bash', tool_use_id: 'synthetic-second', command: 'synthetic' })
   await clock.advance(3500)
   try {
