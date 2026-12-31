@@ -903,8 +903,9 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await r.tick()
   await settle()
   expect(w.submitted).toHaveLength(1)
+})
 
-  // A turn that starts during the phase='submitted' save defers and restores claimed without submittedAt.
+test('a turn that starts while the hand-over is being saved gets no prompt until it ends (#2667)', async () => {
   const s1 = world()
   const box1 = s1.get()
   box1.queue.push(MESSAGE)
@@ -940,8 +941,9 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await save1.tick()
   await settle()
   expect(box1.submitted).toHaveLength(1)
+})
 
-  // A message dismissed while deferred is dropped on the next owned idle tick without submitting.
+test('a message dismissed while it waits for the turn to end never starts (#2667)', async () => {
   const s2 = world()
   s2.get().queue.push(MESSAGE)
   s2.get().onReceipt = async () => { s2.get().busy = true }
@@ -955,8 +957,10 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await settle()
   expect(s2.submitted).toHaveLength(0)
   expect(s2.get().kept?.pending).toBeNull()
+})
 
-  // A deferred message from session A is cleared on switch to session B even after a 409 poll cleared credentials.
+test('a message that waits for the turn to end never reaches another session (#2667)', async () => {
+  // The session changes after a refused poll took the credentials away.
   const s3 = world()
   s3.get().queue.push(MESSAGE)
   s3.get().onReceipt = async () => { s3.get().busy = true }
@@ -976,7 +980,23 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   expect(s3.submitted).toHaveLength(0)
   expect(s3.get().kept?.pending).toBeNull()
 
-  // A transient receipt refusal (CONTESTED) between poll and repeated accepted keeps the claim and submits once after recovery.
+  // The session ends.
+  const s5 = world()
+  s5.get().queue.push(MESSAGE)
+  s5.get().onReceipt = async () => { s5.get().busy = true }
+  const r5 = s5.receiver()
+  await r5.tick()
+  await settle()
+  await r5.end()
+  s5.get().busy = false
+  await r5.tick()
+  await settle()
+  expect(s5.submitted).toHaveLength(0)
+  expect(s5.get().kept?.pending).toBeNull()
+})
+
+test('a message that waits for the turn to end is handed over once after a refused receipt or a reload (#2667)', async () => {
+  // The board refuses the repeated accepted receipt for a moment.
   const s4 = world()
   s4.get().queue.push(MESSAGE)
   s4.get().onReceipt = async () => { s4.get().busy = true }
@@ -995,20 +1015,6 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await settle()
   expect(s4.submitted).toHaveLength(1)
   expect(s4.get().kept?.pending?.phase).toBe('submitted')
-
-  // A session that ends while its message waits for the turn's end takes the message with it.
-  const s5 = world()
-  s5.get().queue.push(MESSAGE)
-  s5.get().onReceipt = async () => { s5.get().busy = true }
-  const r5 = s5.receiver()
-  await r5.tick()
-  await settle()
-  await r5.end()
-  s5.get().busy = false
-  await r5.tick()
-  await settle()
-  expect(s5.submitted).toHaveLength(0)
-  expect(s5.get().kept?.pending).toBeNull()
 
   // A reload of the plugin while the message waits hands it over once, after the turn.
   const s6 = world()
