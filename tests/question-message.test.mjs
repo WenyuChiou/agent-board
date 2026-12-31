@@ -375,6 +375,25 @@ test('an old Send again pressed before the next draw repeats nothing once the ca
   }
 })
 
+test('a message that failed is not offered again beside a question the task asks since, and is again once that is answered (#2265)', async () => {
+  // The session refused it, or the board did not take it.
+  for (const [steps, state] of BOXES) for (const isStored of [true, false]) {
+    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(steps, { state }), answering({ ok: isStored }))
+    page.buttons(page.cards()[0])[0].click()
+    const id = await sendWords(page, page.cards()[0], 'Use the mirror'), messages = isStored ? store.refuse(id, 'Use the mirror') : []
+    const offers = () => [EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, page.cards().at(-1), label).length)
+    // The stuck card stands under the question's. The board takes no message that names no question while the task asks one.
+    await page.redraw(taskModel(`${STUCK}\n- [?] Port 3000 or 8080?`, { messages }))
+    assert.deepEqual([page.cards().length, ...offers()], [2, 0, 1], page.cards().at(-1).readText)
+    await page.redraw(taskModel(STUCK, { messages }))
+    assert.deepEqual([page.cards().length, ...offers()], [1, 1, 1], page.cards()[0].readText)
+    labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+    await page.flush()
+    const { asked, text } = page.requests.at(-1).body
+    assert.deepEqual([page.requests.length, asked, text], [2, '', 'Use the mirror'])
+  }
+})
+
 test('words whose sending fails late are given back, never those sent since (#2265)', async () => {
   // While the window of a Codex conversation is closed, the board may run a reply to it from the task's row. That turn can end on
   // a blocked step, and the conversation can be open again: then words go to it as a message, from the stuck card.
