@@ -13,7 +13,8 @@ registerHooks({ resolve(specifier, context, next) {
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { serveModel, servePage } = await import('../hooks/serve.ts')
-const { SURFACE_IDS, claimMessages, messageReceipt, queueMessage } = await import('../hooks/messaging.ts')
+const { MAILBOX_LEASE_MS, SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, pruneMessages, queueMessage } = await import('../hooks/messaging.ts')
+const { enrollMailbox, takeMailboxMessage } = await import('../hooks/hook-messages.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
 
@@ -147,9 +148,9 @@ test('#1579 a message whose POST replies never arrive still offers its answers a
 // #2265 (owner, 2026-12-05: "a stuck card can be sent to the stuck agent's own session"): a task with a blocked step
 // stands under Needs you instead of in its list, so its card takes the next instruction as the task's row does.
 const STUCK = '- [!] Install the tool — no access'
-const taskFile = (steps, state = 'waiting') => `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic install\n${steps}\n<!-- /auto session=abcdef01 -->\n`
-const taskModel = (steps, { messages = [], connections = [connection], isLan = false, state } = {}) =>
-  serveModel(buildView(parseProgress(taskFile(steps, state)), [], null, now, 0, {}, EN), [], EN, new Set(), isLan, { connections, messages }, false, group)
+const taskFile = (steps, state = 'waiting', agent = 'claude') => `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${agent}-session state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic install\n${steps}\n<!-- /auto session=abcdef01 -->\n`
+const taskModel = (steps, { messages = [], connections = [connection], mailboxes, isLan = false, allowsResume = false, state, agent } = {}) =>
+  serveModel(buildView(parseProgress(taskFile(steps, state, agent)), [], null, now, 0, {}, EN), [], EN, new Set(), isLan, { connections, messages, mailboxes }, allowsResume, group)
 const answering = answer => async () => ({ ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer })
 const openStuck = async (model, answer = { ok: true }) => {
   const page = await pageDom(servePage(EN, 'synthetic'), model, answering(answer))
@@ -239,6 +240,39 @@ test('a stuck card of a session the board cannot write to now offers Copy and no
   assert.equal(page.buttons(card).filter(one => one.textContent === EN.pgCopyAnswer).length, 1)
   assert.notEqual(row.info, '')
   assert.equal(timesIn(card.readText, row.info), 1, card.readText)
+  // An agent whose row says nothing about it has the same Copy box, also without a line above it.
+  const other = await openStuck(taskModel(STUCK, { connections: [], agent: 'gemini' })), buttons = other.buttons(other.cards()[0]).map(one => one.textContent)
+  assert.equal(other.inputs(other.cards()[0]).length, 1)
+  assert.deepEqual([buttons.includes(EN.pgCopyAnswer), buttons.some(label => label.startsWith(EN.serveSend('')))], [true, false])
+  // On a board that may resume conversations by itself, such an agent's row has no box, and neither has its card.
+  const resuming = await openStuck(taskModel(STUCK, { connections: [], agent: 'gemini', allowsResume: true }))
+  assert.equal(resuming.inputs(resuming.cards()[0]).length, 0)
+})
+
+test('a stuck card offers Send again only for the message its status is about (#2265)', async () => {
+  // The same box in the task's row follows the same rule.
+  for (const [steps, state] of [[STUCK, 'waiting'], ['- [~] Install the tool', 'working']]) {
+    const page = await openStuck(taskModel(steps, { state })), again = () => page.buttons(page.cards()[0]).filter(one => one.textContent === EN.serveRetry)
+    page.inputs(page.cards()[0])[0].value = 'First words'
+    sendButton(page, page.cards()[0]).click()
+    await page.flush()
+    const id = page.requests[0].body.id
+    const taken = storedMessage(id, 'First words', 'acknowledged')
+    await page.redraw(taskModel(steps, { state, messages: taken }))
+    // Another sender's message to the same session is refused: its status shows, and there is nothing of this page to repeat.
+    const other = queueMessage({ messages: taken }, { id: 'SYNTHETIC-OTHER', target: connection.id, turn: connection.turn, text: 'Other words' }, 'board', connection, now + 4).state
+    const refuse = (state, one) => messageReceipt(claimMessages(state, connection, now + 5, 'fedcba').state, connection, { id: one, nonce: 'fedcba', status: 'rejected' }, now + 6).messages
+    const refused = taskModel(steps, { state, messages: refuse(other, 'SYNTHETIC-OTHER') })
+    assert.equal(refused.groups[0].rows[0].receipt.id, 'SYNTHETIC-OTHER')
+    await page.redraw(refused)
+    assert.equal(again().length, 0, steps)
+    // The page's own message, refused, is offered again with its words.
+    await page.redraw(taskModel(steps, { state, messages: refuse({ messages: storedMessage(id, 'First words') }, id) }))
+    assert.equal(again().length, 1, steps)
+    again()[0].click()
+    await page.flush()
+    assert.deepEqual([page.requests.length, page.requests[1].body.text], [2, 'First words'], steps)
+  }
 })
 
 test('words typed for a task stay in its box when it becomes a stuck card and when it is a row again (#2265)', async () => {
@@ -275,15 +309,27 @@ test('a stuck card of a task that also asks a question has no message box, its q
   assert.equal(shown(page, write), true)
 })
 
-test('a stuck card ends a held message with Take back or Dismiss (#2265, guard)', async () => {
-  for (const [status, label] of [['queued', EN.messageTakeBack], ['accepted', EN.messageDismiss]]) {
-    const page = await openStuck(taskModel(STUCK, { messages: storedMessage('SYNTHETIC-1', 'Synthetic words', status) }))
-    const button = page.buttons(page.cards()[0]).filter(one => one.textContent === label)
-    assert.equal(button.length, 1, status)
+test('a stuck card ends a held message with Take back or Dismiss, also one its holder lost (#2265, guard)', async () => {
+  const press = async (model, label, path) => {
+    const page = await openStuck(model), button = page.buttons(page.cards()[0]).filter(one => one.textContent === label)
+    assert.equal(button.length, 1, page.cards()[0].readText)
     button[0].click()
     await page.flush()
-    assert.deepEqual(page.requests.map(one => one.body), [{ id: 'SYNTHETIC-1' }], status)
+    assert.deepEqual(page.requests, [{ path, body: { id: 'SYNTHETIC-1' } }])
   }
+  for (const [status, label] of [['queued', EN.messageTakeBack], ['accepted', EN.messageDismiss]])
+    await press(taskModel(STUCK, { messages: storedMessage('SYNTHETIC-1', 'Synthetic words', status) }), label, '/api/messages/dismiss')
+  // Grok took the message at the end of a step and said nothing for the length of its lease.
+  const began = now - MAILBOX_LEASE_MS - 10
+  const enrolled = enrollMailbox({ messages: [] }, 'grok', 'grok-session', SURFACE_IDS.cli, began, 3_600_000), box = enrolled.mailboxes[0]
+  const words = id => ({ id, target: box.id, turn: 'session', text: 'Synthetic words' })
+  const taken = takeMailboxMessage(queueMessage(enrolled, words('SYNTHETIC-1'), 'board', box, began).state, 'grok', 'grok-session', SURFACE_IDS.cli, began + 1, 3_600_000, 'abcdef', 'a1b2c3d4e5f6')
+  assert.equal(taken.message?.id, 'SYNTHETIC-1')
+  const lost = pruneMessages(taken.state, now)
+  assert.deepEqual([lost.messages[0].status, lost.messages[0].error], ['uncertain', 'HOLDER_LOST'])
+  await press(taskModel(STUCK, { messages: lost.messages, connections: [], mailboxes: lost.mailboxes, agent: 'grok' }), EN.messageDismiss, '/api/messages/dismiss')
+  assert.throws(() => queueMessage(lost, words('SYNTHETIC-2'), 'board', box, now), /PAIR_BUSY/)
+  assert.equal(queueMessage(dismissMessage(lost, 'SYNTHETIC-1', now), words('SYNTHETIC-2'), 'board', box, now).message.id, 'SYNTHETIC-2')
 })
 
 test('the network page offers no Send on a stuck card, nor does a hand-kept task with a blocked step (#2265, guard)', async () => {

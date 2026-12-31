@@ -103,7 +103,7 @@ const pageButtons = (receipt, agent = 'codex', canSend = true) => {
     return page.slice(start, page.indexOf('\n  }\n', start) + 4)
   }
   // Before #2150 the page kept its own failed rule, receiptFailed.
-  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine']
+  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), ...(page.includes('\n  function lastSent(') ? ['lastSent'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine']
   const node = (tag, cls, text) => {
     const one = { tag, cls, text, children: [], attributes: {} }
     one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -112,7 +112,7 @@ const pageButtons = (receipt, agent = 'codex', canSend = true) => {
   const scope = {
     el: node, add: (parent, ...kids) => { parent.children.push(...kids.filter(Boolean)); return parent }, w: key => key, button: label => node('button', '', label),
     dismissButton: label => node('button', '', label), copy() {}, clearEnqueueResult() {}, isClaudeAgent: a => a === 'claude', agentName: a => a,
-    sentLast: { k: { text: 'Synthetic answer', again() {} } }, messageAttempts: {},
+    sentLast: { k: { text: 'Synthetic answer', again() {} } }, sentText: { [receipt.id]: 'Synthetic answer' }, messageAttempts: {},
   }
   runInNewContext(page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0] + names.map(pageFunction).join('\n'), scope)
   const buttons = one => one === null ? [] : [...(one.tag === 'button' ? [one.text] : []), ...one.children.flatMap(buttons)]

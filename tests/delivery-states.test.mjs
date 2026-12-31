@@ -62,7 +62,7 @@ const pageFunction = name => {
   return page.slice(start, page.indexOf('\n  }\n', start) + 4)
 }
 const selector = page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0]
-  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
+  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function lastSent(') ? ['lastSent'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
 const node = (tag, cls, text) => {
   const one = { tag, cls, text, children: [], attributes: {} }
   one.setAttribute = (name, value) => { one.attributes[name] = value }
