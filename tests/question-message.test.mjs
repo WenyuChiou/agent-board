@@ -148,16 +148,16 @@ test('#1579 a message whose POST replies never arrive still offers its answers a
 // #2265 (owner, 2026-12-05: "a stuck card can be sent to the stuck agent's own session"): a task with a blocked step
 // stands under Needs you instead of in its list, so its card takes the next instruction as the task's row does.
 const STUCK = '- [!] Install the tool — no access'
-const taskFile = (steps, state = 'waiting', agent = 'claude') => `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${agent}-session state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic install\n${steps}\n<!-- /auto session=abcdef01 -->\n`
-const taskModel = (steps, { messages = [], connections = [connection], mailboxes, isLan = false, allowsResume = false, state, agent } = {}) =>
-  serveModel(buildView(parseProgress(taskFile(steps, state, agent)), [], null, now, 0, {}, EN), [], EN, new Set(), isLan, { connections, messages, mailboxes }, allowsResume, group)
+const taskFile = (steps, state = 'waiting', agent = 'claude', resume = `${agent}-session`) => `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${resume} state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic install\n${steps}\n<!-- /auto session=abcdef01 -->\n`
+const taskModel = (steps, { messages = [], connections = [connection], mailboxes, isLan = false, allowsResume = false, state, agent, resume } = {}) =>
+  serveModel(buildView(parseProgress(taskFile(steps, state, agent, resume)), [], null, now, 0, {}, EN), [], EN, new Set(), isLan, { connections, messages, mailboxes }, allowsResume, group)
 const answering = answer => async () => ({ ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer })
 const openStuck = async (model, answer = { ok: true }) => {
   const page = await pageDom(servePage(EN, 'synthetic'), model, answering(answer))
   assert.equal(page.cards().length, 1)
   return page
 }
-const sendButton = (page, card) => page.buttons(card).find(one => one.textContent === EN.serveSend('Claude'))
+const sendButton = (page, card, name = 'Claude') => page.buttons(card).find(one => one.textContent === EN.serveSend(name))
 const timesIn = (text, part) => text.split(part).length - 1
 // The message a press on the page stored, as the board keeps it.
 const storedMessage = (id, text, status = 'queued') => {
@@ -263,9 +263,9 @@ const messageStore = () => {
   }
 }
 const labelled = (page, card, label) => page.buttons(card).filter(one => one.textContent === label)
-const sendWords = async (page, card, words) => {
+const sendWords = async (page, card, words, name) => {
   page.inputs(card)[0].value = words
-  sendButton(page, card).click()
+  sendButton(page, card, name).click()
   await page.flush()
   return page.requests.at(-1).body.id
 }
@@ -341,13 +341,18 @@ const later = () => {
 test('an old Send again pressed before the next draw repeats nothing once the card has sent something else (#2265)', async () => {
   for (const [steps, state] of BOXES) for (const isStored of [true, false]) {
     const store = messageStore(), draw = messages => taskModel(steps, { state, messages }), second = later()
-    const page = await pageDom(servePage(EN, 'synthetic'), draw([]), request => request.body.text === 'Second words' && !isStored ? second.held : answering({ ok: true })())
+    let messages
+    // The board stores the message and answers with its receipt, as it does for a real press.
+    const stores = ({ id, text }) => { messages = store.send(id, text); return { ok: true, note: EN.statusQueued(EN.statusWhenNow), receipt: messages.at(-1) } }
+    const page = await pageDom(servePage(EN, 'synthetic'), draw([]), request => request.body.text !== 'Second words' ? answering({ ok: true })() : isStored ? answering(stores(request.body))() : second.held)
     const card = () => page.cards()[0]
     const first = await sendWords(page, card(), 'First words')
     await page.redraw(draw(store.refuse(first, 'First words')))
     const [again] = labelled(page, card(), EN.serveRetry), [copyIt] = labelled(page, card(), EN.serveCopyMessage)
-    // The second message is stored, or still on its way, when the first one's button is pressed.
+    // The second message is stored, or still on its way, when the first one's button is pressed. The board has not been drawn
+    // with it: the card still holds the first one's status and buttons.
     const id = await sendWords(page, card(), 'Second words')
+    assert.equal(messages?.at(-1).id, isStored ? id : undefined)
     again.click()
     await page.flush()
     assert.deepEqual(page.requests.map(one => one.body.text), ['First words', 'Second words'], `${steps} ${isStored}`)
@@ -355,59 +360,64 @@ test('an old Send again pressed before the next draw repeats nothing once the ca
     copyIt.click()
     await page.flush()
     assert.deepEqual(page.copied, ['First words'])
-    if (!isStored) { second.answer({ ok: true }); await page.flush() }
+    if (!isStored) { second.answer(stores(page.requests.at(-1).body)); await page.flush() }
     // The second message counts as sent: its words have left the box, and the board has it once.
     assert.equal(page.inputs(card())[0].value, '', `${steps} ${isStored}`)
-    await page.redraw(draw(store.send(id, 'Second words')))
+    await page.redraw(draw(messages))
     assert.equal(timesIn(card().readText, EN.statusQueued(EN.statusWhenNow)), 1, card().readText)
   }
 })
 
 test('a reply the board ran itself that fails late gives back its own words, never those sent since (#2265)', async () => {
-  // While no session is connected the board runs the reply; the session it opens is connected when the next words go.
-  const connected = taskModel('- [~] Install the tool', { state: 'working' }), [section] = connected.groups, [row] = section.rows
-  const rowOf = change => ({ ...connected, groups: [{ ...section, rows: [{ ...row, ...change }] }] })
-  const running = rowOf({ send: 'send', line: 'reopen', delivery: undefined })
-  const failed = press => [{ at: 2, note: 'Synthetic failure', ok: false, key: row.key, press }]
-  const open = async (post, model = running) => {
-    const page = await pageDom(servePage(EN, 'synthetic'), model, post), card = () => page.cards()[0]
-    page.inputs(card())[0].value = 'First words'
-    labelled(page, card(), EN.serveSend(model === running ? 'Claude Code' : 'Claude'))[0].click()
-    await page.flush()
-    assert.deepEqual([page.requests[0].body.type, page.requests[0].body.text], [model === running ? 'send' : 'message', 'First words'])
-    return { page, card, press: page.requests[0].body.press, offers: () => [EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, card(), label).length) }
+  // The window of a Codex conversation is closed, so the board may run a reply to it from the task's row. That turn ends on a
+  // blocked step, and by then the conversation is open again: the next words go to it as a message, from the stuck card.
+  const id = '0f3b1c2d-1111-4222-8333-444455556666'
+  const codex = { id: 'c2', agent: 'codex', session: id, surface: SURFACE_IDS.codexDaemon, turn: 'session', scope: 'session', expires: now + 120_000 }
+  const drawn = (steps, state, connections) => taskModel(steps, { agent: 'codex', resume: `${id} dir=C%3A%5Csynthetic`, state, connections, allowsResume: true })
+  const closed = drawn('- [~] Install the tool', 'ended', []), connected = drawn(STUCK, 'waiting', [codex]), [{ key }] = closed.stopped
+  assert.deepEqual([closed.stopped, connected.groups[0].rows].map(rows => rows.map(one => [one.key, one.send])), [[[key, 'send']], [[key, 'connected']]])
+  const failed = press => [{ at: 2, note: 'Synthetic failure', ok: false, key, press }]
+  const open = async post => {
+    const page = await pageDom(servePage(EN, 'synthetic'), closed, post), card = () => page.cards()[0]
+    page.buttons(card())[0].click()
+    await sendWords(page, card(), 'First words', 'Codex')
+    const [{ body }] = page.requests
+    assert.deepEqual([page.requests.length, body.key, body.type, body.text], [1, key, 'send', 'First words'])
+    return { page, card, press: body.press, offers: () => [EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, card(), label).length) }
   }
   const copied = async ({ page, card }) => { labelled(page, card(), EN.serveCopyMessage)[0].click(); await page.flush(); return page.copied }
-  // Nothing was sent since: the words go again, once.
-  const alone = await open(answering({ ok: true }))
-  await alone.page.redraw({ ...running, replies: failed(alone.press) })
-  assert.deepEqual(alone.offers(), [1, 1])
-  labelled(alone.page, alone.card(), EN.serveRetry)[0].click()
-  await alone.page.flush()
-  assert.deepEqual(alone.page.requests.map(one => [one.body.type, one.body.text]), [['send', 'First words'], ['send', 'First words']])
-  // Other words went to the connected session before the run failed.
+  // Nothing was sent since: the page gives the words back, or sends them again once.
+  for (const isCopied of [true, false]) {
+    const alone = await open(answering({ ok: true }))
+    await alone.page.redraw({ ...closed, replies: failed(alone.press) })
+    assert.ok(alone.card().readText.includes('Synthetic failure'), alone.card().readText)
+    assert.deepEqual(alone.offers(), [1, 1])
+    if (isCopied) assert.deepEqual(await copied(alone), ['First words'])
+    else labelled(alone.page, alone.card(), EN.serveRetry)[0].click()
+    await alone.page.flush()
+    assert.deepEqual(alone.page.requests.map(one => [one.body.type, one.body.text]), Array(isCopied ? 1 : 2).fill(['send', 'First words']))
+  }
+  // Other words went to the connected conversation before the run failed.
   const since = await open(answering({ ok: true }))
   await since.page.redraw(connected)
-  await sendWords(since.page, since.card(), 'Second words')
+  await sendWords(since.page, since.card(), 'Second words', 'Codex')
   await since.page.redraw({ ...connected, replies: failed(since.press) })
   assert.ok(since.card().readText.includes('Synthetic failure'), since.card().readText)
   assert.deepEqual(since.offers(), [0, 1])
   assert.deepEqual(await copied(since), ['First words'])
-  // The same when the board refuses the first words only after the second went: a reply it would run itself, and a message
-  // whose task asks another question by then.
-  for (const [before, after] of [[running, connected], [rowOf({ question: 'Synthetic question 1?' }), rowOf({ question: 'Synthetic question 2?' })]]) {
-    const start = later(), refused = await open(request => request.body.text === 'First words' ? start.held : answering({ ok: true })(), before)
-    await refused.page.redraw(after)
-    await sendWords(refused.page, refused.card(), 'Second words')
-    start.answer({ ok: false, note: 'Synthetic refusal' })
-    await refused.page.flush()
-    assert.ok(refused.card().readText.includes('Synthetic refusal'), refused.card().readText)
-    assert.deepEqual(refused.offers(), [0, 1])
-    assert.deepEqual(await copied(refused), ['First words'])
-  }
+  // The same when the board refuses the first words, since the conversation is open again, only after the second went.
+  const start = later(), refused = await open(request => request.body.text === 'First words' ? start.held : answering({ ok: true })())
+  await refused.page.redraw(connected)
+  await sendWords(refused.page, refused.card(), 'Second words', 'Codex')
+  assert.deepEqual(refused.page.requests.map(one => [one.body.type, one.body.text]), [['send', 'First words'], ['message', 'Second words']])
+  start.answer({ ok: false, note: EN.boardLineChanged })
+  await refused.page.flush()
+  assert.ok(refused.card().readText.includes(EN.boardLineChanged), refused.card().readText)
+  assert.deepEqual(refused.offers(), [0, 1])
+  assert.deepEqual(await copied(refused), ['First words'])
   // A reply that another page sent: this page has no words of it.
   const other = await open(answering({ ok: true }))
-  await other.page.redraw({ ...running, replies: failed('press-of-another-page') })
+  await other.page.redraw({ ...closed, replies: failed('press-of-another-page') })
   assert.ok(other.card().readText.includes('Synthetic failure'), other.card().readText)
   assert.deepEqual(other.offers(), [0, 0])
 })
