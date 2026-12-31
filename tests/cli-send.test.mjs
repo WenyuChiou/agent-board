@@ -1507,3 +1507,104 @@ test("terminal board and --chat show Unsure once after an accepted message's rec
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 })
+
+// An AI's message to a Claude Code session, with the plugin's own receiver and the real message hub (#2910).
+const agentMessages = async run => {
+  const { createReceiver } = await import('../hooks/receiver.ts')
+  const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+  const root = tempRoot('ab-agent-claude-')
+  const hub = createMessaging(join(root, 'messages'), false, { routes: RECEIVER_ROUTES, stateOfSession: () => 'idle' })
+  const box = { at: Date.parse('2026-12-31T12:00:00Z'), isBusy: false, submitted: [], kept: undefined }
+  const load = () => createReceiver({
+    session: async () => 'c2910001',
+    address: async () => ({ origin: 'http://127.0.0.1:1', token: 'synthetic' }),
+    call: async (_, action, body) => {
+      try { return { status: 200, json: hub.act(action, body, box.at) } } catch (error) { return { status: 409, json: { error: error.message } } }
+    },
+    isBusy: () => box.isBusy,
+    now: async () => box.at,
+    submit: async text => { box.submitted.push(text); return {} },
+    load: async () => box.kept,
+    save: async state => { box.kept = state },
+  })
+  let receiver = load()
+  const kit = {
+    box,
+    reload: () => { receiver = load() },
+    send: (id, text) => hub.act('peer-send', { agent: 'claude', session: 'c2910001', text, id, from: 'codex:c2910002', crossProject: true }, box.at).status,
+    // Every two seconds, as the plugin does.
+    tick: async ms => { for (const end = box.at + ms; ;) { box.at = Math.min(end, box.at + 2_000); await receiver.tick(); if (box.at === end) return } },
+    of: id => { const { status, error } = hub.snapshot(box.at).messages.find(one => one.id === id); return [status, error ?? ''] },
+    // The turn Claude Code starts with the words it was handed, and how it ends.
+    turn: async (text, answer, isAborted = false) => {
+      box.isBusy = true
+      const isDelivery = await receiver.turnStarted(text, 't1')
+      box.isBusy = false
+      return [isDelivery, (await receiver.turnEnded('t1', answer, isAborted)).isDelivery]
+    },
+  }
+  try { await kit.tick(0); await run(kit) } finally { hub.close(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) }
+}
+const ackIn = text => /ACK [0-9a-f]{6}\b/.exec(text)[0]
+const givenOnce = async (kit, words) => {
+  assert.equal(kit.send('AB-2910-1', words), 'queued')
+  await kit.tick(2_000)
+  assert.equal(kit.box.submitted.length, 1)
+  return kit.box.submitted[0]
+}
+
+test('a message of another AI that Claude answers with its ACK line reads as answered, and the next one is taken (#2910)', () => agentMessages(async kit => {
+  const text = await givenOnce(kit, 'Is the build green?')
+  assert.deepEqual(await kit.turn(text, `${ackIn(text)}\nIt is green.`), [true, true])
+  assert.deepEqual(kit.of('AB-2910-1'), ['acknowledged', ''])
+  assert.equal(kit.send('AB-2910-2', 'And the docs?'), 'queued')
+  await kit.tick(40_000)
+  assert.deepEqual(kit.of('AB-2910-1'), ['acknowledged', ''])
+  assert.equal(kit.box.submitted.length, 2)
+}))
+
+test('a message of another AI whose turn begins after the board gave up waiting for it is still answered by its ACK line (#2910)', () => agentMessages(async kit => {
+  const text = await givenOnce(kit, 'Is the build green?')
+  await kit.tick(30_000)
+  assert.deepEqual(kit.of('AB-2910-1'), ['uncertain', 'DELIVERY_UNCERTAIN'])
+  assert.deepEqual(await kit.turn(text, `${ackIn(text)}\nIt is green.`), [true, true])
+  assert.deepEqual(kit.of('AB-2910-1'), ['acknowledged', ''])
+}))
+
+for (const [how, answer, isAborted, error] of [['without the ACK line', 'It is green.', false, 'ACK_MISSING'], ['until the person stops its turn', 'It is', true, 'TURN_ABORTED']]) {
+  test(`a message of another AI that Claude answers ${how} says so when the turn ends, and the next one is taken (#2910)`, () => agentMessages(async kit => {
+    const text = await givenOnce(kit, 'Is the build green?')
+    assert.deepEqual(await kit.turn(text, answer, isAborted), [true, true])
+    assert.deepEqual(kit.of('AB-2910-1'), ['uncertain', error])
+    assert.equal(kit.send('AB-2910-2', 'And the docs?'), 'queued')
+    await kit.tick(20_000)
+    assert.deepEqual(kit.box.submitted.map(one => one.includes('And the docs?')), [false, true])
+  }))
+}
+
+for (const [which, wait, status] of [['waits for its turn', 0, ['accepted', '']], ['the board gave up waiting for', 30_000, ['uncertain', 'DELIVERY_UNCERTAIN']]]) {
+  test(`a typed turn that quotes a marker line or the ACK line, its own too, is not taken for the message of another AI that ${which} (#2910)`, () => agentMessages(async kit => {
+    const text = await givenOnce(kit, 'Is the build green?')
+    await kit.tick(wait)
+    const own = /<<<AB-[0-9a-f]{32}/.exec(text)[0]
+    // The hub draws both numbers at random: once in 16 million times the marker's begins with the ACK's, and then it does count.
+    const nonce = ackIn(text).slice(4)
+    const other = nonce.startsWith('0') ? '1a1b2c' : '0a1b2c'
+    const isPlain = !own.startsWith(`<<<AB-${nonce}`)
+    const quoted = [`What does ${own} mean?`, `What does this line mean?\n${own}`, `Why ${ackIn(text)}?\n${own}`].filter(() => isPlain)
+    for (const typed of [`What does this mean?\n<<<AB-${other}\nhello\nAB-${other}>>>`, `Why did it say ${ackIn(text)}?`, ...quoted]) {
+      assert.deepEqual(await kit.turn(typed, 'A marker.'), [false, false])
+      assert.deepEqual(kit.of('AB-2910-1'), status)
+    }
+    assert.deepEqual(await kit.turn(text, `${ackIn(text)}\nIt is green.`), [true, true])
+    assert.deepEqual(kit.of('AB-2910-1'), ['acknowledged', ''])
+  }))
+}
+
+test('a message of another AI whose turn begins after the plugin was loaded again is answered by its ACK line (#2910)', () => agentMessages(async kit => {
+  const text = await givenOnce(kit, 'Is the build green?')
+  kit.reload()
+  assert.deepEqual(await kit.turn(text, `${ackIn(text)}\nIt is green.`), [true, true])
+  await kit.tick(2_000)
+  assert.deepEqual(kit.of('AB-2910-1'), ['acknowledged', ''])
+}))
