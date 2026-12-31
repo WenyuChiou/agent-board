@@ -201,12 +201,12 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     if ((await state()).pending?.id !== pending.id) return
     await set({ pending: { ...pending, phase: 'submitted', submittedAt } })
     // The session ended, or another one took this window, during the receipt or that save: the message stays out of the next one.
-    const session = await deps.session()
+    const session = await deps.session().catch(() => null)
     const after = await state()
-    if (after.pending?.id !== pending.id || after.session !== session) return
+    if (after.pending?.id !== pending.id || session !== null && after.session !== session) return
     // A turn that started during the receipt or the save runs first: the message stays claimed, and the board takes the accepted
-    // receipt again once the turn has ended (#2667).
-    if (deps.isBusy()) return set({ pending })
+    // receipt again once the turn has ended (#2667). So does one whose session could not be asked just now.
+    if (session === null || deps.isBusy()) return set({ pending })
     isSubmitting = true
     deps.submit(pending.prompt).then(async entered => {
       isSubmitting = false

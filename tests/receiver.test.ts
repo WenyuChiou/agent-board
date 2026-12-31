@@ -31,9 +31,15 @@ const world = () => {
     engine: (): Promise<{ drop?: string }> => Promise.resolve({}),
     onReceipt: null as null | (() => Promise<void>),
     onLoad: null as null | (() => Promise<void>),
+    onSession: null as null | (() => Promise<void>),
+    // Runs once, while the message is being saved as handed over.
+    onHandOver: null as null | (() => Promise<void>),
   }
   const receiver = () => createReceiver({
-    session: async () => box.session,
+    session: async () => {
+      if (box.onSession !== null) { const run = box.onSession; box.onSession = null; await run() }
+      return box.session
+    },
     address: async () => (box.hasAddress ? { origin: 'http://127.0.0.1:1', token: 't' } : null),
     call: async (_, action, body) => {
       sent.push({ action, body })
@@ -54,7 +60,10 @@ const world = () => {
       if (box.onLoad !== null) { const run = box.onLoad; box.onLoad = null; await run() }
       return kept
     },
-    save: async state => { box.kept = state },
+    save: async state => {
+      box.kept = state
+      if (box.onHandOver !== null && state.pending?.phase === 'submitted') { const run = box.onHandOver; box.onHandOver = null; await run() }
+    },
   })
   return { sent, submitted, get: () => box, receiver }
 }
@@ -1027,6 +1036,20 @@ test('a message that waits for the turn to end never reaches another session (#2
     expect(box.kept?.pending).toBeNull()
   }
 
+  // Another session takes the window during that save, and nothing says goodbye for the first one.
+  const s9 = world()
+  s9.get().queue.push(MESSAGE)
+  s9.get().onHandOver = async () => { s9.get().session = '22222222-2222-3333-4444-555555555555' }
+  const r9 = s9.receiver()
+  await r9.tick()
+  await settle()
+  expect(s9.get().kept?.pending?.phase).toBe('submitted')
+  expect(s9.submitted).toHaveLength(0)
+  await r9.tick()
+  await settle()
+  expect(s9.submitted).toHaveLength(0)
+  expect(s9.get().kept?.pending).toBeNull()
+
   // Another session takes the window while the second accepted receipt is under way, before the goodbye of the first one is through.
   const s8 = world()
   s8.get().queue.push(MESSAGE)
@@ -1082,6 +1105,21 @@ test('a message that waits for the turn to end is handed over once after a refus
   await r6.tick()
   await settle()
   expect(s6.submitted).toHaveLength(1)
+})
+
+test('a message whose session cannot be asked at the hand-over is kept and handed over once (#2667)', async () => {
+  const w = world()
+  w.get().queue.push(MESSAGE)
+  w.get().onHandOver = async () => { w.get().onSession = async () => { throw new Error('unavailable') } }
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  expect(w.submitted).toHaveLength(0)
+  expect(w.get().kept?.pending?.phase).toBe('claimed')
+  await r.tick()
+  await r.tick()
+  await settle()
+  expect(w.submitted).toHaveLength(1)
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {

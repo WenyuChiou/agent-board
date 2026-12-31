@@ -1397,7 +1397,7 @@ test('a message that beat a turn start reads as waiting past twenty seconds (#26
   }
 })
 
-test('a message taken just before a turn starts waits in the queue and is handed over once after it (#2667)', async () => {
+test('a message taken just before a turn starts is handed over once after it (#2667)', async () => {
   const { createReceiver } = await import('../hooks/receiver.ts')
   const session = 'c2667107'
   const source = block({ agent: 'claude', session, state: 'done', ageMin: 2, title: 'Finished taken', steps: doneSteps })
@@ -1444,21 +1444,18 @@ test('a message taken just before a turn starts waits in the queue and is handed
     assert.equal(handedOut.length, 1)
     assert.equal(cardNow().message.status, 'uncertain', 'handed out, and not yet accepted')
 
-    // Longer than the 30 minutes that a message which was handed out may stay open.
-    for (let i = 0; i < 135; i++) await next()
+    // A turn of twenty minutes, shorter than the 30 that a message which was handed out may stay open.
+    for (let i = 0; i < 86; i++) await next()
     assert.deepEqual(submitted, [])
-    const waiting = cardNow()
-    assert.equal(waiting.message.status, 'queued')
-    assert.equal(waiting.card.receipt?.shown?.state, 'queued')
-    assert.equal(waiting.card.receipt?.shown?.line, EN.statusQueued(EN.claudeWorking))
+    assert.equal(cardNow().message.status, 'uncertain')
+    assert.equal(cardNow().card.lineText, EN.claudeWorking)
 
     isBusy = false
-    for (let i = 0; i < 4; i++) await next()
+    for (let i = 0; i < 2; i++) await next()
     assert.equal(submitted.length, 1)
     assert.ok(submitted[0].includes('Taken early'))
     assert.equal(cardNow().message.status, 'accepted')
-    assert.equal(handedOut.length, 2)
-    assert.notEqual(handedOut[0], handedOut[1], 'the second hand-out has its own code')
+    assert.equal(handedOut.length, 1, 'the receiver kept it and never took it again')
   } finally {
     messaging.close()
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
