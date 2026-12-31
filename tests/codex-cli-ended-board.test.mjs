@@ -153,7 +153,7 @@ test('codex-cli-ended: a clean board stop keeps an answer waiting on the resume 
       port: 0, messagesDirectory: messages, routes: ROUTES, s: EN, ping: {}, addressFile: join(messages, 'address.json'),
       view: () => world.view(), pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0, open: async () => true, journal: () => undefined,
-      codex: { threads: () => [], executable: file, unloadMs: 400, tickMs: 200, clients: async () => [], appSessions: () => [], cliSessions: withEnded => lists.cli(withEnded) },
+      codex: { threads: () => [], executable: file, unloadMs: 400, resumeTickMs: 200, clients: async () => [], appSessions: () => [], cliSessions: withEnded => lists.cli(withEnded) },
       onReady: url => { resolve(url); return true }, onListenError: reject, onStop: () => stopped(),
     }))
     const url = new URL(address)
