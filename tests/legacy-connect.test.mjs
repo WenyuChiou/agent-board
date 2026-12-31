@@ -112,6 +112,8 @@ const setupEnv = home => ({
   ...codexHomes(join(home, '.codex')), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
   XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
   OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
+  // Else a removal on Linux also takes the empty message folders of other tests out of the shared one (#2904).
+  XDG_RUNTIME_DIR: '',
 })
 
 // Keep setup and the probe in separate processes, outside the source checkout, as the

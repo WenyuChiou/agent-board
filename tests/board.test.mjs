@@ -14962,19 +14962,24 @@ test('a sent message shows sending, then the reply or a failure with Send again'
   pressWalk(failure).find(node => node.textContent === EN.serveRetry).click()
   await refused.settle()
   assert.deepEqual(refused.requests.map(request => request.body.text), ['No', 'No'])
-  // And a reply that arrives as a rejected receipt waits for the person again, with the same two buttons.
+  // And a message that arrives as a rejected receipt waits for the person again, with the same two buttons.
+  const connected = { ...model, asks: [{ ...model.asks[0], send: 'connected', delivery: { id: 'c1', turn: 'synthetic-turn', agent: 'codex' } }] }
+  const delivered = await pageDom(html, connected, { post: async () => ({ ok: true, json: async () => ({ ok: true, note: 'Synthetic queued' }) }) })
+  selectAnswer(card(delivered), 'No').click()
+  await delivered.settle()
+  const { id } = delivered.requests[0].body
   const rejected = redesignModel()
   // The server says whether a receipt failed (isFailed, hooks/receipt-view.ts, #2150); the page draws Send again by it.
-  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
-  await refused.redraw(rejected)
-  const line = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
+  rejected.asks = [{ ...connected.asks[0], receipt: { id, status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
+  await delivered.redraw(rejected)
+  const line = descendants(card(delivered)).find(node => node.className === 'receipt t-alert')
   assert.equal(line.textContent, EN.statusNotDelivered(EN.statusWhyRefused))
   assert.deepEqual(descendants(line.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
   // A message whose turn ended uncertain failed too, as the server's receipt says: the same two buttons (#2150).
   const ended = redesignModel()
-  ended.asks = [{ ...model.asks[0], receipt: { id: 'm3', status: 'uncertain', error: 'TURN_ABORTED', reply: '', isFailed: true, shown: { state: 'unsure', line: EN.statusUnsure(EN.statusWhyTurnStopped), tone: 'alert' } } }]
-  await refused.redraw(ended)
-  const endedLine = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
+  ended.asks = [{ ...connected.asks[0], receipt: { id, status: 'uncertain', error: 'TURN_ABORTED', reply: '', isFailed: true, shown: { state: 'unsure', line: EN.statusUnsure(EN.statusWhyTurnStopped), tone: 'alert' } } }]
+  await delivered.redraw(ended)
+  const endedLine = descendants(card(delivered)).find(node => node.className === 'receipt t-alert')
   assert.equal(endedLine.textContent, EN.statusUnsure(EN.statusWhyTurnStopped))
   assert.deepEqual(descendants(endedLine.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
 })
@@ -15725,6 +15730,28 @@ test('a report that gives the open row a new title keeps it open, with the words
   } finally { await first.board.close(); await second.board.close() }
 })
 
+test('a stuck card has its message box once at each width, and the words typed in it stay when the board is drawn again (#2265)', async () => {
+  const stuck = minutes => groupedBlock('49950001', 'gemini', 'waiting', 'beta-demo', 'Sample stuck task', ['- [!] The sample file is missing'], minutes)
+  const first = await groupedPage(stuck(3)), second = await groupedPage(stuck(4))
+  try {
+    for (const width of [500, 1000, 1600]) {
+      const dom = await pageDom(first.html, first.model, { width })
+      const boxes = () => ['needs', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).filter(node => node.tag === 'textarea')
+      const inPanel = () => pressWalk(dom.node('detail-rail')).filter(node => node.tag === 'textarea').length
+      pressWalk(dom.node('needs')).find(node => node.className?.includes('q-toggle')).click()
+      await dom.flush()
+      assert.deepEqual([boxes().filter(isPageVisible).length, inPanel()], [1, width === 1000 ? 0 : 1], `${width}`)
+      const box = boxes().find(isPageVisible)
+      box.value = 'half typed'
+      box.events.input()
+      box.focus()
+      await dom.redraw(second.model)
+      assert.deepEqual(boxes().filter(isPageVisible).map(node => node.value), ['half typed'], `${width}`)
+      assert.equal(dom.active(), boxes().find(isPageVisible), `${width}: the next letter goes into the same words`)
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
 test('a question on a task that gets a new title keeps the answer half typed under it, and the box keeps the keyboard (#2759)', async () => {
   const renamed = groupedBlock('49940001', 'gemini', 'waiting', 'beta-demo', 'Zzz renamed question', ['- [?] Ship sample 1?'], 0)
   const { board, model, html } = await groupedPage([asking(1, 3), asking(2, 4)].join('\n'))
@@ -15931,7 +15958,7 @@ test('an open row and its half-typed words stay when the board shows the other o
 
 test('a message that failed for one of two tasks with one title never offers the words sent to the other (#1418)', async () => {
   const both = await twinRows(0, 1)
-  const receipt = { id: 'synthetic-message', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } }
+  const failed = { status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } }
   const connected = (model, more) => ({ ...model, groups: model.groups.map(group => ({ ...group, rows: group.rows.map(row => ({ ...row, send: 'connected', delivery: { id: `connection-${row.session}`, turn: 'synthetic-turn', agent: 'gemini' }, ...more })) })) })
   for (const left of [0, 1]) {
     const only = await twinRows(left)
@@ -15944,9 +15971,11 @@ test('a message that failed for one of two tasks with one title never offers the
     box.events.input()
     pressWalk(rowWithKey(dom, sent)).find(node => node.tag === 'button' && node.className === 'primary').click()
     await dom.settle()
+    const receipt = { id: dom.requests[0].body.id, ...failed }
     await dom.redraw(connected(both.model, { receipt }))
     assert.deepEqual(offers(sent), [EN.serveRetry, EN.serveCopyMessage], 'the one it was sent to offers its own words')
-    await dom.redraw(connected(only.model, { receipt }))
+    // The other task's own message failed too.
+    await dom.redraw(connected(only.model, { receipt: { ...receipt, id: 'synthetic-message' } }))
     const key = only.keyOf(left)
     if (!hasOpenClass(rowWithKey(dom, key))) rowWithKey(dom, key).querySelectorAll('button')[0].click()
     assert.ok(pressWalk(rowWithKey(dom, key)).some(node => node.textContent === receipt.shown.line), 'the other shows that its message failed')
@@ -19970,7 +19999,8 @@ test('an opened card says its task and why it is stuck as written, and so does a
     const page = await pageDom(html, stuck, { width: 1000 })
     const card = page.node('needs').querySelectorAll('[data-ref-key]')[0]
     assert.equal(questionOf(card).textContent, 'Write the exports')
-    assert.deepEqual(lines(card, 'note'), [words])
+    // The line under it says how a message reaches this session (#2265).
+    assert.equal(lines(card, 'note')[0], words)
   } finally { await board.close() }
 })
 

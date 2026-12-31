@@ -274,7 +274,7 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
   // Settings starts closed, and says whether this page is the one on the network.
   const panel = source.match(/<div id="settings"[^>]*data-lan="(true|false)"[^>]*>/)
   if (panel) { get('settings').setAttribute('data-lan', panel[1]); get('settings').hidden = true }
-  let model = first, scheduled, pollMs, passed = 0
+  let model = first, scheduled, pollMs, passed = 0, boardHold = null
   // The page's clock: the computer's, and ahead of it by what away() let pass.
   class PageDate extends Date {
     constructor(...at) { super(...(at.length ? at : [Date.now() + passed])) }
@@ -329,8 +329,9 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     },
     clearInterval: every => { intervals.delete(every) },
     fetch: async (target, options) => {
-      // The board answers with the approvals beside the model, so a test hands them in with it.
-      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }) }) }
+      // The board answers with the approvals, and with the replies it ran itself, beside the model: a test hands them in with it.
+      if (target.startsWith('/api/board')) await boardHold
+      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }), ...(model?.replies && { replies: model.replies }) }) }
       const request = { path: target, body: options.body === undefined ? undefined : JSON.parse(options.body) }
       requests.push(request)
       const promise = post(request)
@@ -372,6 +373,17 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
       model = next
       scheduled()
       await flush()
+    },
+    // The board's next answers are on their way, as after every press, until the test lets them in with what they say.
+    holdBoard: () => {
+      let release
+      boardHold = new Promise(resolve => { release = resolve })
+      return async next => {
+        model = next
+        boardHold = null
+        release()
+        await flush()
+      }
     },
     // The page's clock goes on, and each of its intervals runs once; how often each of them comes back.
     tick: ms => {
