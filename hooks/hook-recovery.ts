@@ -1,3 +1,5 @@
+import { LOCK_RUN_ENV } from './lock-state.ts'
+
 // A queued lifecycle event needs one bounded follow-up even when no new prompt arrives.
 // Generate this inside the existing worker so setup adds no service or receiving transport.
 export const hookRecoverySource = (home: string, script: string, dataRoot?: string): string => String.raw`
@@ -173,9 +175,11 @@ const recoverPending = () => {
       // deadline, not a time counted from this spawn: on a loaded computer the start alone can take longer
       // than that, and the pass then timed out before it read the queue (#626).
       const owned = token === undefined ? [] : ['--recovery-owner-token', token, '--recovery-previous-token', previous, '--recovery-owner-pid', String(process.pid), '--recovery-owner-created', String(created)]
+      const lockRun = newToken()
       const result = spawnSync(process.execPath, [${JSON.stringify(script)}, '--recover-hooks', '--home', ${JSON.stringify(home)}, '--data-dir', recoveryRoot, '--progress-file', recoveryProgress, '--hook-deadline', String(deadline - 200), ...owned], {
-        input: '', encoding: 'utf8', windowsHide: true, timeout: available, killSignal: 'SIGKILL', maxBuffer: 65536,
+        input: '', encoding: 'utf8', windowsHide: true, env: { ...process.env, ${LOCK_RUN_ENV}: lockRun }, timeout: available, killSignal: 'SIGKILL', maxBuffer: 65536,
       })
+      noteStopped(result, lockRun)
       let outcome
       try { if (!result.error && result.status === 0 && !result.signal) outcome = JSON.parse(result.stdout) } catch {}
       if (outcome?.recoveryVersion !== 1 || !Number.isSafeInteger(outcome.processed) || outcome.processed < 0 || !Number.isSafeInteger(outcome.pending) || outcome.pending < 0) throw Error('RECOVERY_FAILED')

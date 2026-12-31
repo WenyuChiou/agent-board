@@ -4,7 +4,7 @@ import { closeSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFil
 import type { Stats } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { isLockPid, isOwnerRecord, LOCAL_LOCK_STALE_MS, lockRecordOf } from '../hooks/lock-state.ts'
+import { isLockPid, isLockRun, isOwnerRecord, LOCAL_LOCK_STALE_MS, lockRecordOf, LOCK_RUN_ENV, stoppedLockOf } from '../hooks/lock-state.ts'
 import type { OwnerRecord } from '../hooks/lock-state.ts'
 
 type Claim = { fd: number | null; text: string; device: number; inode: number }
@@ -54,7 +54,12 @@ const hasRecord = (file: string, text: string): boolean => {
   try { return readFileSync(file, 'utf8') === text } catch { return false }
 }
 
-const newRecord = (): string => JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex') })
+// The word of the hook that started this program (noteStoppedLock in hooks/lock-state.ts). Taken out of the environment as this
+// file loads, so no program started from here writes it into a lock of its own.
+const run = process.env[LOCK_RUN_ENV]
+delete process.env[LOCK_RUN_ENV]
+
+const newRecord = (): string => JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: randomBytes(16).toString('hex'), ...(isLockRun(run) ? { run } : {}) })
 
 // The record is written to a file of its own, and a hard link then gives that file the lock's name, which fails when the
 // name is taken. So a program killed at any point leaves no lock or one that names it, and never the empty file that names
@@ -395,7 +400,28 @@ const clearAbandonedGate = (gate: string, staleMs: number, earlier: unknown): un
 // Returned: what kept an abandoned gate in the way (clearAbandonedGate), if anything failed there.
 const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, { reclaimGone = false, proof }: Bounds, earlier: unknown): unknown => {
   const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
+  // The empty file that a hook leaves beside this very lock once it has seen the lock's program end (noteStoppedLock): the lock's age
+  // does not matter then, nor what its number means here. Only a lock with a run word can have one. An entry of that name that is
+  // not an empty file is not the hook's: it frees nothing, and it stays.
+  const noteOf = (text: string): string | undefined => {
+    const record = lockRecordOf(text)
+    if (!isOwnerRecord(record) || !isLockRun((record as OwnerRecord).run)) return undefined
+    const note = stoppedLockOf(file, record.token)
+    try {
+      const entry = lstatSync(note)
+      return entry.isFile() && entry.size === 0 ? note : undefined
+    } catch { return undefined }
+  }
+  // Without a note a young lock is simply busy, so one that cannot be read is too.
+  const textOf = (stat: Stats): string | undefined => {
+    try { return readFileSync(file, 'utf8') } catch (error) {
+      if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error) || isYoung(stat) && !reclaimGone) return undefined
+      throw error
+    }
+  }
   const isTakeable = (stat: Stats, text: string, timeout: number): boolean => {
+    if (proof === undefined && noteOf(text) !== undefined) return true
+    if (isYoung(stat) && !reclaimGone) return false
     if (isYoung(stat) || proof !== undefined) return isGoneOwner(text) || !isYoung(stat) && proof === 'gone-or-unread' && isUnreadGone(text)
     return isDeadOwner(text, stat.mtimeMs, staleMs, startedCache, timeout)
   }
@@ -406,13 +432,9 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
     if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
     throw error
   }
-  if (!observed.isFile() || isYoung(observed) && !reclaimGone) return
-  let observedText: string
-  try { observedText = readFileSync(file, 'utf8') } catch (error) {
-    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-    throw error
-  }
-  if (!isTakeable(observed, observedText, timeoutMs)) return
+  if (!observed.isFile()) return
+  const observedText = textOf(observed)
+  if (observedText === undefined || !isTakeable(observed, observedText, timeoutMs)) return
   // A single recovery owner rereads the lock after taking this gate. A reclaimer
   // that waited for another must never act on its earlier observation.
   const gate = `${file}.recover`
@@ -428,16 +450,14 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
       if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
       throw error
     }
-    if (!current.isFile() || isYoung(current) && !reclaimGone) return
-    let text: string
-    try { text = readFileSync(file, 'utf8') } catch (error) {
-      if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
-      throw error
-    }
-    if (!isTakeable(current, text, 0)) return
+    if (!current.isFile()) return
+    const text = textOf(current)
+    if (text === undefined || !isTakeable(current, text, 0)) return
     // Every cooperating reclaimer holds the gate; a dead owner cannot resume its
     // release. Ordinary acquisition cannot replace the still-existing lock.
     unlinkIfUnchanged(file, current, text)
+    const note = noteOf(text)
+    if (note !== undefined) try { unlinkSync(note) } catch {}
   } finally {
     release(gate, owner)
   }

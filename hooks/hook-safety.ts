@@ -1,4 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
+import { LOCK_RUN_ENV, noteStoppedLock } from './lock-state.ts'
 import { EN } from './strings-en.ts'
 import { PENDING_LIMIT, queuedNames } from './pending-queue.ts'
 import { redactionKit } from './redact.ts'
@@ -271,6 +272,15 @@ const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if 
 ${hookRecoverySource(home, script, dataRoot)}
 // The queue's count, shared with the board script (hooks/pending-queue.ts, #2622).
 const queuedNames = ${queuedNames}
+// Says that the board script this program started has ended, when it may have left the board's lock behind (hooks/lock-state.ts,
+// #2882). lockRun is the word this program gave that script.
+const noteStoppedLock = ${noteStoppedLock}
+const noteStopped = (result, lockRun) => {
+  if (result.pid > 0 && result.status !== 0 && typeof recoveryProgress === 'string' && recoveryProgress !== '') noteStoppedLock(fs, path.resolve(recoveryProgress) + '.agent-board-lock', { pid: result.pid, run: lockRun })
+}
+// Set once the board script has run, and used once: as soon as the event is saved, before a recovery starts that needs the lock,
+// and at the latest when this worker ends.
+let endRun
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
@@ -434,6 +444,7 @@ const run = async () => {
       const pending = path.join(${dataRoot === undefined ? `path.dirname(${JSON.stringify(script)})` : JSON.stringify(dataRoot)}, 'pending')
       fs.mkdirSync(pending, { recursive: true, mode: 0o700 })
       if (queueId !== undefined && fs.existsSync(path.join(pending, String(started).padStart(15, '0') + '-' + queueId + '.json'))) {
+        endRun?.()
         requestRecovery()
         if (failure) hookError(failure)
         return fail('REPORTER_QUEUED')
@@ -475,6 +486,7 @@ const run = async () => {
       fs.writeFileSync(temporary, JSON.stringify({ version: 1, kind: 'raw', at: started, now, argv: reporterArgs, env, payload: kept }), { flag: 'wx', mode: 0o600 })
       fs.renameSync(temporary, file)
       temporary = undefined
+      endRun?.()
       requestRecovery()
       if (failure) hookError(failure)
       return fail('REPORTER_QUEUED')
@@ -500,10 +512,13 @@ const run = async () => {
   delete childEnv.${HOOK_ACCEPTS_ENV}
   if (!isReport && !isPlan) childEnv.${HOOK_ACCEPTS_ENV} = '1'
   if ((agent === 'opencode' || agent === 'grok' || agent === 'antigravity') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
+  const lockRun = newToken()
+  childEnv.${LOCK_RUN_ENV} = lockRun
   const result = spawnSync(process.execPath, [${JSON.stringify(script)}, ...childArgs], {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
+  endRun = () => { endRun = undefined; noteStopped(result, lockRun) }
   // Grok's Stop hold says on stderr why it took nothing, or what it could not save: keep those fixed codes in the hook log (#1404).
   const isGrokHold = agent === 'grok' && isWait
   if (isGrokHold) for (const code of [...new Set((result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CODE + ' ')})).map(line => line.slice(${HOOK_CODE.length + 1}).trim()).filter(code => ${JSON.stringify(GROK_HOLD_CODES)}.includes(code)))].slice(0, 3)) hookError(code)
@@ -534,6 +549,7 @@ const run = async () => {
     delete env.${HOOK_ACCEPTS_ENV}
     delete env.AGENT_BOARD_HOOK_QUEUE_ID
     delete env.AGENT_BOARD_TURN_MARK
+    delete env.${LOCK_RUN_ENV}
     const accepted = spawnSync(process.execPath, [${JSON.stringify(script)}, '--mailbox', 'accept', '--agent', agent, '--session', claim.session, '--id', claim.id, '--nonce', claim.nonce, ...passed('--progress-file'), ...passed('--data-dir'), '--hook-deadline', String(deadline), '--home', ${JSON.stringify(home)}], {
       encoding: 'utf8', windowsHide: true, env, timeout: left, killSignal: 'SIGKILL', maxBuffer: 65536,
     })
@@ -585,6 +601,9 @@ const run = async () => {
 if (args.includes('--recover-pending')) recoverPending()
 else {
   await run().catch(() => fail('REPORTER_FAILED'))
+  // For a run whose event was not saved. Never earlier than the save: until then the lock keeps every other hook from writing a later
+  // event first, or from emptying the queue while this one still looks there for its own event (#2882).
+  endRun?.()
   // Last: nothing of this Stop is left to do, however the run above ended. A worker the host stops first writes none.
   endTurn?.()
 }

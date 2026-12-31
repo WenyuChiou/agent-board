@@ -271,6 +271,9 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     get(id).textContent = visibleHtml(found[2])
     for (const attr of ['data-local', 'data-static']) if (found[1].includes(attr)) get(id).setAttribute(attr, '')
   }
+  // Settings starts closed, and says whether this page is the one on the network.
+  const panel = source.match(/<div id="settings"[^>]*data-lan="(true|false)"[^>]*>/)
+  if (panel) { get('settings').setAttribute('data-lan', panel[1]); get('settings').hidden = true }
   let model = first, scheduled, pollMs, passed = 0
   // The page's clock: the computer's, and ahead of it by what away() let pass.
   class PageDate extends Date {
@@ -278,7 +281,7 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     static now() { return Date.now() + passed }
   }
   const requests = [], copied = []
-  const pending = [], waiting = []
+  const pending = [], waiting = [], intervals = new Set()
   const script =[...source.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]).find(code => code.includes('(function ()'))
   const navigator = {}
   const setClipboard = available => { navigator.clipboard = available ? { writeText: async text => { copied.push(text) } } : undefined }
@@ -319,6 +322,12 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     },
     // A wait the page clears is no longer due.
     clearTimeout: wait => { const at = waiting.indexOf(wait); if (at !== -1) waiting.splice(at, 1) },
+    setInterval: (callback, ms) => {
+      const every = { ms, run: callback }
+      intervals.add(every)
+      return every
+    },
+    clearInterval: every => { intervals.delete(every) },
     fetch: async (target, options) => {
       // The board answers with the approvals beside the model, so a test hands them in with it.
       if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }) }) }
@@ -363,6 +372,12 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
       model = next
       scheduled()
       await flush()
+    },
+    // The page's clock goes on, and each of its intervals runs once; how often each of them comes back.
+    tick: ms => {
+      passed += ms
+      for (const every of [...intervals]) every.run()
+      return [...intervals].map(every => every.ms)
     },
     // The person leaves the tab, comes back after some minutes, and the next answer is in.
     away: async (minutes, next) => {

@@ -1229,7 +1229,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {} } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, agents = [], routes = [], edit = () => {}, approvals = {}, post, isLan = false } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1237,7 +1237,7 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
     `### ${title}`, ...steps, `<!-- /auto session=${id} -->`,
   ].join('\n')
   const md = ['## weather-model',
-    ...Array.from({ length: questions }, (_, i) => block((0xaa11bb22 + i).toString(16), 'codex', 'waiting', 7 + i, `Compare model errors ${i}`, ['- [x] Load', '- [?] Choose model?'])),
+    ...Array.from({ length: questions }, (_, i) => block((0xaa11bb22 + i).toString(16), agents[i] ?? 'codex', 'waiting', 7 + i, `Compare model errors ${i}`, ['- [x] Load', '- [?] Choose model?'])),
     ...Array.from({ length: working }, (_, i) => block((0xbb11bb22 + i).toString(16), 'claude', 'working', 1 + i, `Tune the loader ${i}`, ['- [x] Read', '- [~] Measure'])),
     block('cc11bb22', 'codex', 'waiting', 200, 'Idle plan', ['- [x] Read', '- [ ] Write']),
     block('dd11bb22', 'gemini', 'ended', 400, 'Stopped plan', ['- [x] Read', '- [ ] Write']),
@@ -1248,9 +1248,9 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
   const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
   routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
   edit(model)
-  const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
-  const html = servePage(s, 'n')
-  return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
+  const waiting = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false, ...approvals }
+  const html = servePage(s, 'n', isLan)
+  return { s, html, dom: await pageDom(html, { ...model, approvals: waiting }, post), model: { ...model, approvals: waiting } }
 }
 const nodesUnder = node => node ? [node, ...(node.childNodes ?? []).flatMap(nodesUnder)] : []
 const classList = node => String(node?.className ?? '').split(/\s+/).filter(Boolean)
@@ -1395,7 +1395,7 @@ test('the 需要你 heading has the same style as the other section headings', a
   for (const lang of ['zh-TW', 'en', 'zh-CN']) {
     const { s, html, dom } = await quietBoard(lang)
     const headings = sectionHeadings(dom)
-    for (const title of [s.pgNeeds, s.approvalHead, s.pgWorking]) assert.ok(headings.some(node => node.textContent === title), `${lang}: "${title}" is a heading holding its words alone`)
+    for (const title of [s.pgNeeds, s.pgWorking]) assert.ok(headings.some(node => node.textContent === title), `${lang}: "${title}" is a heading holding its words alone`)
     for (const node of headings) {
       assert.deepEqual(classList(node), [], `${lang}: "${node.textContent}" has no style of its own`)
       assert.ok(classList(node.parentNode).includes('sec-head'), `${lang}: "${node.textContent}" sits in the section heading row`)
@@ -1661,4 +1661,155 @@ test('a native question lists its options as text and offers no reply box', asyn
       'Move them now?': { tags: [words], listed: [['li', 0, 'Move'], ['li', 0, 'Wait']], presses: [s.answeredHide], boxes: 0 },
     })
   }
+})
+
+test('a waiting approval is the first item, in two lines, with the seconds left and exactly two buttons (#1893)', async t => {
+  // The page's clock moves only when the test moves it.
+  const at = Date.now()
+  t.mock.method(Date, 'now', () => at)
+  // Close is taken; a press finds that the board no longer knows this page.
+  const answer = async ({ path }) => path === '/api/close' ? { ok: true, status: 200, json: async () => ({ ok: true }) } : { ok: false, status: 403, json: async () => ({}) }
+  const folded = node => node.tag === 'text' || node.hidden === true ? node.hidden === true ? '' : node.text : node.text + node.childNodes.map(folded).join(' ')
+  const words = node => folded(node).replace(/\s+/g, ' ').trim()
+  for (const lang of ['zh-TW', 'en', 'zh-CN']) {
+    const command = 'psql synthetic-production --command "select 1"'
+    const card = { id: 'synthetic-approval', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'weather-model', title: 'Move the store', tool: 'Bash', command, isSubagent: false, canMessage: true, until: at + 23_500, canPress: true, note: '' }
+    const { s, dom } = await quietBoard(lang, { questions: 2, approvals: { cards: [card] }, post: answer })
+    const needs = dom.node('needs')
+    const items = byClass(needs, 'card')
+    assert.equal(items.length, 3, `${lang}: the approval and the two questions are one list`)
+    const [item] = items
+    assert.ok(classList(item).includes('approval-card'), `${lang}: the approval comes first`)
+    assert.deepEqual(sectionHeadings(dom).map(node => node.textContent).filter(title => title === s.approvalHead), [], `${lang}: no heading of its own`)
+    assert.equal(needs.getAttribute('data-sec'), 'needs')
+    assert.equal(sectionHeadings(dom).find(node => node.textContent === s.pgNeeds).getAttribute('data-needs-count'), '3', `${lang}: it counts`)
+
+    // Line 1: the AI's mark, the shield and the command. Line 2: the project, the task, the seconds and two buttons.
+    const body = byClass(item, 'c-body')[0]
+    assert.equal(byClass(item, 'ag')[0].getAttribute('aria-label'), 'Claude Code')
+    assert.deepEqual(body.childNodes.filter(node => node.hidden !== true).map(node => classList(node)[0]), ['c-head', 'c-line2'], `${lang}: two lines`)
+    const [first, second] = body.childNodes
+    const shield = byClass(first, 'approval-mark')[0]
+    assert.deepEqual([shield.getAttribute('role'), shield.getAttribute('aria-label')], ['img', s.approvalHead])
+    assert.equal(byClass(first, 'approval-line')[0].textContent, `Bash · ${command}`)
+    assert.equal(words(byClass(second, 'c-meta')[0]), `weather-model Move the store ${s.approvalLeft(24)}`)
+    const buttons = node => nodesUnder(node).filter(child => child.tag === 'button')
+    assert.deepEqual(buttons(second).map(node => node.textContent), [s.approvalAllow, s.approvalDeny], `${lang}: exactly two answers`)
+    assert.equal(buttons(first).length, 1, `${lang}: the first line is one button, which opens the rest`)
+    assert.doesNotMatch(words(item), /always|一律|始終|始终|总是|總是/i)
+
+    // The seconds go down by themselves, and stop at 0.
+    const left = byClass(second, 'approval-left')[0]
+    assert.equal(left.getAttribute('role'), 'timer')
+    assert.equal(dom.tick(5_000).filter(ms => ms === 1_000).length, 1, `${lang}: one timer for the seconds`)
+    assert.equal(left.textContent, s.approvalLeft(19))
+    dom.tick(60_000)
+    assert.equal(left.textContent, s.approvalLeft(0))
+    assert.equal(byClass(dom.node('needs'), 'approval-left')[0], left, `${lang}: nothing was drawn anew`)
+
+    // Opened: the whole command and the box for a reason, below the two lines, which stay as they were.
+    const more = body.childNodes.at(-1)
+    assert.equal(more.hidden, true)
+    const toggle = buttons(first)[0]
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+    toggle.click()
+    assert.deepEqual([more.hidden, toggle.getAttribute('aria-expanded')], [false, 'true'])
+    assert.equal(byClass(more, 'approval-command')[0].textContent, command)
+    const reason = nodesUnder(more).find(node => node.tag === 'textarea')
+    assert.equal(reason.getAttribute('aria-label'), s.approvalDenyWhy)
+    assert.equal(dom.activeElement, reason, `${lang}: a reason can be typed at once`)
+    assert.deepEqual(buttons(more).map(node => node.textContent), [s.approvalSendDeny])
+    assert.deepEqual(buttons(second).map(node => node.textContent), [s.approvalAllow, s.approvalDeny])
+
+    // A page that has stopped counts nothing: closed by the person, or no longer known to the board.
+    const isClosing = lang === 'en'
+    ;(isClosing ? dom.node('close') : buttons(second)[0]).click()
+    await dom.flush()
+    assert.ok(dom.text().includes(isClosing ? s.serveClosed : s.serveSessionLost), `${lang}: ${dom.text()}`)
+    assert.equal(dom.tick(1_000).includes(1_000), false, `${lang}: the timer goes with the page`)
+  }
+
+  // Names and a command that differ only in an id are shown as they are.
+  const { dom } = await quietBoard('en', { approvals: { cards: [{ id: 'synthetic-ids', turn: 't1', state: 'shown', agent: 'claude', session: 'synthetic-session', project: 'release-abc1234', title: 'release-def5678', tool: 'Bash', command: 'git show abc1234def', isSubagent: false, canMessage: false, until: at + 20_000, canPress: true, note: '' }] } })
+  const item = byClass(dom.node('needs'), 'approval-card')[0]
+  assert.equal(byClass(item, 'approval-line')[0].textContent, 'Bash · git show abc1234def')
+  assert.deepEqual(['c-project', 'approval-task', 'c-task'].map(name => byClass(item, name)[0]?.textContent), ['release-abc1234', 'release-def5678', 'release-def5678'])
+})
+
+// Nine question cards, one for each AI, on a page whose board answers which AIs are not connected yet. A card's place for
+// the tag is read with the card open.
+const setupBoard = async (lang, { isLan = false, isConnected = () => false } = {}) => {
+  const agents = ['codex', 'grok', 'hermes', 'openclaw', 'antigravity', 'deepseek', 'cursor', 'opencode', 'muse']
+  const world = { isRefused: false, isConnected }
+  const { s, dom, model } = await quietBoard(lang, {
+    questions: agents.length, agents, routes: agents.map(() => 'none'), isLan,
+    post: async ({ path }) => {
+      if (world.isRefused) return { ok: false, status: 500, json: async () => ({ note: 'Synthetic refusal' }) }
+      const rows = agents.map(agent => ({ agent, name: s.agentNames[agent], state: 'synthetic', button: world.isConnected(agent) ? 'remove' : 'setup' }))
+      return { ok: true, status: 200, json: async () => path === '/api/agents' ? { rows } : { ok: true, note: `Synthetic answer to ${path}` } }
+    },
+  })
+  const card = agent => byClass(dom.node('needs'), 'card').find(node => byClass(node, 'q')[0].textContent && byClass(node, 'ag')[0]?.getAttribute('aria-label') === s.agentNames[agent])
+  const isHidden = node => Boolean(node) && (node.hidden === true || node.inert === true || classList(node).includes('gone') || isHidden(node.parentNode))
+  return {
+    s, dom, model, world, agents, card,
+    open: async agent => { byClass(card(agent), 'q-toggle')[0].click(); await dom.flush() },
+    step: agent => byClass(card(agent), 'setup-step').find(node => !isHidden(node)),
+    place: agent => byClass(card(agent), 'open-top').flatMap(node => node.childNodes).filter(node => !isHidden(node) && ['route-pill', 'setup-step'].some(name => classList(node).includes(name))).map(node => [node.tag, node.textContent]),
+    // The requests about the AIs, in the order the page made them.
+    asked: () => dom.requests.filter(({ path }) => path.startsWith('/api/agents')).map(({ path, body }) => body === undefined ? path : [path, body]),
+  }
+}
+
+test('a copy-only card of an active 0.26.0 host with button=setup opens setup confirmation and posts /api/agents/setup only after confirm, while frozen hosts and LAN keep the paste pill', async () => {
+  for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+    const { s, dom, world, agents, open, step, place, asked } = await setupBoard(lang)
+    const paste = [['span', s.pgPasteNeeded]], offer = [['button', s.settingsAgentSetup]]
+    assert.deepEqual(asked(), [], `${lang}: a page nobody has opened a card on asks nothing`)
+    await open('codex')
+    assert.deepEqual(asked(), ['/api/agents'])
+    for (const agent of agents.slice(1)) await open(agent)
+    assert.deepEqual(asked(), ['/api/agents'], `${lang}: one answer serves every card`)
+    assert.deepEqual(Object.fromEntries(agents.map(agent => [agent, place(agent)])), {
+      codex: offer, grok: offer, hermes: offer, openclaw: offer, antigravity: offer, deepseek: offer, cursor: paste, opencode: paste, muse: paste,
+    }, lang)
+    assert.equal(step('codex').getAttribute('aria-label'), `${s.settingsAgentSetup} Codex`)
+
+    // A press opens Settings with that AI's question, and sets nothing up.
+    const before = asked().length
+    step('codex').click()
+    await dom.flush()
+    assert.equal(dom.node('settings').hidden, false)
+    assert.equal(dom.node('settings-agent-confirm').hidden, false)
+    assert.equal(dom.node('settings-agent-question').textContent, 'Synthetic answer to /api/agents?agent=codex&action=setup')
+    assert.deepEqual(asked().slice(before), ['/api/agents', '/api/agents?agent=codex&action=setup'], `${lang}: no setup before the answer`)
+
+    // Confirm sets up that AI alone, and its card has its tag back; the others still offer theirs.
+    world.isConnected = agent => agent === 'codex'
+    dom.node('settings-agent-yes').click()
+    await dom.flush()
+    await dom.flush()
+    assert.deepEqual(asked().slice(before + 2), [['/api/agents/setup', { agent: 'codex' }], '/api/agents'])
+    assert.deepEqual([place('codex'), place('grok'), place('cursor')], [paste, offer, paste], lang)
+
+    // A setup after which the AIs cannot be read: what they were before says nothing any more, so the tag stands again.
+    step('grok').click()
+    await dom.flush()
+    world.isRefused = true
+    dom.node('settings-agent-yes').click()
+    await dom.flush()
+    await dom.flush()
+    assert.deepEqual(agents.map(place), agents.map(() => paste), lang)
+  }
+
+  // The page on the network can set nothing up, so it neither asks nor offers.
+  const lan = await setupBoard('en', { isLan: true })
+  for (const agent of lan.agents) await lan.open(agent)
+  assert.deepEqual(lan.asked(), [])
+  assert.deepEqual(lan.agents.flatMap(lan.place), lan.agents.map(() => ['span', lan.s.pgPasteNeeded]))
+
+  // Nor does a card whose AI is connected already.
+  const connected = await setupBoard('en', { isConnected: () => true })
+  for (const agent of connected.agents) await connected.open(agent)
+  assert.deepEqual(connected.agents.flatMap(connected.place), connected.agents.map(() => ['span', connected.s.pgPasteNeeded]))
 })

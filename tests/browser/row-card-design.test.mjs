@@ -459,3 +459,282 @@ test('the bar, the count, the CLI / App mark and the mark of an answer that wait
     }
   } finally { await browser.close() }
 })
+
+test('a question whose AI is not connected yet offers the setup where its tag stands, on the card, in the side panel and in the phone sheet, and the keyboard comes back to it (#1893)', { timeout: 120_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail'], [375, '#detail-rail']]) {
+      const name = `${lang} ${width}`
+      const { page, context, s } = await open(browser, lang, { viewport: { width, height: 900 }, hasTouch: width === 375 }, model => { for (const ask of model.asks) ask.send = 'none' })
+      let button = 'setup'
+      const set = []
+      await page.route('**/api/agents**', async route => {
+        const url = new URL(route.request().url())
+        if (route.request().method() === 'POST') { set.push(route.request().postDataJSON()); button = 'remove'; await route.fulfill({ json: { ok: true, note: 'Synthetic result' } }) }
+        else if (url.search) await route.fulfill({ json: { ok: true, note: 'Synthetic question' } })
+        else await route.fulfill({ json: { ok: true, rows: [{ agent: 'codex', name: 'Codex', state: 'Synthetic state', button }] } })
+      })
+      const toggle = page.locator('#needs article.card').filter({ hasText: ASKS[1][2] }).locator('button.q-toggle')
+      const opened = width === 1280 ? page.locator(place).filter({ hasText: ASKS[1][2] }) : page.locator(place)
+      const step = opened.locator('.setup-step'), tag = opened.locator('.route-paste')
+      const isOn = locator => locator.evaluate(node => document.activeElement === node)
+      await toggle.click()
+      await step.waitFor()
+      assert.equal(await step.textContent(), s.settingsAgentSetup, name)
+      assert.equal(await tag.isVisible(), false, `${name}: one of the two`)
+      const [box, around] = [await step.boundingBox(), await opened.boundingBox()]
+      assert.ok(box.x >= around.x && box.x + box.width <= around.x + around.width, `${name}: inside its place`)
+      assert.equal(await step.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight), true, `${name}: whole`)
+      if (process.env.AB_SHOW) await page.screenshot({ path: `${process.env.AB_SHOW}/setup-${lang}-${width}.png` })
+
+      // The question of Settings has the keyboard, and Close gives it back to the button.
+      await step.click()
+      await page.getByText('Synthetic question', { exact: true }).waitFor()
+      assert.equal(await isOn(page.locator('#settings-agent-ask')), true, `${name}: the keyboard is on the question`)
+      if (process.env.AB_SHOW) await page.screenshot({ path: `${process.env.AB_SHOW}/setup-asked-${lang}-${width}.png` })
+      await page.locator('#settings-close').click()
+      assert.equal(await isOn(step), true, `${name}: back on the button`)
+      assert.deepEqual(set, [], `${name}: nothing was set up`)
+
+      // Once the AI is connected the tag is back, and the keyboard stays at the card or in the panel.
+      await step.click()
+      await page.getByText('Synthetic question', { exact: true }).waitFor()
+      await page.waitForTimeout(600)
+      await page.locator('#settings-agent-yes').click()
+      await page.getByText('Synthetic result', { exact: true }).waitFor()
+      await page.locator('[data-settings-agent="codex"]').filter({ hasText: s.settingsAgentRemove }).waitFor()
+      await page.locator('#settings-close').click()
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${name}: no step is left`)
+      assert.deepEqual(set, [{ agent: 'codex' }], name)
+      assert.equal(await isOn(width === 1280 ? toggle : page.locator('#detail-close')), true, `${name}: the keyboard is still where the person was`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('the setup button of a question keeps the keyboard through a new draw, goes when the AI was connected elsewhere, and leaves with the answer (#1893)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const [width, place, isFolded] of [[1280, '#needs article.card'], [1280, '#needs article.card', true], [1440, '#detail-rail']]) {
+      let button = 'setup', isRefused = true, shown
+      const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } }, model => { shown = model; for (const ask of model.asks) ask.send = 'none' })
+      let asked = 0
+      await page.route('**/api/agents', async route => {
+        asked += 1
+        if (isRefused) await route.fulfill({ status: 500, json: { ok: false, note: 'Synthetic refusal' } })
+        else await route.fulfill({ json: { ok: true, rows: [{ agent: 'codex', name: 'Codex', state: 'Synthetic state', button }] } })
+      })
+      const toggle = page.locator('#needs article.card').filter({ hasText: ASKS[1][2] }).locator('button.q-toggle')
+      const opened = width === 1280 ? page.locator(place).filter({ hasText: ASKS[1][2] }) : page.locator(place)
+      const step = opened.locator('.setup-step'), tag = opened.locator('.route-paste')
+      const isOn = locator => locator.evaluate(node => document.activeElement === node)
+
+      // A list that could not be read changes nothing: the tag stands, and no error comes up on the board.
+      const refused = page.waitForResponse('**/api/agents')
+      await toggle.click()
+      await refused
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${width}: no step without an answer`)
+      assert.equal(await page.getByText('Synthetic refusal').isVisible(), false, `${width}: nothing to say about it`)
+
+      // The same page loaded again, with words in a box, of another card where two can be open: the card comes back open, and this
+      // time the list is read. So does a card that was folded over its own words.
+      isRefused = false
+      const other = page.locator('#needs article.card').filter({ hasText: ASKS[0][2] })
+      const written = width === 1280 && !isFolded ? other : opened
+      if (written === other) await other.locator('button.q-toggle').click()
+      await written.getByRole('button', { name: s.pgWriteOwn, exact: true }).last().click()
+      await written.locator('textarea').fill('Synthetic words of my own')
+      if (isFolded) await toggle.click()
+      await page.reload()
+      await step.waitFor()
+      await step.focus()
+      const before = asked
+      shown.view.versions.board = 'synthetic-next'
+      await page.locator('#versions').filter({ hasText: 'synthetic-next' }).waitFor()
+      assert.equal(await isOn(step), true, `${width}: the keyboard is on the new button`)
+      assert.equal(asked, before, `${width}: a new draw asks nothing`)
+
+      // The person comes back from a terminal where the AI was connected.
+      button = 'remove'
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${width}: the AI is connected now`)
+      assert.equal(await isOn(width === 1280 ? toggle : page.locator('#detail-close')), true, `${width}: the keyboard is where the person was`)
+
+      // Opened again later, the card asks again: the AI was removed meanwhile.
+      button = 'setup'
+      await toggle.click()
+      await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 11_000 })
+      await toggle.click()
+      await step.waitFor()
+
+      // An answer that was copied takes the button along, as it takes the tag.
+      await page.evaluate(() => { navigator.clipboard.writeText = async () => undefined })
+      if (!await opened.locator('textarea').isVisible()) await opened.getByRole('button', { name: s.pgWriteOwn, exact: true }).last().click()
+      await opened.locator('textarea').fill('Synthetic words of my own')
+      await opened.getByRole('button', { name: s.pgCopyAnswer, exact: true }).click()
+      await step.waitFor({ state: 'hidden' })
+      assert.equal(await tag.isVisible(), false, `${width}: neither once the answer has left`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
+
+test('the setup button of a question is found again under a new key, gives the keyboard on when the answer can be sent, and goes with a list that cannot be read and with a closed board; the page asks for the list only when a question is opened (#1893)', { timeout: 90_000 }, async () => {
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const [width, place] of [[1280, '#needs article.card'], [1440, '#detail-rail'], [375, '#detail-rail']]) {
+      let shown, isRefused = false, draws = 0
+      // Its task asks a second question. Neither key holds the words of its question, as in a block that is cut off.
+      const second = 'Which station should be left out?', plain = 'ask:weather-model::~synthetic::'
+      const { page, context, s } = await open(browser, 'en', { viewport: { width, height: 900 } }, model => {
+        shown = model
+        for (const list of [model.asks, model.view.needs.cards]) {
+          const one = list[1]
+          one.key = `${plain}0`
+          list.push({ ...one, key: `${plain}1`, ...(one.text === undefined ? {} : { task: 'Plan the forecast', text: second, answers: [], fp: 'synthetic' }) })
+        }
+        for (const ask of model.asks) ask.send = 'none'
+      })
+      await page.route('**/api/close', route => route.fulfill({ json: { ok: true } }))
+      await page.route('**/api/agents**', async route => {
+        if (isRefused) await route.fulfill({ status: 500, json: { ok: false, note: 'Synthetic refusal' } })
+        else if (new URL(route.request().url()).search) await route.fulfill({ json: { ok: true, note: 'Synthetic question' } })
+        else await route.fulfill({ json: { ok: true, rows: [{ agent: 'codex', name: 'Codex', state: 'Synthetic state', button: 'setup' }] } })
+      })
+      await page.evaluate(() => { const real = window.fetch; window.looks = 0; window.fetch = (...all) => { if (String(all[0]).includes('/api/agents')) window.looks += 1; return real(...all) } })
+      const looks = () => page.evaluate(() => window.looks)
+      const comeBack = () => page.evaluate(() => { const before = window.looks; window.dispatchEvent(new Event('focus')); return window.looks - before })
+      const later = () => page.evaluate(() => { const now = Date.now; Date.now = () => now() + 11_000 })
+      const redraw = async () => {
+        shown.view.versions.board = `synthetic-${++draws}`
+        // A page that comes to the front asks the board at once; else it does every two seconds.
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+        await page.locator('#versions').filter({ hasText: `synthetic-${draws}` }).waitFor({ state: 'attached' })
+      }
+      const toggle = page.locator('#needs article.card').filter({ hasText: ASKS[1][2] }).locator('button.q-toggle')
+      const opened = width === 1280 ? page.locator(place).filter({ hasText: ASKS[1][2] }) : page.locator(place)
+      const step = opened.locator('.setup-step'), tag = opened.locator('.route-paste')
+      const isOn = locator => locator.evaluate(node => document.activeElement === node)
+      const fold = () => width === 1280 ? toggle.click() : page.locator('#detail-close').click()
+      const other = page.locator('#needs article.card').filter({ hasText: second })
+      if (width === 1280) {
+        // A question without choices has the button for words of one's own on its folded card, which opens it too.
+        await other.getByRole('button', { name: s.pgWriteOwn, exact: true }).click()
+        await other.locator('.setup-step').waitFor()
+        await other.getByRole('button', { name: s.pgCancel, exact: true }).click()
+      }
+      await toggle.click()
+      await step.waitFor()
+
+      // Both questions move on by one step of their task while Settings is open over the first: it gets the key the second had.
+      await step.click()
+      await page.getByText('Synthetic question', { exact: true }).waitFor()
+      Object.assign(shown, JSON.parse(JSON.stringify(shown).replaceAll(`${plain}1"`, `${plain}2"`).replaceAll(`${plain}0"`, `${plain}1"`)))
+      await redraw()
+      await page.locator('#settings-close').click()
+      assert.equal(await isOn(step), true, `${width}: the keyboard is back on the button of the same question`)
+      if (width === 1280) {
+        // From the second question it comes back to the second. With that one gone, the question that now has its key is another
+        // one: the keyboard goes to the button of Settings.
+        const last = other.locator('.setup-step')
+        await last.click()
+        await page.getByText('Synthetic question', { exact: true }).waitFor()
+        await page.locator('#settings-close').click()
+        assert.equal(await isOn(last), true, `${width}: the keyboard is back on the button of the second question`)
+        const both = JSON.stringify(shown)
+        await last.click()
+        await page.getByText('Synthetic question', { exact: true }).waitFor()
+        for (const list of [shown.asks, shown.view.needs.cards]) {
+          list.splice(list.findIndex(one => one.key === `${plain}2`), 1)
+          list.find(one => one.key === `${plain}1`).key = `${plain}2`
+        }
+        await redraw()
+        await page.locator('#settings-close').click()
+        assert.equal(await isOn(page.locator('[data-settings-toggle]:visible')), true, `${width}: the question the person came from is gone`)
+        Object.assign(shown, JSON.parse(both))
+        await redraw()
+        await step.waitFor()
+      }
+
+      // The AI connects, so the answer can be sent from here; or another window of the board has sent one.
+      const ask = shown.asks.find(one => one.text === ASKS[1][2])
+      for (const [way, value] of [['send', 'send'], ['receipt', { id: 'synthetic', status: 'queued', shown: { line: 'Synthetic receipt', tone: '' } }]]) {
+        const kept = ask[way]
+        await step.focus()
+        ask[way] = value
+        await redraw()
+        assert.equal(await step.isVisible(), false, `${width}, ${way}: nothing to set up`)
+        assert.equal(await isOn(width === 1280 ? toggle : page.locator('#detail-close')), true, `${width}, ${way}: the keyboard is still at the question`)
+        ask[way] = kept
+        await redraw()
+        await step.waitFor()
+      }
+
+      // Words in the box keep the card open through every draw, which is no opening.
+      await opened.getByRole('button', { name: s.pgWriteOwn, exact: true }).last().click()
+      await opened.locator('textarea').fill('Synthetic words of my own')
+      await later()
+      const before = await looks()
+      await redraw()
+      assert.equal(await looks(), before, `${width}: a new draw asks nothing`)
+      await opened.locator('textarea').fill('')
+
+      // Folding it asks nothing. Opened again it asks, and not a second time within ten seconds.
+      await fold()
+      assert.equal(await looks(), before, `${width}: folding asks nothing`)
+      await toggle.click()
+      assert.equal(await looks(), before + 1, `${width}: opening asks`)
+      await fold()
+      await toggle.click()
+      assert.equal(await looks(), before + 1, `${width}: asked a moment ago`)
+      await step.waitFor()
+
+      // Back from a terminal: the page looks again for a button that can be seen, and not for one in a folded question.
+      assert.equal(await comeBack(), 1, `${width}: the button shows`)
+      if (width === 1280) {
+        await page.locator('#search').fill('No such question')
+        await toggle.waitFor({ state: 'detached' })
+        assert.equal(await comeBack(), 0, `${width}: a search has taken the question off the page`)
+        await page.locator('#search').fill('')
+        await step.waitFor()
+      }
+      await fold()
+      assert.equal(await comeBack(), 0, `${width}: the question is folded`)
+      await later()
+      const folded = await looks()
+      await redraw()
+      assert.equal(await looks(), folded, `${width}: a new draw asks nothing for a folded question`)
+      // The box for words of one's own opens its question again at a draw.
+      if (await opened.locator('textarea').isVisible()) await fold()
+
+      // A list that cannot be read says nothing any more, so the tag stands again until one can.
+      isRefused = true
+      await later()
+      await toggle.click()
+      await tag.waitFor()
+      assert.equal(await step.isVisible(), false, `${width}: no button without an answer`)
+      const refused = await looks()
+      await redraw()
+      assert.equal(await looks(), refused, `${width}: a new draw does not ask again`)
+      // One that failed is no answer to keep: the next question that is opened asks at once. With a panel the button for words of
+      // one's own opens that and then its box, and still asks once.
+      await fold()
+      isRefused = false
+      await (width === 1280 ? toggle : other.getByRole('button', { name: s.pgWriteOwn, exact: true })).click()
+      assert.equal(await looks(), refused + 1, `${width}: one press asks once`)
+      await step.waitFor()
+
+      // The side panel stays when the board is closed, for what was typed there.
+      if (width === 375) { await context.close(); continue }
+      await page.locator('#close').click()
+      await page.getByText(s.serveClosed, { exact: true }).waitFor()
+      assert.equal(await step.isVisible(), false, `${width}: nothing can be set up from a closed board`)
+      if (width === 1440) assert.equal(await tag.isVisible(), true, `${width}: the tag stands in the panel that is left`)
+      assert.equal(await comeBack(), 0, `${width}: a closed board is asked nothing`)
+      await context.close()
+    }
+  } finally { await browser.close() }
+})
