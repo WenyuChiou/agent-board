@@ -125,6 +125,9 @@ const isolatedEnv = (home, pathValue) => {
     ...codexHomes(join(home, '.codex')), GROK_HOME: join(home, '.grok'), HERMES_HOME: join(home, '.hermes'),
     XDG_CONFIG_HOME: join(home, '.config'), OPENCODE_CONFIG_DIR: join(home, '.config', 'opencode'),
     OPENCLAW_STATE_DIR: join(home, '.openclaw'), DSH_HOME: join(home, '.dsh'),
+    // The account's runtime folder holds the message folders of every board; a removal takes the empty ones, so one that
+    // another test left there showed in its plan. With no such folder they stand under this home.
+    XDG_RUNTIME_DIR: '',
   }
   for (const key of Object.keys(env)) {
     // Read from Codex 0.167's source, not seen in a live run: the Codex app, the editor and Codex's
