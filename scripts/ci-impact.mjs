@@ -158,8 +158,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // times to re-derive it from by the same rule.
   'tests/legacy-connect.test.mjs': 275_000, // slowest 148.0 s
   'tests/page-regressions.test.mjs': 90_000,
-  // Then 70.8 s in a Windows job of main (run 51675158224): 70.8 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/codex-fallback.test.mjs': 135_000, // slowest 70.8 s
+  // Re-derived by the same rule (#1912): 60.8-101.3 s in ten Windows jobs on code that does not touch it; 101.3 s in run
+  // 53003725107, where it failed the pull request on time alone.
+  'tests/codex-fallback.test.mjs': 190_000, // slowest 101.3 s
   // Re-derived by the same rule (#1603): 49.3-67.9 s on Windows Node 24 on code that does not touch it; 67.9 s in run 43899299170.
   'tests/prompt-hooks.test.mjs': 130_000, // slowest 67.9 s
   // Grew past the floor with #1162's terminal setup tests (#1159); slowest 52.6 s after #1361.

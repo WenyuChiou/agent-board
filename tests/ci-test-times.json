@@ -2708,7 +2708,7 @@
     "tests/codex-cli-ended.test.mjs": 21765,
     "tests/codex-cli-resume.test.mjs": 13227,
     "tests/codex-done-lifecycle.test.mjs": 830,
-    "tests/codex-fallback.test.mjs": 70752,
+    "tests/codex-fallback.test.mjs": 101300,
     "tests/codex-host.test.mjs": 937,
     "tests/codex-late-ack.test.mjs": 16831,
     "tests/codex-local.test.mjs": 141674,
