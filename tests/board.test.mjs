@@ -6838,6 +6838,65 @@ test('half-typed words follow a stopped row before its shelf has loaded, also th
   }
 })
 
+// The panel beside the list shows a running task the person types to; the task stops, and Stopped, open with its older row, has to load again.
+for (const [end, isAnswered, width] of [['the panel shows it with the words and the cursor in its box', true], ['a load that fails takes the panel away, and its retry brings the words back', false],
+  ['a window made 800 pixels wide meanwhile has no panel, and the words are in the row', true, 800], ['a window made 375 pixels wide meanwhile has no panel, and the words are in the row', true, 375]]) test(`a task that stops while someone types to it in the side panel keeps the panel while its shelf loads; ${end} (#2467)`, async () => {
+  const source = state => ['49960001', '49960002'].map((session, index) => groupedBlock(session, 'codex', index ? state : 'ended', 'alpha-demo',
+    `Synthetic task ${index}`, ['- [x] Read the notes', '- [ ] Write the summary'], 5, undefined, `synthetic-thread-${index}`)).join('\n')
+  const { board, html } = await groupedPage(source('working'))
+  try {
+    const answer = async () => {
+      const { model } = (await board.call('GET', '/api/board?group=agent&shelves=first')).json()
+      const shelf = (await board.call('GET', '/api/item?shelf=stopped')).json()
+      return { model, shelf: { ...shelf, items: shelf.items.map(item => ({ ...item, hasCopyBox: true })) } }
+    }
+    const first = await answer()
+    writeFileSync(board.path, source('ended'))
+    const second = await answer()
+    assert.deepEqual([first.shelf.items.length, second.shelf.items.length], [1, 2])
+    const loads = []
+    const dom = await pageDom(html, first.model, { width: 1600, post: ({ path }) => path !== '/api/item?shelf=stopped' ? Promise.resolve({ ok: true, json: async () => ({}) })
+      : new Promise((done, refuse) => { loads.push({ done: ({ shelf }) => done({ ok: true, json: async () => shelf }), refuse: () => refuse(new Error('synthetic lost response')) }) }) })
+    const flush = async () => { for (let n = 0; n < 5; n++) await dom.flush() }
+    loads.shift().done(first)
+    await flush()
+    const panel = dom.node('detail-rail'), box = () => panel.querySelectorAll('textarea[data-key]')[0]
+    const row = rowsIn(dom.node('working-now')).find(one => titleIn(one) === 'Synthetic task 1')
+    row.querySelectorAll('button')[0].click()
+    box().value = 'half typed'
+    box().events.input()
+    box().focus()
+    await dom.redraw(second.model)
+    await flush()
+    assert.deepEqual([loads.length, panel.hidden, box()?.value, dom.active() === box()], [1, false, 'half typed', true], 'while the shelf loads')
+    box().value = 'half typed words'
+    box().events.input()
+    if (!isAnswered) {
+      loads.shift().refuse()
+      await flush()
+      assert.equal(panel.hidden, true, 'the load failed')
+      pressWalk(dom.node('board')).find(node => node.tag === 'button' && node.textContent === EN.pressFailed).click()
+      await flush()
+    }
+    if (width) {
+      dom.resize(width)
+      await flush()
+      assert.deepEqual([panel.hidden, dom.node('shell').getAttribute('data-detail'), dom.node('shell').getAttribute('data-sheet'), dom.node('stage').inert], [true, '', '', false], 'the narrow window')
+      loads.shift().done(second)
+      await flush()
+      assert.equal(panel.hidden, true, 'the shelf has loaded')
+      const stopped = rowsIn(dom.node('board')).find(one => titleIn(one) === 'Synthetic task 1')
+      stopped.querySelectorAll('button')[0].click()
+      assert.equal(stopped.querySelectorAll('textarea[data-key]')[0]?.value, 'half typed words')
+      return
+    }
+    loads.shift().done(second)
+    await flush()
+    assert.deepEqual([panel.hidden, box()?.value, titleIn(rowsIn(dom.node('board')).find(one => one.className.split(' ').includes('selected')))], [false, 'half typed words', 'Synthetic task 1'], 'the shelf has loaded')
+    if (isAnswered) assert.equal(dom.active(), box())
+  } finally { await board.close() }
+})
+
 test('words sent from a tab that went out of sight meanwhile do not come back when the page loads again (#2782)', async () => {
   await reloadedQuestion(async (html, model) => {
     const sessionStore = new Map()
