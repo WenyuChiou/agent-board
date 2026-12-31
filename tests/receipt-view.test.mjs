@@ -112,7 +112,7 @@ const pageButtons = (receipt, agent = 'codex', canSend = true) => {
   const scope = {
     el: node, add: (parent, ...kids) => { parent.children.push(...kids.filter(Boolean)); return parent }, w: key => key, button: label => node('button', '', label),
     dismissButton: label => node('button', '', label), copy() {}, clearEnqueueResult() {}, isClaudeAgent: a => a === 'claude', agentName: a => a,
-    sentLast: { k: { text: 'Synthetic answer', again() {} } }, sentText: { [receipt.id]: 'Synthetic answer' }, messageAttempts: {},
+    sentLast: { k: { id: receipt.id, text: 'Synthetic answer', again() {} } }, sentText: { [receipt.id]: 'Synthetic answer' }, messageAttempts: {},
   }
   runInNewContext(page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0] + names.map(pageFunction).join('\n'), scope)
   const buttons = one => one === null ? [] : [...(one.tag === 'button' ? [one.text] : []), ...one.children.flatMap(buttons)]
