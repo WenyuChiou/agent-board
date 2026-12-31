@@ -930,11 +930,23 @@ test('a turn started by a finished subagent is reported as running (#2667)', asy
   await clock.advance(2100)
   expect(polls().at(-1)?.body.turnRunning).toBe(true)
   expect(polls().at(-1)?.body.receive).toBe(false)
+})
 
-  // Resetting isTurnRunning must still run even if a store write inside turn.complete fails.
+test('a turn whose end cannot be saved still reads as ended (#2667)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  const sent = hubWithTurn(on, world)
+  await start($, 'parent task')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Write the report', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await clock.advance(2100)
+  const polls = () => sent.filter(one => one.action === 'poll')
+  expect(polls().at(-1)?.body.turnRunning).toBe(true)
+
   let storeFailed = false
   world.beforeStoreSet = () => { storeFailed = true; throw new Error('store unavailable') }
-  await $.turn.complete({ answer: 'Subagent done.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' }).catch(() => undefined)
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' }).catch(() => undefined)
   world.beforeStoreSet = undefined
   expect(storeFailed).toBe(true)
   await clock.advance(2100)

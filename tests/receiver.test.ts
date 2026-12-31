@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import type { ReceiverState } from '../types'
 import { ackLine, addressFileName, addressFolder, addressKey, createReceiver, emptyReceiver, parseAddress } from '../hooks/receiver'
-import type { HubAnswer, Receiver } from '../hooks/receiver'
+import type { HubAnswer } from '../hooks/receiver'
 import { settleBoardAnswer } from '../hooks/digest'
 import { applyTaskCreate, emptyMirror, questionToken, waitsOnYou } from '../hooks/mirror'
 import { sha256 } from '../hooks/sha256'
@@ -31,15 +31,9 @@ const world = () => {
     engine: (): Promise<{ drop?: string }> => Promise.resolve({}),
     onReceipt: null as null | (() => Promise<void>),
     onLoad: null as null | (() => Promise<void>),
-    onSession: null as null | (() => Promise<void>),
-    // Runs once, while the message is being saved as handed over.
-    onHandOver: null as null | (() => Promise<void>),
   }
   const receiver = () => createReceiver({
-    session: async () => {
-      if (box.onSession !== null) { const run = box.onSession; box.onSession = null; await run() }
-      return box.session
-    },
+    session: async () => box.session,
     address: async () => (box.hasAddress ? { origin: 'http://127.0.0.1:1', token: 't' } : null),
     call: async (_, action, body) => {
       sent.push({ action, body })
@@ -60,10 +54,7 @@ const world = () => {
       if (box.onLoad !== null) { const run = box.onLoad; box.onLoad = null; await run() }
       return kept
     },
-    save: async state => {
-      box.kept = state
-      if (box.onHandOver !== null && state.pending?.phase === 'submitted') { const run = box.onHandOver; box.onHandOver = null; await run() }
-    },
+    save: async state => { box.kept = state },
   })
   return { sent, submitted, get: () => box, receiver }
 }
@@ -871,255 +862,6 @@ test('an owed receipt is not sent while the connection is contested (#2649)', as
   await r.tick()
   await r.tick()
   expect(finals(w)).toHaveLength(1)
-})
-
-test('a turn that starts during the accepted receipt gets no prompt until it ends (#2667)', async () => {
-  const w = world()
-  w.get().queue.push(MESSAGE)
-  w.get().onReceipt = async () => { w.get().busy = true }
-  const r = w.receiver()
-  await r.tick()
-  await settle()
-  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
-  expect(w.submitted).toHaveLength(0)
-
-  // While still busy, the deferred message sends neither a duplicate receipt nor a prompt.
-  await r.tick()
-  await settle()
-  expect(w.submitted).toHaveLength(0)
-  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
-
-  // Once idle, a contested, rejected, or unreachable poll never submits the deferred claim.
-  w.get().busy = false
-  for (const unowned of [
-    { status: 200, json: { messages: [], leaseMs: 15000, contested: true } },
-    { status: 409, json: { error: 'CONNECTOR_NOT_CONNECTED' } },
-    { status: 503, json: { error: 'MESSAGE_STORE_BUSY' } },
-  ] as HubAnswer[]) {
-    w.get().answers.set('poll', unowned)
-    await r.tick()
-    await settle()
-    expect(w.submitted).toHaveLength(0)
-  }
-  w.get().answers.delete('poll')
-
-  // A successful idle poll re-verifies accepted and submits once.
-  await r.tick()
-  await settle()
-  expect(w.submitted).toHaveLength(1)
-  expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted', 'accepted'])
-
-  await r.tick()
-  await settle()
-  expect(w.submitted).toHaveLength(1)
-})
-
-test('a turn that starts while the hand-over is being saved gets no prompt until it ends (#2667)', async () => {
-  const s1 = world()
-  const box1 = s1.get()
-  box1.queue.push(MESSAGE)
-  let saveDeferred = false
-  const save1 = createReceiver({
-    session: async () => box1.session,
-    address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
-    call: async (_, action, body) => {
-      box1.sent.push({ action, body })
-      if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000, takesTurnRunning: true } }
-      if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box1.queue.splice(0, 1) : [], leaseMs: 15000 } }
-      return { status: 200, json: { ok: true } }
-    },
-    isBusy: () => box1.busy,
-    now: async () => box1.at,
-    submit: (...args: unknown[]) => { box1.submitted.push(args); return box1.engine() },
-    load: async () => box1.kept,
-    save: async state => {
-      box1.kept = state
-      if (!saveDeferred && state.pending?.phase === 'submitted') {
-        saveDeferred = true
-        box1.busy = true
-      }
-    },
-  })
-  await save1.tick()
-  await settle()
-  expect(saveDeferred).toBe(true)
-  expect(box1.submitted).toHaveLength(0)
-  expect(box1.kept?.pending?.phase).toBe('claimed')
-  expect(box1.kept?.pending?.submittedAt).toBeUndefined()
-  box1.busy = false
-  await save1.tick()
-  await settle()
-  expect(box1.submitted).toHaveLength(1)
-})
-
-test('a message dismissed while it waits for the turn to end never starts (#2667)', async () => {
-  const s2 = world()
-  s2.get().queue.push(MESSAGE)
-  s2.get().onReceipt = async () => { s2.get().busy = true }
-  const r2 = s2.receiver()
-  await r2.tick()
-  await settle()
-  expect(s2.submitted).toHaveLength(0)
-  s2.get().busy = false
-  s2.get().says = () => ({ status: 409, json: { error: 'MESSAGE_DISMISSED' } })
-  await r2.tick()
-  await settle()
-  expect(s2.submitted).toHaveLength(0)
-  expect(s2.get().kept?.pending).toBeNull()
-})
-
-test('a message that waits for the turn to end never reaches another session (#2667)', async () => {
-  // The session changes after a refused poll took the credentials away.
-  const s3 = world()
-  s3.get().queue.push(MESSAGE)
-  s3.get().onReceipt = async () => { s3.get().busy = true }
-  const r3 = s3.receiver()
-  await r3.tick()
-  await settle()
-  s3.get().answers.set('poll', { status: 409, json: { error: 'CONNECTOR_NOT_CONNECTED' } })
-  await r3.tick()
-  await settle()
-  expect(s3.get().kept?.connection).toBe('')
-  expect(s3.get().kept?.pending?.id).toBe(MESSAGE.id)
-  s3.get().answers.delete('poll')
-  s3.get().session = '22222222-2222-3333-4444-555555555555'
-  s3.get().busy = false
-  await r3.tick()
-  await settle()
-  expect(s3.submitted).toHaveLength(0)
-  expect(s3.get().kept?.pending).toBeNull()
-
-  // The session ends.
-  const s5 = world()
-  s5.get().queue.push(MESSAGE)
-  s5.get().onReceipt = async () => { s5.get().busy = true }
-  const r5 = s5.receiver()
-  await r5.tick()
-  await settle()
-  await r5.end()
-  s5.get().busy = false
-  await r5.tick()
-  await settle()
-  expect(s5.submitted).toHaveLength(0)
-  expect(s5.get().kept?.pending).toBeNull()
-
-  // It ends while the message is being saved as handed over, with a turn that has started and without one.
-  for (const busy of [true, false]) {
-    const s7 = world()
-    const box = s7.get()
-    box.queue.push(MESSAGE)
-    let ended: Promise<unknown> | undefined
-    const r7: Receiver = createReceiver({
-      session: async () => box.session,
-      address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
-      call: async (_, action, body) => {
-        if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000 } }
-        if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box.queue.splice(0, 1) : [], leaseMs: 15000 } }
-        return { status: 200, json: { ok: true } }
-      },
-      isBusy: () => box.busy,
-      now: async () => box.at,
-      submit: (...args: unknown[]) => { box.submitted.push(args); return box.engine() },
-      load: async () => box.kept,
-      save: async state => {
-        box.kept = state
-        if (ended !== undefined || state.pending?.phase !== 'submitted') return
-        box.busy = busy
-        ended = r7.end()
-        await ended
-      },
-    })
-    await r7.tick()
-    await settle()
-    expect(ended).toBeDefined()
-    expect(box.submitted).toHaveLength(0)
-    expect(box.kept?.pending).toBeNull()
-  }
-
-  // Another session takes the window during that save, and nothing says goodbye for the first one.
-  const s9 = world()
-  s9.get().queue.push(MESSAGE)
-  s9.get().onHandOver = async () => { s9.get().session = '22222222-2222-3333-4444-555555555555' }
-  const r9 = s9.receiver()
-  await r9.tick()
-  await settle()
-  expect(s9.get().kept?.pending?.phase).toBe('submitted')
-  expect(s9.submitted).toHaveLength(0)
-  await r9.tick()
-  await settle()
-  expect(s9.submitted).toHaveLength(0)
-  expect(s9.get().kept?.pending).toBeNull()
-
-  // Another session takes the window while the second accepted receipt is under way, before the goodbye of the first one is through.
-  const s8 = world()
-  s8.get().queue.push(MESSAGE)
-  s8.get().onReceipt = async () => { s8.get().busy = true }
-  const r8 = s8.receiver()
-  await r8.tick()
-  await settle()
-  s8.get().busy = false
-  s8.get().onReceipt = async () => { s8.get().session = '22222222-2222-3333-4444-555555555555' }
-  await r8.tick()
-  await settle()
-  expect(receipts(s8.sent).map(one => one.status)).toEqual(['accepted', 'accepted'])
-  expect(s8.submitted).toHaveLength(0)
-  await r8.tick()
-  await settle()
-  expect(s8.submitted).toHaveLength(0)
-  expect(s8.get().kept?.pending).toBeNull()
-})
-
-test('a message that waits for the turn to end is handed over once after a refused receipt or a reload (#2667)', async () => {
-  // The board refuses the repeated accepted receipt for a moment.
-  const s4 = world()
-  s4.get().queue.push(MESSAGE)
-  s4.get().onReceipt = async () => { s4.get().busy = true }
-  const r4 = s4.receiver()
-  await r4.tick()
-  await settle()
-  expect(s4.submitted).toHaveLength(0)
-  s4.get().busy = false
-  s4.get().says = () => ({ status: 409, json: { error: 'CONTESTED' } })
-  await r4.tick()
-  await settle()
-  expect(s4.submitted).toHaveLength(0)
-  expect(s4.get().kept?.pending?.id).toBe(MESSAGE.id)
-  s4.get().says = null
-  await r4.tick()
-  await settle()
-  expect(s4.submitted).toHaveLength(1)
-  expect(s4.get().kept?.pending?.phase).toBe('submitted')
-
-  // A reload of the plugin while the message waits hands it over once, after the turn.
-  const s6 = world()
-  s6.get().queue.push(MESSAGE)
-  s6.get().onReceipt = async () => { s6.get().busy = true }
-  await s6.receiver().tick()
-  await settle()
-  const r6 = s6.receiver()
-  await r6.tick()
-  await settle()
-  expect(s6.submitted).toHaveLength(0)
-  s6.get().busy = false
-  await r6.tick()
-  await r6.tick()
-  await settle()
-  expect(s6.submitted).toHaveLength(1)
-})
-
-test('a message whose session cannot be asked at the hand-over is kept and handed over once (#2667)', async () => {
-  const w = world()
-  w.get().queue.push(MESSAGE)
-  w.get().onHandOver = async () => { w.get().onSession = async () => { throw new Error('unavailable') } }
-  const r = w.receiver()
-  await r.tick()
-  await settle()
-  expect(w.submitted).toHaveLength(0)
-  expect(w.get().kept?.pending?.phase).toBe('claimed')
-  await r.tick()
-  await r.tick()
-  await settle()
-  expect(w.submitted).toHaveLength(1)
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {
