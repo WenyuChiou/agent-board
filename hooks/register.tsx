@@ -274,9 +274,30 @@ const finishApproval = async ($: EngineInterface): Promise<void> => {
   }
 }
 
+// An input as text, the same for any order of its keys.
+const inputText = (input: unknown): string | undefined => JSON.stringify(input, (_key, one: unknown) =>
+  typeof one === 'object' && one !== null && !Array.isArray(one) ? Object.fromEntries(Object.entries(one).sort(([a], [b]) => a < b ? -1 : 1)) : one)
+
+// Claude Code shows its own dialog. Its request names no call, so it stands for each call it can be about: those with its
+// tool and input, or all of its tool when another plugin changed the input. A subagent's call never has a step.
+const askedPerson = ($: EngineInterface, e: { agent_id?: unknown; tool_name: string; tool_input: unknown }): void => {
+  if (typeof e.agent_id === 'string' && e.agent_id !== '') return
+  const input = inputText(e.tool_input)
+  const ofTool = [...checkedCalls].filter(([, call]) => call.tool === e.tool_name)
+  const equal = ofTool.filter(([, call]) => inputText(call.input) === input)
+  for (const [id, { tool }] of equal.length > 0 ? equal : ofTool) {
+    if (pendingApprovals.has(id)) continue
+    pendingApprovals.set(id, tool)
+    $.clock.after(APPROVAL_MS, () => {
+      if (pendingApprovals.has(id)) showApproval($, id, tool).catch(() => undefined)
+    })
+  }
+}
+
 // No id means the turn or session ended, whatever approvals were pending.
 const dropApproval = async ($: EngineInterface, id?: string): Promise<void> => {
   if (id === undefined) {
+    checkedCalls.clear()
     pendingApprovals.clear()
     readyApprovals.clear()
   } else {
@@ -289,6 +310,9 @@ const dropApproval = async ($: EngineInterface, id?: string): Promise<void> => {
 // Module state: reset by a reload, which only happens between turns.
 let isPolling = false
 let isTurnRunning = false
+// Calls whose check says that a person has to approve them, under their tool_use_id. In auto mode a classifier answers that and
+// nobody is asked, so a call waits here for the permission request that says so (#2505).
+const checkedCalls = new Map<string, { tool: string; input: unknown }>()
 // Tools the person is being asked to approve (#1048): tool_use_id to tool name. One that is still here
 // after APPROVAL_MS puts a waiting step on the board; its tool.call ending, or the turn or session
 // ending, takes the step back. `hasApprovalStep` is whether this session has written one.
@@ -5273,6 +5297,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     const session = endedSessions
     const ran = await next(e)
+    if (e.tool_use_id) checkedCalls.delete(e.tool_use_id)
     // Answered, declined or failed: the dialog this call waited on is over.
     if (e.tool_use_id && pendingApprovals.has(e.tool_use_id)) await dropApproval($, e.tool_use_id)
     if (ran.deny !== undefined || ran.isError === true) return ran
@@ -5290,13 +5315,19 @@ export const register: Register = (on, options) => {
     const checked = await next(e)
     if (checked.decision !== 'ask' || e.approver !== 'person' || e.agentId !== undefined || !e.tool_use_id) return checked
     if (e.tool === 'AskUserQuestion' || e.tool === 'ExitPlanMode') return checked
-    const id = e.tool_use_id
-    pendingApprovals.set(id, e.tool)
-    $.clock.after(APPROVAL_MS, () => {
-      if (pendingApprovals.has(id)) showApproval($, id, e.tool).catch(() => undefined)
-    })
+    checkedCalls.set(e.tool_use_id, { tool: e.tool, input: e.input })
 
     return checked
+  })
+
+  // The hooks beneath may answer this for the person and take long, so the request counts before they are asked.
+  on('classic.PermissionRequest', async ($, e, next) => {
+    try {
+      askedPerson($, e)
+    } catch {
+      // The dialog matters more than the step.
+    }
+    return next(e)
   })
 
   on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
