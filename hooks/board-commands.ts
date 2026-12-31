@@ -1,15 +1,26 @@
 import type { Strings } from './i18n'
 import { sha256 } from './sha256.ts'
 
-// Native command-file syntax is separate from the shell command it contains.
-export const boardRun = (path: string, args: string[] = []): string => {
+// What a report command does that may not open the board script, as in agy's terminal sandbox (#2549): it prints the report as one line
+// for the conversation's next hook, in the format of scripts/codex-local.ts (`UNCHECKED_LINE`), or answers the fixed word it fails with.
+// It throws nothing: Node prints an uncaught error with words of the input, and those could hold a line. `head` is the start of the line:
+// letters, digits, `_`, `-` and blanks.
+const printLine = (head: string): string => `const w=(()=>{if(require('node:tty').isatty(0))return 'NO_REPORT';let r,b;try{r=f.readFileSync(0)}catch{return 'NO_REPORT'}if(r.length>1048576)return 'REPORT_TOO_LARGE';try{const j=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(r));if(Object(j)===j&&Array.isArray(j)===false)b=Buffer.from(JSON.stringify(j));else return 'INVALID_JSON_OBJECT'}catch{return 'INVALID_JSON'}const l='${head}'+[t,b.length,require('node:crypto').createHash('sha256').update(b).digest('hex').slice(0,16),require('node:zlib').deflateRawSync(b).toString('base64url')].join(' ');if(b.length>1048576||l.length>4096)return 'REPORT_TOO_LARGE';console.log(l);console.log(JSON.stringify({kept:true}))})();if(w){console.error(w);process.exitCode=1}`
+
+// Native command-file syntax is separate from the shell command it contains. With `head` the command is for a shell alone: its braces
+// would end a native !{...} early.
+export const boardRun = (path: string, args: string[] = [], head?: string): string => {
   if (!path || path.includes('\0')) throw new Error('INVALID_BOARD_PATH')
   if (args.length === 0 && /^[A-Za-z0-9 ._:/\\-]+$/.test(path)) return `node "${path}"`
   // Only numeric code points enter the shell. This also keeps native !{...},
   // Markdown backticks and Windows %VAR% expansion away from literal path data.
   const points = Array.from(path, char => char.codePointAt(0)).join(',')
   const extra = args.length === 0 ? '' : `process.argv.push(${args.map(value => `String.fromCodePoint(${Array.from(value, char => char.codePointAt(0)).join(',')})`).join(',')});`
-  const source = `const p=String.fromCodePoint(${points});process.argv.splice(1,0,p);${extra}import(require('node:url').pathToFileURL(p).href)`
+  const start = "import(require('node:url').pathToFileURL(p).href)"
+  // With `head`, only a refusal to open the script prints the line; a script that is gone fails in its import as ever. The time comes
+  // first, as a sandbox can take its while over the refusal.
+  const source = head === undefined ? `const p=String.fromCodePoint(${points});process.argv.splice(1,0,p);${extra}${start}`
+    : `const t=Date.now(),f=require('node:fs'),p=String.fromCodePoint(${points});process.argv.splice(1,0,p);${extra}let d=false;try{f.closeSync(f.openSync(p))}catch(x){d=['EPERM','EACCES'].includes(x.code)}if(d){${printLine(head)}}else ${start}`
   return `node --input-type=commonjs -e "${source}" --`
 }
 
