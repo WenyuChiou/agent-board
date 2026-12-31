@@ -12,7 +12,7 @@ export type StatusState = typeof MESSAGE_STATES[number]
 export type StatusTone = 'wait' | 'done' | 'alert'
 export type MessageStatus = { state: StatusState; line: string; tone: StatusTone; updatedAt: number }
 export type StatusMessage = Pick<Message, 'id' | 'status' | 'error' | 'reply' | 'updated' | 'claimed' | 'target'>
-  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers' | 'to' | 'lapsedAt' | 'holdUntil'>> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
+  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers' | 'to' | 'lapsedAt' | 'holdUntil'>> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; isTurnRunning?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 
 // A claim, and a message on a route that goes in now, read Unsure this long after their last event. A route that waits
 // for a step's end or a turn has no clock and shows its age (owner, #1843 answers 2 and 3).
@@ -85,6 +85,8 @@ export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_T
   // wake that was sent or started is on a route that goes in now, so it keeps the 20 s clock (#1843); one that failed, has
   // no sidecar or is held by an earlier wake (#1609) waits for the next turn, which has none.
   if (one.status === 'queued' && one.wake !== undefined && (one.wake === 'failed' || one.wake === 'off' || one.wake === 'held' || now - one.updated < NOW_ROUTE_MS)) return shown('queued', one.wake === 'sent' ? s.agyWoken : one.wake === 'failed' ? s.agyWakeFailed : one.wake === 'started' ? s.agyWaking : one.wake === 'held' ? s.agyWakeHeld : s.agySidecarOff, 'wait')
+  // A queued message whose connected Claude receiver says its own turn runs waits without turning Unsure at 20 s (#2667).
+  if (one.status === 'queued' && one.isTurnRunning === true) return shown('queued', s.statusQueued(s.claudeWorking), 'wait')
   const hasClock = one.status === 'uncertain' || isNowRoute(one) || one.wake === 'sent' || one.wake === 'started'
   if (hasClock && now - one.updated >= NOW_ROUTE_MS) return unsure(s.statusWhyNoAnswer)
   return shown('queued', s.statusQueued(hasClock && !isRunInCodexChat(one) ? s.statusWhenNow : `${whenOf(one, s)} · ${relativeTime(one.updated, now, s)}`), 'wait')

@@ -876,3 +876,79 @@ test('a board message whose ACK the board could not save is acknowledged at the 
   expect(sent.at(-1)?.body.receive).toBe(true)
   expect(submitted.length).toBe(1)
 })
+
+const hubWithTurn = (on: Parameters<Parameters<typeof test>[1]>[1], world: World) => {
+  world.files.set(ADDRESS, JSON.stringify({ pid: 1, port: 4100, url: 'http://127.0.0.1:4100/?t=token1', path: FILE, built: '' }))
+  const sent: Array<{ action: string; body: Record<string, unknown> }> = []
+  world.isAddressOwn ??= true
+  on('http.fetch', ($, e) => {
+    const action = e.url.split('/').at(-1) ?? ''
+    const body = JSON.parse(String(e.init?.body)) as Record<string, unknown>
+    sent.push({ action, body })
+    const json = action === 'register' ? { id: 'c1', secret: 's1', leaseMs: 15000, takesTurnRunning: true }
+      : action === 'poll' ? { messages: [], leaseMs: 15000 }
+      : { ok: true }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(json) } }
+  })
+  return sent
+}
+
+test('a running background subagent does not make the session read as in a turn (#2667)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  const sent = hubWithTurn(on, world)
+  await start($, 'parent task')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Wait for child', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  const beforeSubagent = sent.filter(one => one.action === 'poll').length
+  await $.turn.start({ text: 'child work', turnId: 'sub1', agentId: 'synthetic-subagent' } as never)
+  await clock.advance(2100)
+  const polls = sent.filter(one => one.action === 'poll')
+  expect(polls.length).toBeGreaterThan(beforeSubagent)
+  expect(polls.at(-1)?.body.turnRunning).toBe(false)
+})
+
+test('a turn started by a finished subagent is reported as running (#2667)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('prompt.submit', ($, e) => ({ text: e.text }))
+  const sent = hubWithTurn(on, world)
+  await start($, 'parent task')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Wait for child', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  const polls = () => sent.filter(one => one.action === 'poll')
+  expect(polls().at(-1)?.body.turnRunning).toBe(false)
+
+  const notice = '<task-notification><tool-use-id>sub-1</tool-use-id><status>completed</status></task-notification>'
+  await $.prompt.submit({ text: notice, origin: { kind: 'task-notification' }, turnId: 't2', wait: false })
+  await $.turn.start({ text: notice, turnId: 't2' })
+  await clock.advance(2100)
+  expect(polls().at(-1)?.body.turnRunning).toBe(true)
+  expect(polls().at(-1)?.body.receive).toBe(false)
+})
+
+test('a turn whose end cannot be saved still reads as ended (#2667)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  const sent = hubWithTurn(on, world)
+  await start($, 'parent task')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Write the report', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await clock.advance(2100)
+  const polls = () => sent.filter(one => one.action === 'poll')
+  expect(polls().at(-1)?.body.turnRunning).toBe(true)
+
+  let storeFailed = false
+  world.beforeStoreSet = () => { storeFailed = true; throw new Error('store unavailable') }
+  await $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' }).catch(() => undefined)
+  world.beforeStoreSet = undefined
+  expect(storeFailed).toBe(true)
+  await clock.advance(2100)
+  expect(polls().at(-1)?.body.turnRunning).toBe(false)
+})

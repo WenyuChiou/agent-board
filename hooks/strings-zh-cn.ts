@@ -1273,6 +1273,7 @@ export const ZH_CN: Strings = {
   serveSent: (_agent: string, reply: string): string => (reply === '' ? '已发送。' : `已发送，回复：${reply}`),
   serveSendFailed: (agent: string, why: string): string => `没发到 ${agent}：${why}`,
   serveSendBusy: '另一条消息正在发往这个对话，等它回完再发。',
+  serveClaudeDoneWorking: 'Claude 正在做，等它做完再发。',
   serveSendHeld: (button: string): string => `等它回完，或按“${button}”，就能再发。`,
   serveSendHeldOther: (button: string): string => `另一条消息还占着这个对话：等它回完，或按“${button}”，才能再发。`,
   serveSendHeldMany: '不止一条消息占着这个对话：每一条都等它回完，或按它的按钮，才能再发。',

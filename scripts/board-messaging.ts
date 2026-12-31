@@ -192,7 +192,7 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // window archived or deleted since its receiver last looked), and returns the answer for each connection. One look serves one
 // snapshot, send view or send, and is not kept: the next asks again (#2626). A connection it says no to is not offered to a
 // card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; offering?: () => (connection: { agent: string; session: string; surface: string }) => boolean; codexWaitChanged?: () => void }
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string, connections?: readonly Connection[], now?: number) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; offering?: () => (connection: { agent: string; session: string; surface: string }) => boolean; codexWaitChanged?: () => void }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -526,7 +526,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   // own rules.
   const checkCliResume = (target: { id: string; agent: string; surface?: string }, now: number): void => {
     if (!('surface' in target) || target.agent !== 'codex' || target.surface !== SURFACE_IDS.codexCli) return
-    const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
+    const liveOffered = offered()
+    const decision = sendDecision(target.id, liveOffered, state.mailboxes ?? [], (agent, session) => gate?.stateOfSession(agent, session, liveOffered, now), gate?.routes ?? [], now)
     if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
   }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
@@ -579,6 +580,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // Whether a session's live hold is the long one, as its newest look says: the card's text changes with it (#2045).
     holdIsLong: (id: string, now: number): boolean => holdsOn(now).includes(id) && newestHold(id)?.isLong === true,
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
+    turnRunningOf: (id: unknown, now?: number): boolean | undefined => {
+      const one = typeof id === 'string' ? connections.get(id) : undefined
+      return one !== undefined && !one.contested && (now === undefined || one.expires > now) ? one.turnRunning : undefined
+    },
     codexWait,
     // Whether a message sent to a session is still open (queued, in doubt or accepted), read from memory: this server alone
     // writes the store while it runs. A receiver whose session has nothing waiting answers its poll without reading the
@@ -612,8 +617,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       expire(now)
       if (done !== undefined) save(settleDone(state, done.reports, done.isShown, now), now)
       for (const [id, one] of expectations) expectations.set(id, observeSession(one, reports, now))
+      const liveOffered = offered()
+      const busyTargets = new Set(liveOffered.filter(one => !one.contested && (one.agent || 'claude') === 'claude' && one.turnRunning === true).map(one => one.id))
       return {
-        enabled: true, mailboxes: state.mailboxes ?? [], connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => newestHold(id)?.isLong === true),
+        enabled: true, mailboxes: state.mailboxes ?? [], connections: liveOffered.map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined).map(one => one.status === 'queued' && busyTargets.has(one.target) ? { ...one, isTurnRunning: true as const } : one), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => newestHold(id)?.isLong === true),
         sessions: [
           ...[...expectations.values()].map(one => ({
             id: one.id, agent: one.agent, session: one.session, surface: one.surface,
@@ -719,14 +726,17 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         if (body.unclaimed !== undefined && typeof body.unclaimed !== 'boolean' || body.marksStart !== undefined && typeof body.marksStart !== 'boolean') throw new Error('INVALID_CONNECTION_REQUEST')
         if (body.unclaimed === true && matches.length > 0) throw new Error('TARGET_CLAIMED')
         if (matches.length > 0) save(dropTurnHolds(state, new Set(matches.map(live => live.id))), now)
-        for (const live of matches) connections.set(live.id, { ...live, contested: true })
+        for (const live of matches) {
+          const { turnRunning: _turn, ...other } = live
+          connections.set(live.id, { ...other, contested: true })
+        }
         const one: Live = { id: randomBytes(16).toString('hex'), secret: randomBytes(24).toString('base64url'), agent, session, surface, turn, scope, origin, expires: now + LEASE_MS, contested: matches.length > 0, ...(body.unclaimed === true ? { keepsQueued: true } : {}), ...(body.marksStart === true ? { marksStart: true } : {}) }
         // It takes over what an earlier automatic receiver of this session left queued, before it can be polled.
         // Its id goes on the list in this save, before the connection exists: a save that fails leaves no connection (#2634).
         if (one.keepsQueued === true) save(withReceiver(rebindMessages(state, one, id => connections.has(id)), one.id, true), now)
         connections.set(one.id, one)
-        // holds: a poll may name the claims its receiver holds. A receiver sends that only to a board that says so (#2751).
-        return { ...one, leaseMs: LEASE_MS, holds: true }
+        // holds: a poll may name the claims its receiver holds (#2751). takesTurnRunning: a Claude session poll may say turnRunning (#2667).
+        return { ...one, leaseMs: LEASE_MS, holds: true, takesTurnRunning: true }
       }
       if (action === 'send') {
         const { source, secret, hostTurn, ...input } = body
@@ -739,7 +749,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
         let line: RouteLine | undefined, surface: string | undefined
         if (from === 'board' && !isKnown) {
-          const decision = sendDecision(String(input.target), offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
+          const liveOffered = offered()
+          const decision = sendDecision(String(input.target), liveOffered, state.mailboxes ?? [], (agent, session) => gate?.stateOfSession(agent, session, liveOffered, now), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
           if (!decision.canSend) {
             const code = decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'
             throw Object.assign(new Error(code), { decision })
@@ -830,7 +841,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         save(next.state, now)
         return next.result
       }
-      messageFields(body, action === 'receipt' ? ['connection', 'secret', 'id', 'nonce', 'status', 'reply', 'error'] : action === 'poll' ? ['connection', 'secret', 'turn', 'receive', 'reason', 'holds'] : action === 'disconnect' ? ['connection', 'secret', 'turn', 'ended'] : ['connection', 'secret', 'turn'])
+      messageFields(body, action === 'receipt' ? ['connection', 'secret', 'id', 'nonce', 'status', 'reply', 'error'] : action === 'poll' ? ['connection', 'secret', 'turn', 'receive', 'reason', 'holds', 'turnRunning'] : action === 'disconnect' ? ['connection', 'secret', 'turn', 'ended'] : ['connection', 'secret', 'turn'])
       const one = authenticated(body.connection, body.secret, now)
       if (action === 'receipt') {
         const { connection: _id, secret: _secret, ...receipt } = body
@@ -850,17 +861,19 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // A reason says why this poll claims nothing, so it comes only beside receive false (#1511). Each poll says it again: a poll
       // without one, or with receive true, leaves none on the connection.
       if (body.reason !== undefined && (body.receive !== false || !(HOLD_REASONS as readonly unknown[]).includes(body.reason))) throw new Error('INVALID_RECEIVE')
+      // turnRunning says whether a connected Claude session's own turn is running (#2667); only Claude session receivers send it.
+      if (body.turnRunning !== undefined && (typeof body.turnRunning !== 'boolean' || one.agent !== 'claude' || one.scope !== 'session' || body.turnRunning === true && body.receive === true)) throw new Error('INVALID_RECEIVE')
       // The claims this receiver's deliveries hold, each `<message id> <ACK code>` (#2751).
       const holds = body.holds as string[] | undefined
       if (holds !== undefined && !(Array.isArray(holds) && holds.length <= 8 && holds.every(one => typeof one === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127} [0-9a-f]{6}$/.test(one)))) throw new Error('INVALID_RECEIVE')
-      const { reason: _said, ...rest } = one
-      const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
+      const { reason: _said, turnRunning: _turn, ...rest } = one
+      const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }), ...(!one.contested && body.turnRunning !== undefined ? { turnRunning: body.turnRunning } : {}) }
       const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
       // While a Codex app wait for this conversation can still take an answer (#1840), its app-quit receiver takes nothing: a
       // claim would hide the answer from the wait, and the Stop hook holds the app's turn, so a resume would only be refused.
       const isWaitedOn = one.agent === 'codex' && one.surface === SURFACE_IDS.codexApp && codexWait.isOpen(one.session)
       const swept = holds === undefined || one.marksStart !== true || one.contested ? renewed : returnUnheld(renewed, next, holds, now)
-      const claimed = one.contested || body.receive === false || isWaitedOn ? { state: swept, messages: [] } : claimMessages(swept, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
+      const claimed = one.contested || body.receive === false || body.turnRunning === true || isWaitedOn ? { state: swept, messages: [] } : claimMessages(swept, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
       connections.set(one.id, next)

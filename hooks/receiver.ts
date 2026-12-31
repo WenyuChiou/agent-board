@@ -114,6 +114,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   let registerAfter = 0
   let contestAfter = 0
   let isPaying = false
+  // The last register's answer: whether this board takes `turnRunning` in a poll (#2667).
+  let takesTurnRunning = false
 
   // Two first reads can overlap after a reload: the later answer must not put the stored state back over a change made meanwhile.
   const state = async (): Promise<ReceiverState> => {
@@ -177,13 +179,14 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     const replaces = connection !== '' && was === session ? { connection, secret } : {}
     const surface = (await Promise.resolve().then(() => deps.surface?.()).catch(() => undefined)) ?? SURFACE_IDS.claude
     const answer = await call('register', { agent: 'claude', session, surface, turn: 'session', scope: 'session', ...replaces })
-    const made = answer?.json as { id?: unknown; secret?: unknown; leaseMs?: unknown } | undefined
+    const made = answer?.json as { id?: unknown; secret?: unknown; leaseMs?: unknown; takesTurnRunning?: unknown } | undefined
     if (answer?.status !== 200 || typeof made?.id !== 'string' || typeof made.secret !== 'string') {
       // Credentials of a page that is gone, or of its last run, are not asked about again.
       if (answer !== null && answer !== undefined && answer.status < 500) await set({ connection: '', secret: '', leaseUntil: 0 })
       return
     }
     registerAfter = 0
+    takesTurnRunning = made.takesTurnRunning === true
     await set({ session, connection: made.id, secret: made.secret, leaseUntil: now + (typeof made.leaseMs === 'number' ? made.leaseMs : LEASE_FALLBACK_MS), ...(was === session ? {} : { owed: [] }) })
   }
 
@@ -211,8 +214,9 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   // True when the board answered and this connection is the session's own.
   const poll = async (now: number): Promise<boolean> => {
     const { connection, secret, pending, isStopped, owed } = await state()
-    const canTake = pending === null && (owed ?? []).length === 0 && !isStopped && !deps.isBusy()
-    const answer = await call('poll', { connection, secret, turn: 'session', receive: canTake })
+    const busy = deps.isBusy()
+    const canTake = pending === null && (owed ?? []).length === 0 && !isStopped && !busy
+    const answer = await call('poll', { connection, secret, turn: 'session', receive: canTake, ...(takesTurnRunning ? { turnRunning: busy } : {}) })
     if (answer === null || answer.status >= 500) {
       // The page may be back; a lease that ran out is registered again, with no message resent.
       if (now >= (await state()).leaseUntil) address = null

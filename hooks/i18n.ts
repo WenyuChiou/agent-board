@@ -1322,6 +1322,7 @@ export const ZH_TW = {
   serveSent: (_agent: string, reply: string): string => (reply === '' ? '已送出。' : `已送出，回覆：${reply}`),
   serveSendFailed: (agent: string, why: string): string => `沒傳到 ${agent}：${why}`,
   serveSendBusy: '另一則訊息正在送往這個對話，等它回完再傳。',
+  serveClaudeDoneWorking: 'Claude 正在做，等它做完再傳。',
   serveSendHeld: (button: string): string => `等它回完，或按「${button}」，就能再傳。`,
   serveSendHeldOther: (button: string): string => `另一則訊息還佔著這個對話：等它回完，或按「${button}」，才能再傳。`,
   serveSendHeldMany: '不只一則訊息佔著這個對話：每一則都等它回完，或按它的按鈕，才能再傳。',
