@@ -4791,8 +4791,6 @@ const sessionEnvOf = async ($: EngineInterface): Promise<SessionEnv> => {
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
-    isTurnRunning = false
-    isSessionOver = false
     isInteractiveSession = e.isInteractive !== false
     hasDesktopSurface = isInteractiveSession && e.surface === 'desktop'
     isRunSession = !isInteractiveSession
