@@ -54,7 +54,7 @@ import { folderIdentity, matchesFolderIdentity } from './folder-identity'
 import { appendJournal, journalLine, journalPath } from '../hooks/journal'
 import { currentPart } from '../hooks/retention'
 import { isQuestionToldDone, lastQuestion } from '../hooks/digest'
-import { antigravityMarkedLines, antigravityProcessClaim, isSessionAntigravityTranscript, MARK_PREFIX, resolveAntigravityTitle } from './antigravity-meta'
+import { antigravityMarkedLines, antigravityProcessClaim, isSessionAntigravityTranscript, MARK_PREFIX, resolveAntigravityTitle, UNCHECKED_PREFIX } from './antigravity-meta'
 
 type Json = Record<string, unknown>
 type Manifest = { files: Record<string, string>; groups: Record<string, unknown>; foreignGroups: Record<string, unknown> }
@@ -179,6 +179,9 @@ const MARK_LIMIT = 4096
 const MARK_INPUT_LIMIT = 1024 * 1024
 const MARK_MAX_AGE = 24 * 60 * 60 * 1000
 const MARK_LINE = /^AGENT_BOARD_REPORT_V1 ([a-zA-Z0-9][a-zA-Z0-9_-]{5,127}) ([0-9a-f]{16}) (\d{1,15}) (\d{1,7}) ([0-9a-f]{16}) ([A-Za-z0-9_-]+)$/
+// A report command that may not even open this script prints the same fields under a prefix of their own (#2549). A marked line has passed
+// the board's check of its plan, and this one has not, so the two are read, applied and dropped apart.
+const UNCHECKED_LINE = new RegExp(MARK_LINE.source.replace(MARK_PREFIX, UNCHECKED_PREFIX))
 // Only the board Antigravity's setup recorded keeps a refused report, named by that exact path: the hook's own command
 // gives it to the hook and to the report command it hands the model, so both name it alike with no lookup of the path
 // that could answer two ways. Another spelling, a board setup did not record, or a folder that is not there names
@@ -193,8 +196,8 @@ const markLine = (session: string, board: string, at: number, raw: Json): string
   const line = `${MARK_PREFIX}${session} ${board} ${at} ${text.length} ${hash(text).slice(0, 16)} ${deflateRawSync(text).toString('base64url')}`
   return text.length <= MARK_INPUT_LIMIT && Buffer.byteLength(line) <= MARK_LIMIT ? line : undefined
 }
-const readMark = (line: string): { session: string; board: string; at: number; raw: Json } | undefined => {
-  const match = line.length <= MARK_LIMIT ? MARK_LINE.exec(line) : null
+const readMark = (line: string, pattern = MARK_LINE): { session: string; board: string; at: number; raw: Json } | undefined => {
+  const match = line.length <= MARK_LIMIT ? pattern.exec(line) : null
   if (match === null) return undefined
   try {
     const size = Number(match[4])
@@ -1916,6 +1919,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // as the report it was, with its own time (#1384). The conversation's `reportedAt` in its session record keeps it from
     // being applied twice or over a newer report. A board that cannot take it yet leaves it for the next hook; a report the board refuses is
     // dropped. Where the read ended is kept, so the next hook reads only what came after.
+    // Whether this hook ran a marked report. A hook runs one report at most, so an unchecked one then waits for the next hook (#2549).
+    let isMarkedRun = false
     const bringMarkedReport = async (conversation: string): Promise<void> => {
       const path = raw.transcriptPath
       // The data folder can serve more than one board: each board reads the conversation's lines from where it last ended.
@@ -1932,11 +1937,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (read === null) return
       if (read.stray > 0) logPendingDrop(home, { agent, event: current?.event }, 'MARK_OUTSIDE_OUTPUT')
       const now = Date.now()
-      const marks = read.lines.map(readMark).filter((one): one is NonNullable<ReturnType<typeof readMark>> => one !== undefined && one.session === conversation && one.at <= now && now - one.at <= MARK_MAX_AGE)
+      const marks = read.lines.map(line => readMark(line)).filter((one): one is NonNullable<ReturnType<typeof readMark>> => one !== undefined && one.session === conversation && one.at <= now && now - one.at <= MARK_MAX_AGE)
       const mark = marks.filter(one => one.board === board).at(-1)
       // Lines for this conversation that name only another board are logged, so a board named two ways shows up.
       if (mark === undefined && marks.length > 0) logPendingDrop(home, { agent, event: current?.event }, 'MARK_OTHER_BOARD')
       if (mark !== undefined) {
+        isMarkedRun = true
         try {
           await runCodexLocal(['--codex-report', '--agent', 'antigravity', '--session', conversation, '--progress-file', progress, '--home', home, '--data-dir', root,
             '--hook-started', String(mark.at), '--hook-deadline', String(Math.min(hookDeadline - 1500, Date.now() + 900)), '--marked-report'], boardPath, s, mark.raw)
@@ -1953,6 +1959,45 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         atomic(offsetFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)
       } catch {}
     }
+    // The board that a report command's own line names (#2549): the one of the hook that hands the command out, and of the hook that brings
+    // the line in. No install record is asked, as the connector of the Claude Code plugin writes none.
+    const uncheckedBoard = (): string | undefined => boardOf(progress, progress)
+    // Brings in the report of the command's own line, with a place of its own for where the read ended (#2549). A line may have to wait, so
+    // without a place the read starts at the beginning, not at the last 256 KiB. The board may refuse the plan, so the latest report
+    // counts and the rest is dropped with it; a refusal is logged when the place is saved. Which of the two kinds is read first does not
+    // matter: a report replaces the one before it, and an older one that comes later changes nothing.
+    const bringUncheckedReport = async (conversation: string): Promise<void> => {
+      const path = raw.transcriptPath, board = uncheckedBoard()
+      if (board === undefined) return
+      const placeFile = join(root, 'antigravity-reports', `${hash(`antigravity:${conversation}:${board}:unchecked`)}.json`)
+      let from = 0
+      try {
+        const kept = object(JSON.parse(readLocal(placeFile) ?? '{}'))
+        if (kept.version === 1 && typeof path === 'string' && kept.file === resolve(path) && Number.isSafeInteger(kept.offset) && Number(kept.offset) >= 0) from = Number(kept.offset)
+      } catch {}
+      const read = antigravityMarkedLines(path, conversation, home, from, UNCHECKED_PREFIX)
+      if (read === null) return
+      const now = Date.now()
+      const lines = read.lines.map(line => readMark(line, UNCHECKED_LINE)).filter((one): one is NonNullable<ReturnType<typeof readMark>> => one !== undefined && one.session === conversation && one.at <= now && now - one.at <= MARK_MAX_AGE)
+      const last = lines.filter(one => one.board === board).reduce<typeof lines[number] | undefined>((best, one) => best !== undefined && best.at > one.at ? best : one, undefined)
+      let dropped = last === undefined && lines.length > 0 ? 'MARK_OTHER_BOARD' : undefined
+      if (last !== undefined) {
+        try {
+          await runCodexLocal(['--codex-report', '--agent', 'antigravity', '--session', conversation, '--progress-file', progress, '--home', home, '--data-dir', root,
+            '--hook-started', String(last.at), '--hook-deadline', String(Math.min(hookDeadline - 1500, Date.now() + 900)), '--marked-report'], boardPath, s, last.raw)
+        } catch (error) {
+          const code = (error as { code?: unknown } | null)?.code
+          if (isBusy(error) || isDenied(error) || error instanceof Error && error.message === 'HOOK_TIMEOUT' || typeof code === 'string' && /^E[A-Z0-9]+$/.test(code)) return
+          dropped = 'MARK_REFUSED'
+        }
+      }
+      if (read.lines.length === 0 && (read.size < 256 * 1024 || read.end === from)) return
+      try {
+        mkdirSync(dirname(placeFile), { recursive: true })
+        atomic(placeFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)
+      } catch { return }
+      if (dropped !== undefined) logPendingDrop(home, { agent, event: current?.event }, dropped)
+    }
     if (mode === '--agent-status' && agent === 'antigravity' && (current?.event === 'StopWait' || current?.event === 'StopHold')) {
       const delivered = await deliverAntigravityStopWait({
         session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline,
@@ -1965,7 +2010,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline })
       return true
     }
-    if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)
+    if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) {
+      await bringMarkedReport(current.session)
+      if (!isMarkedRun) await bringUncheckedReport(current.session)
+    }
     let delay = 50
     let processed = 0
     let report: CodexReport | undefined
@@ -2095,10 +2143,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const event = String(agent === 'antigravity' ? current.event ?? '' : raw.hook_event_name ?? raw.hookEventName ?? '')
     const isStart = current.event === 'SessionStart'
     const isFirst = current.event === 'PreInvocation' && (raw.invocationNum === 0 || isFirstSessionEvent)
+    // The command gets the start of its own line only from a hook that has just read this conversation's transcript as the hook that looks
+    // for the line will read it; else it fails as ever when it may not open this script (#2549).
+    const ownBoard = agent === 'antigravity' && (isStart || isFirst) && antigravityMarkedLines(raw.transcriptPath, session, home, undefined, UNCHECKED_PREFIX) !== null ? uncheckedBoard() : undefined
     const base = agent === 'codex' ? isDeliverOnly ? null : codexStartNote(raw, current.run, session, progress, s) : agent === 'antigravity' && (isStart || isFirst) ? s.localAgentAntigravityContext(boardRun(process.argv[1] ?? script, [
       '--codex-report', '--agent', 'antigravity', '--session', session,
       '--progress-file', progress, '--home', home, '--data-dir', root,
-    ])) : null
+    ], ownBoard === undefined ? undefined : `${UNCHECKED_PREFIX}${session} ${ownBoard} `)) : null
     const isAnswered = await deliverTurnEvent({
       mode, agent, event, session, report, isWriteFailed: writeFailure !== undefined, raw, folder: current.folder, base, progress, home, root, hookDeadline, hookStarted: started, s, seq: turnSeq, workerAccepts, isDeliverOnly,
       isAppQuestionWritten: isAppStop && isBoardWritten && report?.asked !== undefined && report.turn === raw.turn_id && report.state === 'waiting',

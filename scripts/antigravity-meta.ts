@@ -611,14 +611,17 @@ export const antigravityReplyFirstLines = (path: unknown, from?: number, isInput
 }
 
 export const MARK_PREFIX = 'AGENT_BOARD_REPORT_V1 '
+// The line of a report command that could not even open the board script (#2549): no board has checked its plan.
+export const UNCHECKED_PREFIX = 'AGENT_BOARD_UNCHECKED_V1 '
 const OUTPUT_HEADER = 'Command output:\n'
 // The marked lines of reports agy's terminal sandbox refused (#1384), from the conversation's own transcript only. agy
 // keeps a command's output in a finished GENERIC entry of the model's, after its "Command output:" header; a marked line
 // anywhere else (a reply, a prompt, a command's own text) is counted in `stray` and not returned. With `from` (where the
 // last read ended, still within the file) it reads forward up to 8 MiB; without it, or when the file is now shorter, the
-// last 256 KiB. Only whole lines are read, and `end` is where the next read starts. null when the file is not this
-// conversation's transcript or cannot be read.
-export const antigravityMarkedLines = (path: unknown, conversationId: string, home: string, from?: number): { lines: string[]; stray: number; end: number } | null => {
+// last 256 KiB. Only whole lines are read, and `end` is where the next read starts; `size` is how much this one read. An
+// entry longer than 8 MiB is passed over: `end` then lies inside it, and the next read leaves its rest out. null when the
+// file is not this conversation's transcript or cannot be read. Each call reads the lines of one prefix.
+export const antigravityMarkedLines = (path: unknown, conversationId: string, home: string, from?: number, prefix = MARK_PREFIX): { lines: string[]; stray: number; end: number; size: number } | null => {
   if (!isSessionAntigravityTranscript(path, conversationId, home)) return null
   try {
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
@@ -630,23 +633,26 @@ export const antigravityMarkedLines = (path: unknown, conversationId: string, ho
       const size = Math.min(stat.size - start, isForward ? MAX_ACK_READ_BYTES : MAX_TRANSCRIPT_HEAD_BYTES)
       const bytes = Buffer.alloc(size)
       if (size > 0 && readSync(fd, bytes, 0, size, start) !== size) return null
-      // A read that starts inside the file starts mid-line; a last line with no line break may still be written.
-      const first = !isForward && start > 0 ? bytes.indexOf(0x0a) + 1 : 0
+      // Behind anything but a line break a read starts mid-line; a last line with no line break may still be written.
+      const before = Buffer.alloc(1, 0x0a)
+      if (start > 0 && readSync(fd, before, 0, 1, start - 1) !== 1) return null
+      const isMidLine = before[0] !== 0x0a
+      const first = isMidLine ? bytes.indexOf(0x0a) + 1 : 0
       const last = bytes.lastIndexOf(0x0a)
-      if (first === 0 && start > 0 && !isForward || last < first) return { lines: [], stray: 0, end: start + first }
+      if (isMidLine && first === 0 || last < first) return { lines: [], stray: 0, end: start + (first === 0 && size === MAX_ACK_READ_BYTES ? size : first), size }
       const lines: string[] = []
       let stray = 0
       for (const line of bytes.subarray(first, last + 1).toString('utf8').split(/\r?\n/)) {
-        if (!line.includes(MARK_PREFIX.trim())) continue
+        if (!line.includes(prefix.trim())) continue
         const entry = entryOf(line)
         const content = typeof entry?.content === 'string' ? entry.content.replace(/\r\n/g, '\n') : ''
         const header = content.indexOf(OUTPUT_HEADER)
         const isOutput = entry?.source === 'MODEL' && entry.type === 'GENERIC' && entry.status === 'DONE' && (header === 0 || header > 0 && content[header - 1] === '\n')
-        const found = isOutput ? content.slice(header + OUTPUT_HEADER.length).split('\n').filter(one => one.startsWith(MARK_PREFIX)) : []
+        const found = isOutput ? content.slice(header + OUTPUT_HEADER.length).split('\n').filter(one => one.startsWith(prefix)) : []
         lines.push(...found)
         if (found.length === 0) stray += 1
       }
-      return { lines, stray, end: start + last + 1 }
+      return { lines, stray, end: start + last + 1, size }
     } finally { closeSync(fd) }
   } catch { return null }
 }
