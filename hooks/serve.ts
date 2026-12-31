@@ -3008,6 +3008,12 @@ const PAGE_SCRIPT = String.raw`
     var box = add(el('div', 'receipt-box'), el('p', 'receipt t-wait', held.isGoing ? w('serveSendBusy') : held.isMany ? w('serveSendHeldMany') : w('serveSendHeldOther', word)));
     return held.ends ? add(box, add(el('div', 'acts'), dismissButton(word, held, key, true))) : box;
   }
+  // What a card sent last, when this receipt is that message's own. Another sender's message to the same session has nothing
+  // here to repeat or copy (#2265).
+  function lastSent(receipt, key) {
+    var last = key && sentLast[key];
+    return last && sentText[receipt.id] === last.text ? last : null;
+  }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
@@ -3020,7 +3026,7 @@ const PAGE_SCRIPT = String.raw`
     var line = shownLine(receipt);
     if (!line) return null;
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
-    var last = key && sentLast[key];
+    var last = lastSent(receipt, key);
     // The hub lets go of a finished message's words; this page may still hold them.
     var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
@@ -3045,7 +3051,7 @@ const PAGE_SCRIPT = String.raw`
     var isFailed = receipt.isFailed === true;
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
-    var last = key && sentLast[key];
+    var last = lastSent(receipt, key);
     var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     if (isSurfaceLost) {
       var acts = add(el('div', 'acts'), words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null, dismissButton(w('messageTakeBack'), receipt, key));
