@@ -1964,8 +1964,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const uncheckedBoard = (): string | undefined => boardOf(progress, progress)
     // Brings in the report of the command's own line, with a place of its own for where the read ended (#2549). A line may have to wait, so
     // without a place the read starts at the beginning, not at the last 256 KiB. The board may refuse the plan, so the latest report
-    // counts and the rest is dropped with it; a refusal is logged when the place is saved. Which of the two kinds is read first does not
-    // matter: a report replaces the one before it, and an older one that comes later changes nothing.
+    // counts and the rest is dropped with it; a refusal is logged when the place is saved. An older marked line that a hook reads after a
+    // later unchecked report changes nothing.
     const bringUncheckedReport = async (conversation: string): Promise<void> => {
       const path = raw.transcriptPath, board = uncheckedBoard()
       if (board === undefined) return
@@ -1977,8 +1977,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       } catch {}
       const read = antigravityMarkedLines(path, conversation, home, from, UNCHECKED_PREFIX)
       if (read === null) return
+      // Of a transcript that is now shorter than the saved place nothing is brought in, as a hook may have dropped it before. The search
+      // goes on from its end.
+      const isShorter = read.end < from
       const now = Date.now()
-      const lines = read.lines.map(line => readMark(line, UNCHECKED_LINE)).filter((one): one is NonNullable<ReturnType<typeof readMark>> => one !== undefined && one.session === conversation && one.at <= now && now - one.at <= MARK_MAX_AGE)
+      const lines = (isShorter ? [] : read.lines).map(line => readMark(line, UNCHECKED_LINE)).filter((one): one is NonNullable<ReturnType<typeof readMark>> => one !== undefined && one.session === conversation && one.at <= now && now - one.at <= MARK_MAX_AGE)
       const last = lines.filter(one => one.board === board).reduce<typeof lines[number] | undefined>((best, one) => best !== undefined && best.at > one.at ? best : one, undefined)
       let dropped = last === undefined && lines.length > 0 ? 'MARK_OTHER_BOARD' : undefined
       if (last !== undefined) {
@@ -1991,7 +1994,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           dropped = 'MARK_REFUSED'
         }
       }
-      if (read.lines.length === 0 && (read.size < 256 * 1024 || read.end === from)) return
+      if (read.lines.length === 0 && !isShorter && (read.size < 256 * 1024 || read.end === from)) return
       try {
         mkdirSync(dirname(placeFile), { recursive: true })
         atomic(placeFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)

@@ -3,7 +3,7 @@ import { placedIn, refuseFlush, watchPlaced } from './helpers/flushed-writes.mjs
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { createRequire, registerHooks } from 'node:module'
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { availableParallelism, constants, homedir, setPriority, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { beforeEach, test as nodeTest } from 'node:test'
@@ -24906,6 +24906,29 @@ test('the rest of an entry longer than one read is not read as an entry (#2549)'
       assert.match(a.text(), new RegExp(`### ${title}\\n`), kind)
       assert.doesNotMatch(a.text(), /Synthetic rest/, kind)
     }
+  })
+})
+
+test('a transcript that was cut gives no dropped line back and loses no later one (#2549)', async () => {
+  for (const isEmpty of [true, false]) await fixture(f => {
+    const a = setup2549(f), at = Date.now() - 5000
+    const read = () => { assert.equal(a.hook().status, 0); return JSON.parse(readFileSync(placeOf2549(f, a.conv, a.progress), 'utf8')).offset }
+    a.output(`${a.line(at, plan2549('Synthetic dropped'))}\n`)
+    const cut = statSync(a.transcript).size
+    for (let index = 0; index < 5; index++) a.output('x'.repeat(100 * 1024))
+    a.output(`${a.line(at + 1000, badPlan2549)}\n`)
+    const old = read()
+    assert.equal(old, statSync(a.transcript).size)
+    assert.equal(dropped2549(f, 'MARK_REFUSED'), 1)
+    truncateSync(a.transcript, isEmpty ? 0 : cut)
+    assert.equal(read(), isEmpty ? 0 : cut)
+    a.output(`${a.line(at + 2000, plan2549('Synthetic later'))}\n`)
+    while (statSync(a.transcript).size <= old) a.output('x'.repeat(100 * 1024))
+    assert.doesNotMatch(a.text(), /Synthetic dropped/)
+    read()
+    assert.match(a.text(), /### Synthetic later\n/)
+    assert.equal(a.reportedAt(), at + 2000)
+    assert.equal(dropped2549(f, 'MARK_REFUSED'), 1)
   })
 })
 
