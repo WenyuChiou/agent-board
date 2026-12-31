@@ -3432,6 +3432,7 @@ const PAGE_SCRIPT = String.raw`
   var railTransferredKey = '';
   takeHeld();
   var railItems = Object.create(null);
+  var railDrawnKey = '';
   function isWideDetail() { return typeof window.innerWidth === 'number' && window.innerWidth >= 1440; }
   function isPhoneDetail() { return typeof window.innerWidth === 'number' && window.innerWidth < 640; }
   function hasCardPanel() { return isWideDetail() || isPhoneDetail(); }
@@ -3533,6 +3534,9 @@ const PAGE_SCRIPT = String.raw`
     if (!shell || !rail) return;
     document.querySelectorAll('.row.selected, .card.selected').forEach(function (node) { toggleClass(node, 'selected', false); });
     var entry = selectedKey && railItems[selectedKey];
+    // While the row's shelf loads, the panel stays as it was, with the words and the cursor in it (#2467).
+    if (!entry && selectedKey && isWideDetail() && railDrawnKey === selectedKey && pg.lis.some(function (one) { return one.key === selectedKey && shelfLoading(one.list); })) return;
+    railDrawnKey = entry && isWideDetail() ? selectedKey : '';
     var isSheet = Boolean(entry && isPhoneDetail() && entry.kind === 'card');
     shell.setAttribute('data-sheet', isSheet ? '1' : '');
     document.getElementById('stage').inert = isSheet;
@@ -5996,7 +6000,8 @@ const PAGE_SCRIPT = String.raw`
       delete hideWaiting[key];
       if (!resultSlots[key] && results[key] && (results[key].pending || results[key].text === w('pressTimedOut'))) delete results[key];
     });
-    if (selectedKey && !railItems[selectedKey] && !pg.lis.some(function (one) { return one.key === selectedKey && !shelfReady(one.list); })) selectedKey = '';
+    // A row that moved to a shelf whose new rows have not come is still the panel's row (#2467).
+    if (selectedKey && !railItems[selectedKey] && !pg.lis.some(function (one) { return one.key === selectedKey && (!shelfReady(one.list) || isWideDetail() && shelfWaits(one)); })) selectedKey = '';
     renderDetailRail();
     drawLostResults();
     // A folded or filtered row can lack a slot while its card still exists. Keep the result
