@@ -62,7 +62,7 @@ const pageFunction = name => {
   return page.slice(start, page.indexOf('\n  }\n', start) + 4)
 }
 const selector = page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0]
-  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
+  + ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function retryButton(') ? ['retryButton'] : []), 'shownLine', 'endWord', 'endButton', 'claudeReceipt', 'receiptLine'].map(pageFunction).join('\n')
 const node = (tag, cls, text) => {
   const one = { tag, cls, text, children: [], attributes: {} }
   one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -70,7 +70,7 @@ const node = (tag, cls, text) => {
 }
 const pageScope = {
   el: node, add: (parent, ...kids) => { parent.children.push(...kids.filter(Boolean)); return parent }, w: key => key, button: () => node('button'),
-  dismissButton: () => node('button'), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent, sentLast: {}, messageAttempts: {}, sentText: {},
+  dismissButton: () => node('button'), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent, pg: { sources: {} }, sentLast: {}, messageAttempts: {}, sentText: {},
 }
 runInNewContext(selector, pageScope)
 // The card's receipt element, and its line: the element's text.

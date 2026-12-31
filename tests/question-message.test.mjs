@@ -12,8 +12,9 @@ registerHooks({ resolve(specifier, context, next) {
 
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
-const { serveModel, servePage } = await import('../hooks/serve.ts')
-const { SURFACE_IDS, claimMessages, messageReceipt, queueMessage } = await import('../hooks/messaging.ts')
+const { cardSendKey, sendKey, serveModel, servePage } = await import('../hooks/serve.ts')
+const { MAILBOX_LEASE_MS, SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, pruneMessages, queueMessage } = await import('../hooks/messaging.ts')
+const { enrollMailbox, takeMailboxMessage } = await import('../hooks/hook-messages.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
 
@@ -142,4 +143,378 @@ test('#1579 a message whose POST replies never arrive still offers its answers a
   assert.ok(labels.includes('Port 3000') && labels.includes('8080'), labels.join(' | '))
   const receiptHide = page.cards().flatMap(card => page.buttons(card)).filter(one => one.textContent === EN.answeredHide && shown(page, one) && one.parentNode?.parentNode?.className === 'receipt-box')
   assert.deepEqual(receiptHide, [])
+})
+
+// #2265 (owner, 2026-12-05: "a stuck card can be sent to the stuck agent's own session"): a task with a blocked step
+// stands under Needs you instead of in its list, so its card takes the next instruction as the task's row does.
+const STUCK = '- [!] Install the tool — no access'
+const taskFile = (steps, state = 'waiting', agent = 'claude', resume = `${agent}-session`) => `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${resume} state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic install\n${steps}\n<!-- /auto session=abcdef01 -->\n`
+const taskModel = (steps, { messages = [], connections = [connection], mailboxes, isLan = false, allowsResume = false, state, agent, resume, sending = [] } = {}) =>
+  serveModel(buildView(parseProgress(taskFile(steps, state, agent, resume)), [], null, now, 0, {}, EN), [], EN, new Set(sending), isLan, { connections, messages, mailboxes }, allowsResume, group)
+const answering = answer => async () => ({ ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer })
+const openStuck = async (model, answer = { ok: true }) => {
+  const page = await pageDom(servePage(EN, 'synthetic'), model, answering(answer))
+  assert.equal(page.cards().length, 1)
+  return page
+}
+const sendButton = (page, card, name = 'Claude') => page.buttons(card).find(one => one.textContent === EN.serveSend(name))
+const timesIn = (text, part) => text.split(part).length - 1
+// The message a press on the page stored, as the board keeps it.
+const storedMessage = (id, text, status = 'queued') => {
+  const sent = queueMessage({ messages: [] }, { id, target: connection.id, turn: connection.turn, text }, 'board', connection, now).state
+  if (status === 'queued') return sent.messages
+  const accepted = messageReceipt(claimMessages(sent, connection, now + 1, 'abcdef').state, connection, { id, nonce: 'abcdef', status: 'accepted' }, now + 2)
+  return status === 'accepted' ? accepted.messages : messageReceipt(accepted, connection, { id, nonce: 'abcdef', status: 'acknowledged', reply: 'ACK abcdef' }, now + 3).messages
+}
+
+test('a stuck card of a connected session has one message box and the line that says how a message arrives (#2265)', async () => {
+  const model = taskModel(STUCK), page = await openStuck(model), card = page.cards()[0]
+  assert.deepEqual(model.view.needs.cards.map(one => one.kind), ['stuck'])
+  assert.equal(page.inputs(card).length, 1)
+  assert.equal(page.inputs(card)[0].placeholder, EN.serveMessagePlaceholder('Claude Code'))
+  assert.equal(page.buttons(card).filter(one => one.textContent === EN.serveSend('Claude')).length, 1)
+  assert.equal(sendButton(page, card).disabled, false)
+  const row = model.groups[0].rows[0]
+  assert.notEqual(row.lineText, '')
+  assert.equal(timesIn(card.readText, row.lineText), 1)
+  assert.ok(card.readText.includes('no access'))
+})
+
+test('a message written on a stuck card goes to the session of its own row (#2265)', async () => {
+  const model = taskModel(STUCK), row = model.groups[0].rows[0], page = await openStuck(model)
+  page.inputs(page.cards()[0])[0].value = 'Use the copy in the tools folder'
+  sendButton(page, page.cards()[0]).click()
+  await page.flush()
+  assert.equal(page.requests.length, 1)
+  const { id, ...body } = page.requests[0].body
+  assert.match(id, /\S/)
+  assert.equal(page.requests[0].path, '/api/act')
+  assert.deepEqual(body, { key: row.key, type: 'message', text: 'Use the copy in the tools folder', session: 'claude-session', asked: '', fp: row.fp, connection: 'c1', turn: 'session' })
+  assert.equal(page.inputs(page.cards()[0])[0].value, '')
+})
+
+test('a refused message from a stuck card stays in its box (#2265)', async () => {
+  const model = taskModel(STUCK), page = await openStuck(model, { ok: false, note: 'Synthetic refusal' })
+  page.inputs(page.cards()[0])[0].value = 'Synthetic words'
+  sendButton(page, page.cards()[0]).click()
+  await page.flush()
+  const card = page.cards()[0]
+  assert.ok(card.readText.includes('Synthetic refusal'), card.readText)
+  assert.equal(page.inputs(card)[0].value, 'Synthetic words')
+  assert.deepEqual(model.view.needs.handled, [])
+})
+
+test('after a send a stuck card keeps its box with Send off and shows the status once (#2265)', async () => {
+  const page = await openStuck(taskModel(STUCK))
+  page.inputs(page.cards()[0])[0].value = 'Synthetic words'
+  sendButton(page, page.cards()[0]).click()
+  await page.flush()
+  const id = page.requests[0].body.id
+  const during = taskModel(STUCK, { messages: storedMessage(id, 'Synthetic words') })
+  assert.deepEqual(during.view.needs.handled, [during.view.needs.cards[0].key])
+  await page.redraw(during)
+  const card = page.cards().find(one => page.inputs(one).length > 0)
+  assert.equal(page.inputs(card).length, 1)
+  assert.equal(sendButton(page, card).disabled, true)
+  assert.equal(timesIn(card.readText, EN.statusQueued(EN.statusWhenNow)), 1, card.readText)
+  assert.equal(page.buttons(card).filter(one => one.textContent === EN.messageTakeBack).length, 1)
+  // Once the session has taken the message and is still stuck, the next one can be sent.
+  const after = taskModel(STUCK, { messages: storedMessage(id, 'Synthetic words', 'acknowledged') })
+  assert.deepEqual(after.view.needs.handled, [])
+  await page.redraw(after)
+  assert.equal(sendButton(page, page.cards()[0]).disabled, false)
+})
+
+test('a stuck card says why its queued message waits (#2265)', async () => {
+  const busy = { ...connection, reason: 'busy' }
+  const model = taskModel(STUCK, { messages: storedMessage('SYNTHETIC-1', 'Synthetic words'), connections: [busy] })
+  const page = await openStuck(model), text = page.cards()[0].readText
+  assert.equal(timesIn(text, EN.serveHoldBusy), 1, text)
+})
+
+test('a stuck card of a session the board cannot write to now offers Copy and no Send (#2265)', async () => {
+  const model = taskModel(STUCK, { connections: [], state: 'working' }), row = model.groups[0].rows[0]
+  const page = await openStuck(model), card = page.cards()[0]
+  assert.equal(page.inputs(card).length, 1)
+  assert.equal(sendButton(page, card), undefined)
+  assert.equal(page.buttons(card).filter(one => one.textContent === EN.pgCopyAnswer).length, 1)
+  assert.notEqual(row.info, '')
+  assert.equal(timesIn(card.readText, row.info), 1, card.readText)
+  // An agent whose row says nothing about it has the same Copy box, also without a line above it.
+  const other = await openStuck(taskModel(STUCK, { connections: [], agent: 'gemini' })), buttons = other.buttons(other.cards()[0]).map(one => one.textContent)
+  assert.equal(other.inputs(other.cards()[0]).length, 1)
+  assert.deepEqual([buttons.includes(EN.pgCopyAnswer), buttons.some(label => label.startsWith(EN.serveSend('')))], [true, false])
+  // On a board that may resume conversations by itself, such an agent's row has no box, and neither has its card.
+  const resuming = await openStuck(taskModel(STUCK, { connections: [], agent: 'gemini', allowsResume: true }))
+  assert.equal(resuming.inputs(resuming.cards()[0]).length, 0)
+})
+
+// The board's store while one session takes, answers or refuses the messages that the page and another sender put into it.
+const messageStore = (target = connection) => {
+  let store = { messages: [] }, at = now
+  const step = change => { store = change(store, ++at); return store.messages }
+  const receipt = (id, status, nonce) => (state, time) => messageReceipt(state, target, { id, nonce, status, ...(status === 'acknowledged' ? { reply: `ACK ${nonce}` } : {}) }, time)
+  const claim = nonce => step((state, time) => claimMessages(state, target, time, nonce).state)
+  const send = (id, text, answers) => step((state, time) => queueMessage(state, { id, target: target.id, turn: target.turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', target, time).state)
+  return {
+    send,
+    messages: () => store.messages,
+    // What the board answers a press with once it has stored its message.
+    answer: ({ id, text }) => ({ ok: true, note: EN.statusQueued(EN.statusWhenNow), receipt: send(id, text).at(-1) }),
+    take: (id, text) => { send(id, text); claim('abcdef'); step(receipt(id, 'accepted', 'abcdef')); return step(receipt(id, 'acknowledged', 'abcdef')) },
+    refuse: (id, text, answers) => { send(id, text, answers); claim('fedcba'); return step(receipt(id, 'rejected', 'fedcba')) },
+  }
+}
+const labelled = (page, card, label) => page.buttons(card).filter(one => one.textContent === label)
+const sendWords = async (page, card, words, name) => {
+  page.inputs(card)[0].value = words
+  sendButton(page, card, name).click()
+  await page.flush()
+  return page.requests.at(-1).body.id
+}
+
+test('a stuck card offers Send again only for the message its status is about (#2265)', async () => {
+  // The same box in the task's row follows the same rule.
+  for (const [steps, state] of [[STUCK, 'waiting'], ['- [~] Install the tool', 'working']]) {
+    const store = messageStore(), draw = messages => taskModel(steps, { state, messages })
+    const page = await openStuck(draw([])), offers = () => [EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, page.cards()[0], label).length)
+    await page.redraw(draw(store.take(await sendWords(page, page.cards()[0], 'First words'), 'First words')))
+    // Another sender's message to the same session is refused: its status shows, and nothing of this page is there to repeat.
+    const refused = draw(store.refuse('SYNTHETIC-OTHER', 'Other words'))
+    assert.equal(refused.groups[0].rows[0].receipt.id, 'SYNTHETIC-OTHER')
+    await page.redraw(refused)
+    assert.deepEqual(offers(), [0, 0], steps)
+    // The page's own message, refused, is offered again with its words, as a message of its own.
+    const id = await sendWords(page, page.cards()[0], 'Third words')
+    await page.redraw(draw(store.refuse(id, 'Third words')))
+    assert.deepEqual(offers(), [1, 1], steps)
+    labelled(page, page.cards()[0], EN.serveCopyMessage)[0].click()
+    await page.flush()
+    assert.deepEqual(page.copied, ['Third words'], steps)
+    labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+    await page.flush()
+    assert.deepEqual(page.requests.map(one => one.body.text), ['First words', 'Third words', 'Third words'], steps)
+    assert.equal(new Set(page.requests.map(one => one.body.id)).size, 3, steps)
+  }
+})
+
+test('a Take back that comes too late offers no words to send again (#2265)', async () => {
+  for (const [steps, state] of [[STUCK, 'waiting'], ['- [~] Install the tool', 'working']]) {
+    const store = messageStore(), draw = messages => taskModel(steps, { state, messages })
+    // The other sender's message is finished when the press arrives, which the board refuses.
+    const page = await pageDom(servePage(EN, 'synthetic'), draw([]), async request => answering(request.path === '/api/messages/dismiss' ? { ok: false, error: 'MESSAGE_FINISHED' } : { ok: true })())
+    await page.redraw(draw(store.take(await sendWords(page, page.cards()[0], 'First words'), 'First words')))
+    await page.redraw(draw(store.send('SYNTHETIC-OTHER', 'Other words')))
+    labelled(page, page.cards()[0], EN.messageTakeBack)[0].click()
+    await page.flush()
+    assert.deepEqual(page.requests.at(-1), { path: '/api/messages/dismiss', body: { id: 'SYNTHETIC-OTHER' } })
+    assert.ok(page.cards()[0].readText.includes(EN.pressFailed), page.cards()[0].readText)
+    assert.deepEqual([EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, page.cards()[0], label).length), [0, 0], steps)
+  }
+})
+
+test('the same words sent from a stuck card and as an answer stay two messages (#2265)', async () => {
+  const store = messageStore(), page = await openStuck(taskModel(STUCK))
+  const first = await sendWords(page, page.cards()[0], '8080')
+  // The session took the words, is still stuck, and now asks a question too.
+  const both = `${STUCK}\n- [?] Port 3000 or 8080?`, asking = taskModel(both, { messages: store.take(first, '8080') })
+  await page.redraw(asking)
+  const question = () => page.cards().find(card => card.readText.includes('Port 3000 or 8080?')), stuck = () => page.cards().find(card => card !== question())
+  labelled(page, question(), '8080')[0].click()
+  labelled(page, question(), '↑')[0].click()
+  await page.flush()
+  const { id, asked, text } = page.requests.at(-1).body
+  assert.deepEqual([page.requests.length, asked, text], [2, 'Port 3000 or 8080?', '8080'])
+  // The answer is refused: its own card offers it again, and the stuck card, which shows the same status, does not.
+  await page.redraw(taskModel(both, { messages: store.refuse(id, '8080', asking.asks[0].questionId) }))
+  assert.ok(stuck().readText.includes(EN.statusNotDelivered(EN.statusWhyRefused)), stuck().readText)
+  assert.deepEqual([question(), stuck()].map(card => labelled(page, card, EN.serveRetry).length), [1, 0])
+})
+
+// A stuck card, and the same box in the task's row.
+const BOXES = [[STUCK, 'waiting'], ['- [~] Install the tool', 'working']]
+// A POST that the test answers later, or never.
+const later = () => {
+  let answer
+  const held = new Promise(resolve => { answer = value => answering(value)().then(resolve) })
+  held.isHeld = true
+  return { held, answer }
+}
+
+test('an old Send again pressed before the next draw repeats nothing once the card has sent something else (#2265)', async () => {
+  for (const [steps, state] of BOXES) for (const isStored of [true, false]) {
+    const store = messageStore(), draw = messages => taskModel(steps, { state, messages }), second = later()
+    let answer
+    const page = await pageDom(servePage(EN, 'synthetic'), draw([]), ({ body }) => {
+      if (body.text === 'First words') return answering({ ok: true })()
+      answer = () => store.answer(body)
+      return isStored ? answering(answer())() : second.held
+    })
+    const card = () => page.cards()[0]
+    const first = await sendWords(page, card(), 'First words')
+    await page.redraw(draw(store.refuse(first, 'First words')))
+    const [again] = labelled(page, card(), EN.serveRetry), [copyIt] = labelled(page, card(), EN.serveCopyMessage)
+    // The first message's buttons are still on the card when they are pressed: the board has answered that the second one is
+    // stored but its next drawing is on its way, or the second one is itself still on its way.
+    const draws = page.holdBoard(), press = async button => {
+      assert.ok(page.buttons(card()).includes(button), `${steps} ${isStored}`)
+      button.click()
+      await page.flush()
+    }
+    await sendWords(page, card(), 'Second words')
+    await press(again)
+    assert.deepEqual(page.requests.map(one => one.body.text), ['First words', 'Second words'], `${steps} ${isStored}`)
+    assert.equal(again.hidden, true)
+    await press(copyIt)
+    assert.deepEqual(page.copied, ['First words'])
+    if (!isStored) { second.answer(answer()); await page.flush() }
+    // The second message counts as sent: its words have left the box, and the board has it once.
+    assert.equal(page.inputs(card())[0].value, '', `${steps} ${isStored}`)
+    await draws(draw(store.messages()))
+    assert.equal(timesIn(card().readText, EN.statusQueued(EN.statusWhenNow)), 1, card().readText)
+  }
+})
+
+test('a message that failed is not offered again beside a question the task asks since, and is again once that is answered (#2265)', async () => {
+  // The session refused it, or the board did not take it.
+  for (const [steps, state] of BOXES) for (const isStored of [true, false]) {
+    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(steps, { state }), answering({ ok: isStored }))
+    page.buttons(page.cards()[0])[0].click()
+    const id = await sendWords(page, page.cards()[0], 'Use the mirror'), messages = isStored ? store.refuse(id, 'Use the mirror') : []
+    const offers = () => [EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, page.cards().at(-1), label).length)
+    // The stuck card stands under the question's. The board takes no message that names no question while the task asks one.
+    await page.redraw(taskModel(`${STUCK}\n- [?] Port 3000 or 8080?`, { messages }))
+    assert.deepEqual([page.cards().length, ...offers()], [2, 0, 1], page.cards().at(-1).readText)
+    await page.redraw(taskModel(STUCK, { messages }))
+    assert.deepEqual([page.cards().length, ...offers()], [1, 1, 1], page.cards()[0].readText)
+    labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+    await page.flush()
+    const { asked, text } = page.requests.at(-1).body
+    assert.deepEqual([page.requests.length, asked, text], [2, '', 'Use the mirror'])
+  }
+})
+
+test('words whose sending fails late are given back, never those sent since (#2265)', async () => {
+  // While the window of a Codex conversation is closed, the board may run a reply to it from the task's row. That turn can end on
+  // a blocked step, and the conversation can be open again: then words go to it as a message, from the stuck card.
+  const id = '0f3b1c2d-1111-4222-8333-444455556666'
+  const codex = { id: 'c2', agent: 'codex', session: id, surface: SURFACE_IDS.codexDaemon, turn: 'session', scope: 'session', expires: now + 120_000 }
+  const drawn = (isOpen, more = {}) => taskModel(isOpen ? STUCK : '- [~] Install the tool', { agent: 'codex', resume: `${id} dir=C%3A%5Csynthetic`, state: isOpen ? 'waiting' : 'ended', connections: isOpen ? [codex] : [], allowsResume: true, ...more })
+  const closed = drawn(false), connected = drawn(true), [{ key }] = closed.stopped, sending = [sendKey({ agent: 'codex', session: 'abcdef01' }), cardSendKey(key)]
+  assert.deepEqual([closed.stopped, connected.groups[0].rows].map(rows => rows.map(one => [one.key, one.send])), [[[key, 'send']], [[key, 'connected']]])
+  const failed = press => [{ at: 2, note: 'Synthetic failure', ok: false, key, press }]
+  const started = { ok: true, note: EN.serveQueued('Codex · Synthetic install') }
+  const open = async (model, post) => {
+    const page = await pageDom(servePage(EN, 'synthetic'), model, post), card = () => page.cards()[0]
+    if (model === closed) page.buttons(card())[0].click()
+    await sendWords(page, card(), 'First words', 'Codex')
+    assert.deepEqual(page.requests.map(one => [one.body.key, one.body.type, one.body.text]), [[key, model === closed ? 'send' : 'message', 'First words']])
+    return { page, card, press: page.requests[0].body.press, offers: () => [EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, card(), label).length) }
+  }
+  const copied = async ({ page, card }) => { labelled(page, card(), EN.serveCopyMessage)[0].click(); await page.flush(); return page.copied }
+  // The board runs the reply. Until it has ended nothing else goes to the conversation, also when its window is open again.
+  // Then it fails: the page gives the words back, or sends them again once.
+  for (const isCopied of [true, false]) {
+    const alone = await open(closed, answering(started))
+    for (const isOpen of [true, false]) {
+      await alone.page.redraw(drawn(isOpen, { sending }))
+      assert.equal(sendButton(alone.page, alone.card(), 'Codex').disabled, true)
+    }
+    await alone.page.redraw({ ...closed, replies: failed(alone.press) })
+    assert.ok(alone.card().readText.includes('Synthetic failure'), alone.card().readText)
+    assert.deepEqual(alone.offers(), [1, 1])
+    if (isCopied) assert.deepEqual(await copied(alone), ['First words'])
+    else labelled(alone.page, alone.card(), EN.serveRetry)[0].click()
+    await alone.page.flush()
+    assert.deepEqual(alone.page.requests.map(one => [one.body.type, one.body.text]), Array(isCopied ? 1 : 2).fill(['send', 'First words']))
+  }
+  // A reply that another page sent: this page has no words of it.
+  const other = await open(closed, answering(started))
+  await other.page.redraw({ ...closed, replies: failed('press-of-another-page') })
+  assert.ok(other.card().readText.includes('Synthetic failure'), other.card().readText)
+  assert.deepEqual(other.offers(), [0, 0])
+  // The window opens, or closes, while the first words are on their way, so the board refuses them. The page hears of it only
+  // after other words went: from the stuck card as a message, or from the row as a reply that the board runs.
+  for (const isOpening of [true, false]) {
+    const store = messageStore(codex), first = later()
+    const late = await open(isOpening ? closed : connected, ({ body }) => body.text === 'First words' ? first.held : answering(isOpening ? store.answer(body) : started)())
+    await late.page.redraw(isOpening ? connected : closed)
+    if (!isOpening) late.page.buttons(late.card())[0].click()
+    const draws = late.page.holdBoard()
+    await sendWords(late.page, late.card(), 'Second words', 'Codex')
+    assert.deepEqual(late.page.requests.map(one => [one.body.type, one.body.text]), isOpening ? [['send', 'First words'], ['message', 'Second words']] : [['message', 'First words'], ['send', 'Second words']])
+    first.answer({ ok: false, note: EN.boardLineChanged })
+    await late.page.flush()
+    await draws(isOpening ? drawn(true, { messages: store.messages() }) : drawn(false, { sending }))
+    assert.ok(late.card().readText.includes(EN.boardLineChanged), late.card().readText)
+    assert.deepEqual(late.offers(), [0, 1], String(isOpening))
+    assert.deepEqual(await copied(late), ['First words'])
+  }
+})
+
+test('words typed for a task stay in its box when it becomes a stuck card and when it is a row again (#2265)', async () => {
+  const working = taskModel('- [~] Install the tool', { state: 'working' })
+  const page = await pageDom(servePage(EN, 'synthetic'), working, answering({ ok: true }))
+  const box = () => { const all = page.cards().flatMap(card => page.inputs(card)); assert.equal(all.length, 1); return all[0] }
+  const type = text => { box().value = text; box().events.input() }
+  type('Half typed')
+  await page.redraw(taskModel(STUCK))
+  assert.equal(box().value, 'Half typed')
+  type('Half typed on the card')
+  await page.redraw(working)
+  assert.equal(box().value, 'Half typed on the card')
+})
+
+test('a task row keeps the same message box and the same request (#2265, guard)', async () => {
+  const model = taskModel('- [~] Install the tool', { state: 'working' }), row = model.groups[0].rows[0]
+  const page = await pageDom(servePage(EN, 'synthetic'), model, answering({ ok: true })), card = page.cards()[0]
+  assert.equal(page.inputs(card).length, 1)
+  assert.equal(timesIn(card.readText, row.lineText), 1)
+  page.inputs(card)[0].value = 'Synthetic words'
+  sendButton(page, card).click()
+  await page.flush()
+  const { id, ...body } = page.requests[0].body
+  assert.deepEqual(body, { key: row.key, type: 'message', text: 'Synthetic words', session: 'claude-session', asked: '', fp: row.fp, connection: 'c1', turn: 'session' })
+})
+
+test('a stuck card of a task that also asks a question has no message box, its question card has it (#2265, guard)', async () => {
+  const page = await pageDom(servePage(EN, 'synthetic'), taskModel(`${STUCK}\n- [?] Port 3000 or 8080?`), answering({ ok: true }))
+  assert.deepEqual(page.cards().map(card => [card.readText.includes('Port 3000 or 8080?'), page.inputs(card).length]), [[true, 1], [false, 0]])
+  const write = page.inputs(page.cards()[0])[0]
+  assert.equal(shown(page, write), false)
+  page.buttons(page.cards()[0]).find(one => one.textContent === EN.pgWriteOwn).click()
+  assert.equal(shown(page, write), true)
+})
+
+test('a stuck card ends a held message with Take back or Dismiss, also one its holder lost (#2265, guard)', async () => {
+  const press = async (model, label, path) => {
+    const page = await openStuck(model), button = page.buttons(page.cards()[0]).filter(one => one.textContent === label)
+    assert.equal(button.length, 1, page.cards()[0].readText)
+    button[0].click()
+    await page.flush()
+    assert.deepEqual(page.requests, [{ path, body: { id: 'SYNTHETIC-1' } }])
+  }
+  for (const [status, label] of [['queued', EN.messageTakeBack], ['accepted', EN.messageDismiss]])
+    await press(taskModel(STUCK, { messages: storedMessage('SYNTHETIC-1', 'Synthetic words', status) }), label, '/api/messages/dismiss')
+  // Grok took the message at the end of a step and said nothing for the length of its lease.
+  const began = now - MAILBOX_LEASE_MS - 10
+  const enrolled = enrollMailbox({ messages: [] }, 'grok', 'grok-session', SURFACE_IDS.cli, began, 3_600_000), box = enrolled.mailboxes[0]
+  const words = id => ({ id, target: box.id, turn: 'session', text: 'Synthetic words' })
+  const taken = takeMailboxMessage(queueMessage(enrolled, words('SYNTHETIC-1'), 'board', box, began).state, 'grok', 'grok-session', SURFACE_IDS.cli, began + 1, 3_600_000, 'abcdef', 'a1b2c3d4e5f6')
+  assert.equal(taken.message?.id, 'SYNTHETIC-1')
+  const lost = pruneMessages(taken.state, now)
+  assert.deepEqual([lost.messages[0].status, lost.messages[0].error], ['uncertain', 'HOLDER_LOST'])
+  await press(taskModel(STUCK, { messages: lost.messages, connections: [], mailboxes: lost.mailboxes, agent: 'grok' }), EN.messageDismiss, '/api/messages/dismiss')
+  assert.throws(() => queueMessage(lost, words('SYNTHETIC-2'), 'board', box, now), /PAIR_BUSY/)
+  const next = queueMessage(dismissMessage(lost, 'SYNTHETIC-1', now), words('SYNTHETIC-2'), 'board', box, now).state
+  assert.equal(takeMailboxMessage(next, 'grok', 'grok-session', SURFACE_IDS.cli, now + 1, 3_600_000, 'fedcba', 'b1b2c3d4e5f6').message?.id, 'SYNTHETIC-2')
+})
+
+test('the network page offers no Send on a stuck card, nor does a hand-kept task with a blocked step (#2265, guard)', async () => {
+  const lan = await openStuck(taskModel(STUCK, { isLan: true }))
+  assert.equal(sendButton(lan, lan.cards()[0]), undefined)
+  const own = serveModel(buildView(parseProgress(`## Synthetic\n### Synthetic own task\n${STUCK}\n`), [], null, now, 0, {}, EN), [], EN, new Set(), false, { connections: [connection], messages: [] }, false, group)
+  assert.deepEqual(own.view.needs.cards, [])
+  const page = await pageDom(servePage(EN, 'synthetic'), own, answering({ ok: true }))
+  assert.deepEqual(page.cards().flatMap(card => page.inputs(card)), [])
 })
