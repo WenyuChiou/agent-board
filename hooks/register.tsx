@@ -5185,7 +5185,8 @@ export const register: Register = (on, options) => {
       subagentEnded($, e.agentId)
       return next(e)
     }
-    try { await summarySaved($) } finally { isTurnRunning = false }
+    await summarySaved($)
+    isTurnRunning = false
     await dropApproval($)
     const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
     const isDelivery = ended?.isDelivery === true
