@@ -329,8 +329,8 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     },
     clearInterval: every => { intervals.delete(every) },
     fetch: async (target, options) => {
-      // The board answers with the approvals beside the model, so a test hands them in with it.
-      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }) }) }
+      // The board answers with the approvals, and with the replies it ran itself, beside the model: a test hands them in with it.
+      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }), ...(model?.replies && { replies: model.replies }) }) }
       const request = { path: target, body: options.body === undefined ? undefined : JSON.parse(options.body) }
       requests.push(request)
       const promise = post(request)
