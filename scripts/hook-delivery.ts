@@ -823,7 +823,7 @@ export const deliverAntigravityStopWait = async (
     const releaseError = await runGiveBack(giveBackDeadline(hookDeadline, keep, claimed, giveBackLease()), 0, {
       now: () => Date.now(),
       sleep: ms => new Promise(done => setTimeout(done, ms)),
-      release: wait => hookMailbox(messages, wait, wait, wait).release('antigravity', session, ref, Date.now()),
+      release: wait => hookMailbox(messages, wait, wait, wait).release('antigravity', session, ref, Date.now(), false, Date.now() + wait),
     })
     if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
   }

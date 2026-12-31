@@ -997,6 +997,61 @@ test('agy give-back loop: a claim of 185 ms and a store refused for 210 ms withi
   assert.equal(after?.ref, undefined)
 })
 
+// A give-back with no board running, on a simulated clock: the store's rename is refused until `freeAt`. `give` is the way a
+// host gives its claim back; without it, Antigravity's loop with 485 ms in all.
+const runOfflineReleaseScenario = async ({ freeAt, overshootAt485 = 0, startAt = 185, tempWriteMs = 0, agent = 'antigravity', surface = tsMod.SURFACE_IDS.antigravityTui, give }) => {
+  const cjsFs = createRequire(import.meta.url)('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'agy-2732-release-'))
+  const ttlMs = 60_000
+  const enrolled = tsMod.enrollMailbox({ messages: [] }, agent, session, surface, 0, ttlMs)
+  const mailbox = enrolled.mailboxes[0]
+  const queued = tsMod.queueMessage(enrolled, { id: 'AB-2732-DISK', target: mailbox.id, turn: 'session', text: 'Answer' }, 'board', mailbox, 0)
+  const claimed = tsMod.takeMailboxMessage(queued.state, agent, session, surface, 0, ttlMs, 'abcdef', 'aabbccddeeff')
+  assert.equal(claimed.message?.id, 'AB-2732-DISK')
+  writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, ...claimed.state }))
+  const realNow = Date.now
+  const realWait = Atomics.wait
+  const realRename = cjsFs.renameSync
+  const realWrite = cjsFs.writeFileSync
+  let t = startAt
+  const renames = []
+  try {
+    Date.now = () => t
+    Atomics.wait = (_a, _i, _v, ms) => {
+      const next = t + ms
+      t = next + (next === 485 ? overshootAt485 : 0)
+      return 'timed-out'
+    }
+    cjsFs.writeFileSync = (file, ...rest) => {
+      const out = realWrite(file, ...rest)
+      if (tempWriteMs > 0 && String(file).startsWith(dir) && String(file).includes('messages.json.') && String(file).endsWith('.tmp')) t += tempWriteMs
+      return out
+    }
+    cjsFs.renameSync = (from, to) => {
+      if (String(to).endsWith('messages.json')) {
+        renames.push(t)
+        if (t < freeAt) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      }
+      return realRename(from, to)
+    }
+    syncBuiltinESMExports()
+    const err = give ? await give(dir).then(() => null, error => error.message) : await delivery.runGiveBack(485, 0, {
+      now: () => t,
+      sleep: async ms => { t += ms },
+      release: wait => tsMod.hookMailbox(dir, 1000, 1000, wait).release('antigravity', session, 'aabbccddeeff', t, false, t + wait),
+    })
+    const stored = JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2732-DISK')
+    return { err, t, renames, stored }
+  } finally {
+    Date.now = realNow
+    Atomics.wait = realWait
+    cjsFs.renameSync = realRename
+    cjsFs.writeFileSync = realWrite
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
 test('agy give-back loop: a shortened last try runs at most once when the store stays refused (#2732)', async () => {
   const { io, log } = simulatedGiveBack(370, [{ ms: 0, isOk: false }, { ms: 0, isOk: false }])
   assert.equal(await delivery.runGiveBack(485, 0, io), 'SYNTHETIC_REFUSED')
@@ -1013,60 +1068,6 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
   })
   assert.equal(earlyErr, 'SYNTHETIC_REFUSED')
   assert.deepEqual(earlyLog, ['release 370 115', 'sleep 65', 'release 434 51'])
-
-  // Real offline hookMailbox.release -> replaceFile path under EPERM contention.
-  const cjsFs = createRequire(import.meta.url)('node:fs')
-  const runOfflineReleaseScenario = async ({ freeAt, overshootAt485 = 0, startAt = 185, tempWriteMs = 0 }) => {
-    const dir = mkdtempSync(join(tmpdir(), 'agy-2732-release-'))
-    const ttlMs = 60_000
-    const enrolled = tsMod.enrollMailbox({ messages: [] }, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, 0, ttlMs)
-    const mailbox = enrolled.mailboxes[0]
-    const queued = tsMod.queueMessage(enrolled, { id: 'AB-2732-DISK', target: mailbox.id, turn: 'session', text: 'Answer' }, 'board', mailbox, 0)
-    const claimed = tsMod.takeMailboxMessage(queued.state, 'antigravity', session, tsMod.SURFACE_IDS.antigravityTui, 0, ttlMs, 'abcdef', 'aabbccddeeff')
-    assert.equal(claimed.message?.id, 'AB-2732-DISK')
-    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, ...claimed.state }))
-    const realNow = Date.now
-    const realWait = Atomics.wait
-    const realRename = cjsFs.renameSync
-    const realWrite = cjsFs.writeFileSync
-    let t = startAt
-    const renames = []
-    try {
-      Date.now = () => t
-      Atomics.wait = (_a, _i, _v, ms) => {
-        const next = t + ms
-        t = next + (next === 485 ? overshootAt485 : 0)
-        return 'timed-out'
-      }
-      cjsFs.writeFileSync = (file, ...rest) => {
-        const out = realWrite(file, ...rest)
-        if (tempWriteMs > 0 && String(file).startsWith(dir) && String(file).includes('messages.json.') && String(file).endsWith('.tmp')) t += tempWriteMs
-        return out
-      }
-      cjsFs.renameSync = (from, to) => {
-        if (String(to).endsWith('messages.json')) {
-          renames.push(t)
-          if (t < freeAt) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
-        }
-        return realRename(from, to)
-      }
-      syncBuiltinESMExports()
-      const err = await delivery.runGiveBack(485, 0, {
-        now: () => t,
-        sleep: async ms => { t += ms },
-        release: wait => tsMod.hookMailbox(dir, 1000, 1000, wait).release('antigravity', session, 'aabbccddeeff', t),
-      })
-      const stored = JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2732-DISK')
-      return { err, t, renames, stored }
-    } finally {
-      Date.now = realNow
-      Atomics.wait = realWait
-      cjsFs.renameSync = realRename
-      cjsFs.writeFileSync = realWrite
-      syncBuiltinESMExports()
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-    }
-  }
 
   const persistent = await runOfflineReleaseScenario({ freeAt: Infinity })
   assert.equal(persistent.err, 'EPERM')
@@ -1100,6 +1101,19 @@ test('agy give-back loop: a shortened last try runs at most once when the store 
   assert.equal(slowTempWrite.t, 485)
   assert.deepEqual(slowTempWrite.renames, [])
   assert.equal(slowTempWrite.stored?.status, 'uncertain')
+})
+
+test('a give-back of another AI waits out a short refusal of the store as before (#2732, guard)', async () => {
+  const ways = [
+    { agent: 'grok', surface: tsMod.SURFACE_IDS.cli, give: dir => tsMod.hookMailbox(dir, 150, 150).release('grok', session, 'aabbccddeeff', Date.now()) },
+    { agent: 'codex', surface: tsMod.SURFACE_IDS.codexApp, give: dir => tsMod.hookMailbox(dir, 1000, 1000).release('codex', session, 'aabbccddeeff', Date.now(), true) },
+  ]
+  for (const way of ways) {
+    const back = await runOfflineReleaseScenario({ freeAt: 100, startAt: 0, ...way })
+    assert.equal(back.err, null, way.agent)
+    assert.deepEqual(back.renames, [0, 10, 35, 85, 185], way.agent)
+    assert.equal(back.stored?.status, 'queued', way.agent)
+  }
 })
 
 test('agy give-back loop: a lease already over makes no try and none runs past the hook end (#2732)', async () => {

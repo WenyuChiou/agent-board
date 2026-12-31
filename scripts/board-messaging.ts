@@ -151,17 +151,16 @@ export const flushFile = (file: string): void => {
   }
   try { fsyncSync(fd) } finally { closeSync(fd) }
 }
-const replaceFile = (from: string, to: string, deadline?: number): void => {
+const replaceFile = (from: string, to: string, until = Infinity): void => {
   for (let attempt = 0; ; attempt++) {
     try {
       renameSync(from, to)
       return
     } catch (error) {
-      const wait = RENAME_WAITS_MS[attempt]
-      const left = deadline === undefined ? wait : Math.min(wait ?? 0, deadline - Date.now())
-      if (wait === undefined || left === undefined || left <= 0 || !['EPERM', 'EBUSY', 'EAGAIN'].includes(String((error as NodeJS.ErrnoException).code))) throw error
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left)
-      if (deadline !== undefined && Date.now() >= deadline) throw error
+      const wait = Math.min(RENAME_WAITS_MS[attempt] ?? 0, until - Date.now())
+      if (wait <= 0 || !['EPERM', 'EBUSY', 'EAGAIN'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+      if (Date.now() >= until) throw error
     }
   }
 }
@@ -902,7 +901,8 @@ const errorLabel = (error: unknown): string => {
   return 'MAILBOX_FAILED'
 }
 
-const mailboxAccess = (directory: string, budget: number, storeBudget = budget, writesRelease = false) => {
+// saveUntil: the store is not saved at or after this time, for a caller whose claim ends then (#2732).
+const mailboxAccess = (directory: string, budget: number, storeBudget = budget, writesRelease = false, saveUntil = Infinity) => {
   const root = resolve(directory)
   let hasDeferred = false
   let lastError: string | null = null
@@ -1051,12 +1051,11 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         }
         try {
           writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(pruneMessages(state, now)) }), { flag: 'wx', mode: 0o600 })
-          const releaseDeadline = action === 'mailbox-release' ? started + storeBudget : undefined
-          if (releaseDeadline !== undefined && Date.now() >= releaseDeadline) {
+          if (Date.now() >= saveUntil) {
             hasDeferred = true
             throw new Error('BOARD_NOT_RUNNING')
           }
-          replaceFile(temp, file, releaseDeadline)
+          replaceFile(temp, file, saveUntil)
         } catch (error) {
           if (WRITE_CONTENTION_ERRNO.has(String((error as NodeJS.ErrnoException | null)?.code ?? ''))) hasDeferred = true
           throw error
@@ -1328,10 +1327,11 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     acceptOrThrow: async (agent: string, session: string, id: string, nonce: string, now: number, awaitsAck = false): Promise<void> => { await access.call('mailbox-accept', { agent, session, id, nonce, ...(awaitsAck ? { awaitsAck: true } : {}) }, now) },
     ack: async (agent: string, session: string, id: string, nonce: string, reply: string, now: number): Promise<void> => { await access.call('mailbox-ack', { agent, session, id, nonce, reply }, now) },
     send: async (body: { agent: string; session: string; text: string; id: string; from: string; folderDigest: string }, now: number): Promise<void> => { await access.call('peer-send', body, now) },
-    // A plugin that took a message and cannot hand it over gives the claim back at once instead of holding it.
-    release: async (agent: string, session: string, ref: string, now: number, isUnsent = false): Promise<void> => {
+    // A plugin that took a message and cannot hand it over gives the claim back at once instead of holding it. `until` is for a
+    // caller that must not save after a time of its own; the others wait out a short refusal of Windows as any save does.
+    release: async (agent: string, session: string, ref: string, now: number, isUnsent = false, until = Infinity): Promise<void> => {
       const left = deadline - Date.now()
-      await mailboxAccess(directory, Math.min(boardWait, left), Math.min(storeWait, left), true).call('mailbox-release', { agent, session, ref, ...(isUnsent ? { unsent: true } : {}) }, now)
+      await mailboxAccess(directory, Math.min(boardWait, left), Math.min(storeWait, left), true, until).call('mailbox-release', { agent, session, ref, ...(isUnsent ? { unsent: true } : {}) }, now)
     },
     printed: async (agent: string, session: string, one: Message, now: number): Promise<void> => {
       await access.call('mailbox-printed', { agent, session, id: one.id, nonce: one.nonce, ref: one.ref }, now)
