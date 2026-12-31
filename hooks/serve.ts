@@ -3819,6 +3819,11 @@ const PAGE_SCRIPT = String.raw`
     return add(detailsBox(ref), el('summary', '', label), list);
   }
   function sends(mode) { return mode === 'send' || mode === 'connected' || mode === 'mailbox'; }
+  // The box for the next message to a task's session, the same in its row and on its stuck card (#2265).
+  function taskBox(row) {
+    if (sends(row.send)) return replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends, held: row.held });
+    return row.hasCopyBox ? replyBox(row.key, w('serveReplyPlaceholder'), 'copy', row.agent, '', false, row.session, row.question) : null;
+  }
   // One question or stuck task on the Needs you sheet, answerable where it is.
   // isOlder: a question kept for review (its chat has stopped): nothing to answer here, only to hide once answered.
   function buildCard(ref, isOlder) {
@@ -3958,6 +3963,12 @@ const PAGE_SCRIPT = String.raw`
     var canWrite = false;
     var hideBtn = null;
     if (isStuck) {
+      // A task that also asks a question is answered on that question's card, where a message counts as its answer.
+      if (!ask.isAsking) {
+        var how = ask.lineText || ask.info;
+        if (how) add(detailHost, el('p', 'note', how));
+        add(detailHost, taskBox(ask));
+      }
       if (ask.resume) add(answers, button(w('serveCopyResume'), function () { copy(ask.resume, key); }, '', true));
     } else if (isOlder) {
       if (ask.canHide) add(answers, button(w('answeredHide'), function () { hideQuestion(key, ask.unhideKey); }));
@@ -4287,8 +4298,7 @@ const PAGE_SCRIPT = String.raw`
       if (row.handoff) add(inner, el('p', 'context', row.handoff));
       if (row.runs) add(inner, el('p', 'context', row.runs));
       if (row.lineText) add(inner, el('p', 'context', row.lineText));
-      if (sends(row.send)) add(inner, replyBox(row.key, w('serveMessagePlaceholder', agentName(row.agent)), row.send, row.agent, row.where, row.isSending, row.session, row.question, row.fp, row.delivery, { line: row.line, ends: row.receipt && row.receipt.ends, held: row.held }));
-      else if (row.hasCopyBox) add(inner, replyBox(row.key, w('serveReplyPlaceholder'), 'copy', row.agent, '', false, row.session, row.question));
+      add(inner, taskBox(row));
       if (row.isOwn && section !== 'done' && row.next) {
         // The press names the next step by its file line and its shown text, the same way
         // the step list names a step, so the server can tell it from a twin with the same text.
