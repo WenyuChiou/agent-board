@@ -995,6 +995,36 @@ test('a turn that starts during the accepted receipt gets no prompt until it end
   await settle()
   expect(s4.submitted).toHaveLength(1)
   expect(s4.get().kept?.pending?.phase).toBe('submitted')
+
+  // A session that ends while its message waits for the turn's end takes the message with it.
+  const s5 = world()
+  s5.get().queue.push(MESSAGE)
+  s5.get().onReceipt = async () => { s5.get().busy = true }
+  const r5 = s5.receiver()
+  await r5.tick()
+  await settle()
+  await r5.end()
+  s5.get().busy = false
+  await r5.tick()
+  await settle()
+  expect(s5.submitted).toHaveLength(0)
+  expect(s5.get().kept?.pending).toBeNull()
+
+  // A reload of the plugin while the message waits hands it over once, after the turn.
+  const s6 = world()
+  s6.get().queue.push(MESSAGE)
+  s6.get().onReceipt = async () => { s6.get().busy = true }
+  await s6.receiver().tick()
+  await settle()
+  const r6 = s6.receiver()
+  await r6.tick()
+  await settle()
+  expect(s6.submitted).toHaveLength(0)
+  s6.get().busy = false
+  await r6.tick()
+  await r6.tick()
+  await settle()
+  expect(s6.submitted).toHaveLength(1)
 })
 
 test('a turn that ends during a poll is reported idle by the next poll (#2667)', async () => {

@@ -1024,13 +1024,13 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     // alone), lets the page send it the next instruction, and only while the session's one state is idle (#2504, Claude
     // sessions only): a session at work or of unknown state gets nothing from a Done row.
     const doneRow = isLan || item.isOwn ? undefined : view.doneRows?.find(one => one.key === item.key)
-    const isClaudeDone = (doneRow?.doneState === 'idle' || doneRow?.doneState === 'done') && (item.agent || 'claude') === 'claude' && doneRow.doneOf !== undefined
-    const doneOf = isClaudeDone && stateOfSession(item.agent, doneRow.doneOf) === 'idle' ? doneRow.doneOf : undefined
+    const doneSession = doneRow?.doneState !== undefined && (item.agent || 'claude') === 'claude' ? doneRow.doneOf : undefined
+    const doneOf = doneSession !== undefined && stateOfSession(item.agent, doneSession) === 'idle' ? doneSession : undefined
     const found = doneRow === undefined || doneOf === undefined ? undefined : reachable(item.agent, doneOf, doneRow.target, targets)
     const route = found === undefined ? undefined : decisionFor(found)
     const receiptOf = isLan || item.isOwn ? {} : rowReceipt(item.agent, sessionId, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, item.at)
-    const busyLive = isClaudeDone && doneOf === undefined && doneRow?.doneState === 'done'
-      ? liveTarget(item.agent, doneRow.doneOf, (messaging?.connections ?? []).filter(one => one.scope !== 'mailbox' && (group?.now === undefined || group.now <= 0 || one.expires > group.now)))
+    const busyLive = doneSession !== undefined && doneOf === undefined && doneRow?.doneState === 'done'
+      ? liveTarget(item.agent, doneSession, (messaging?.connections ?? []).filter(one => one.scope !== 'mailbox' && (group?.now === undefined || group.now <= 0 || one.expires > group.now)))
       : undefined
     const doneSend = found !== undefined && route?.canSend === true ? {
       send: found.scope === 'mailbox' ? 'mailbox' as const : 'connected' as const,
