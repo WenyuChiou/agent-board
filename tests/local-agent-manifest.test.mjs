@@ -19,6 +19,7 @@ const isolatedEnv = home => ({
   XDG_CONFIG_HOME: join(home, '.config'),
   CLAUDE_CONFIG_DIR: '',
   CLAUDE_PROGRESS_FILE: '',
+  XDG_RUNTIME_DIR: '', // else a removal on Linux takes the empty message folders of other tests too (#2904)
   LANG: 'en',
 })
 
