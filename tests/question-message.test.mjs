@@ -368,7 +368,7 @@ test('an old Send again pressed before the next draw repeats nothing once the ca
   }
 })
 
-test('a reply the board ran itself that fails late gives back its own words, never those sent since (#2265)', async () => {
+test('words whose sending fails late are given back, never those sent since (#2265)', async () => {
   // The window of a Codex conversation is closed, so the board may run a reply to it from the task's row. That turn ends on a
   // blocked step, and by then the conversation is open again: the next words go to it as a message, from the stuck card.
   const id = '0f3b1c2d-1111-4222-8333-444455556666'
@@ -415,6 +415,19 @@ test('a reply the board ran itself that fails late gives back its own words, nev
   assert.ok(refused.card().readText.includes(EN.boardLineChanged), refused.card().readText)
   assert.deepEqual(refused.offers(), [0, 1])
   assert.deepEqual(await copied(refused), ['First words'])
+  // The other way round: the first words are a message, and its refusal comes after the window closed and a reply went.
+  const slow = later(), page = await pageDom(servePage(EN, 'synthetic'), connected, request => request.body.text === 'First words' ? slow.held : answering({ ok: true })())
+  const closing = { page, card: () => page.cards()[0] }
+  await sendWords(page, closing.card(), 'First words', 'Codex')
+  await page.redraw(closed)
+  page.buttons(closing.card())[0].click()
+  await sendWords(page, closing.card(), 'Second words', 'Codex')
+  assert.deepEqual(page.requests.map(one => [one.body.type, one.body.text]), [['message', 'First words'], ['send', 'Second words']])
+  slow.answer({ ok: false, note: EN.boardLineChanged })
+  await page.flush()
+  assert.ok(closing.card().readText.includes(EN.boardLineChanged), closing.card().readText)
+  assert.deepEqual([EN.serveRetry, EN.serveCopyMessage].map(label => labelled(page, closing.card(), label).length), [0, 1])
+  assert.deepEqual(await copied(closing), ['First words'])
   // A reply that another page sent: this page has no words of it.
   const other = await open(answering({ ok: true }))
   await other.page.redraw({ ...closed, replies: failed('press-of-another-page') })
