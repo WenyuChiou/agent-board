@@ -1979,7 +1979,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (read === null) return
       // Of a transcript that is now shorter than the saved place nothing is brought in, as a hook may have dropped it before. The search
       // goes on from its end.
-      const isShorter = read.end < from
+      const isShorter = read.total < from
       const now = Date.now()
       const lines = (isShorter ? [] : read.lines).map(line => readMark(line, UNCHECKED_LINE)).filter((one): one is NonNullable<ReturnType<typeof readMark>> => one !== undefined && one.session === conversation && one.at <= now && now - one.at <= MARK_MAX_AGE)
       const last = lines.filter(one => one.board === board).reduce<typeof lines[number] | undefined>((best, one) => best !== undefined && best.at > one.at ? best : one, undefined)
@@ -1997,7 +1997,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (read.lines.length === 0 && !isShorter && (read.size < 256 * 1024 || read.end === from)) return
       try {
         mkdirSync(dirname(placeFile), { recursive: true })
-        atomic(placeFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)
+        atomic(placeFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: isShorter ? read.total : read.end })}\n`, checkDeadline)
       } catch { return }
       if (dropped !== undefined) logPendingDrop(home, { agent, event: current?.event }, dropped)
     }

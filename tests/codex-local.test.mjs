@@ -24910,23 +24910,26 @@ test('the rest of an entry longer than one read is not read as an entry (#2549)'
 })
 
 test('a transcript that was cut gives no dropped line back and loses no later one (#2549)', async () => {
-  for (const isEmpty of [true, false]) await fixture(f => {
-    const a = setup2549(f), at = Date.now() - 5000
+  for (const place of ['at the start', 'behind an entry', 'in front of its line break']) await fixture(f => {
+    // On a busy computer a hook leaves its line to the next one; here each hook has the time it needs.
+    const { NODE_OPTIONS } = noHookLimit(f).env
+    const a = setup2549({ ...f, command: (args, input) => f.command(args, input, { NODE_OPTIONS }) }), at = Date.now() - 5000
     const read = () => { assert.equal(a.hook().status, 0); return JSON.parse(readFileSync(placeOf2549(f, a.conv, a.progress), 'utf8')).offset }
     a.output(`${a.line(at, plan2549('Synthetic dropped'))}\n`)
-    const cut = statSync(a.transcript).size
+    const cut = { 'at the start': 0, 'behind an entry': statSync(a.transcript).size, 'in front of its line break': statSync(a.transcript).size - 1 }[place]
     for (let index = 0; index < 5; index++) a.output('x'.repeat(100 * 1024))
     a.output(`${a.line(at + 1000, badPlan2549)}\n`)
     const old = read()
     assert.equal(old, statSync(a.transcript).size)
     assert.equal(dropped2549(f, 'MARK_REFUSED'), 1)
-    truncateSync(a.transcript, isEmpty ? 0 : cut)
-    assert.equal(read(), isEmpty ? 0 : cut)
+    truncateSync(a.transcript, cut)
+    assert.equal(read(), cut, place)
+    if (place === 'in front of its line break') appendFileSync(a.transcript, '\n')
     a.output(`${a.line(at + 2000, plan2549('Synthetic later'))}\n`)
     while (statSync(a.transcript).size <= old) a.output('x'.repeat(100 * 1024))
     assert.doesNotMatch(a.text(), /Synthetic dropped/)
     read()
-    assert.match(a.text(), /### Synthetic later\n/)
+    assert.match(a.text(), /### Synthetic later\n/, place)
     assert.equal(a.reportedAt(), at + 2000)
     assert.equal(dropped2549(f, 'MARK_REFUSED'), 1)
   })

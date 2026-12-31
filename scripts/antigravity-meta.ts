@@ -615,13 +615,14 @@ export const MARK_PREFIX = 'AGENT_BOARD_REPORT_V1 '
 export const UNCHECKED_PREFIX = 'AGENT_BOARD_UNCHECKED_V1 '
 const OUTPUT_HEADER = 'Command output:\n'
 // The marked lines of reports agy's terminal sandbox refused (#1384), from the conversation's own transcript only. agy
-// keeps a command's output in a finished GENERIC entry of the model's, after its "Command output:" header; a marked line
-// anywhere else (a reply, a prompt, a command's own text) is counted in `stray` and not returned. With `from` (where the
-// last read ended, still within the file) it reads forward up to 8 MiB; without it, or when the file is now shorter, the
-// last 256 KiB. Only whole lines are read, and `end` is where the next read starts; `size` is how much this one read. An
-// entry longer than 8 MiB is passed over: `end` then lies inside it, and the next read leaves its rest out. null when the
-// file is not this conversation's transcript or cannot be read. Each call reads the lines of one prefix.
-export const antigravityMarkedLines = (path: unknown, conversationId: string, home: string, from?: number, prefix = MARK_PREFIX): { lines: string[]; stray: number; end: number; size: number } | null => {
+// keeps a command's output in a finished GENERIC entry of the model's, after its "Command output:" header; a marked
+// line anywhere else (a reply, a prompt, a command's own text) is counted in `stray` and not returned. With `from`
+// (where the last read ended, still within the file) it reads forward up to 8 MiB; without it, or when the file is now
+// shorter, the last 256 KiB. Only whole lines are read, and `end` is where the next read starts; `size` is how much
+// this one read, `total` how long the file is. An entry longer than 8 MiB is passed over: `end` then lies inside it,
+// and the next read leaves its rest out. null when the file is not this conversation's transcript or cannot be read.
+// Each call reads the lines of one prefix.
+export const antigravityMarkedLines = (path: unknown, conversationId: string, home: string, from?: number, prefix = MARK_PREFIX): { lines: string[]; stray: number; end: number; size: number; total: number } | null => {
   if (!isSessionAntigravityTranscript(path, conversationId, home)) return null
   try {
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
@@ -639,7 +640,7 @@ export const antigravityMarkedLines = (path: unknown, conversationId: string, ho
       const isMidLine = before[0] !== 0x0a
       const first = isMidLine ? bytes.indexOf(0x0a) + 1 : 0
       const last = bytes.lastIndexOf(0x0a)
-      if (isMidLine && first === 0 || last < first) return { lines: [], stray: 0, end: start + (first === 0 && size === MAX_ACK_READ_BYTES ? size : first), size }
+      if (isMidLine && first === 0 || last < first) return { lines: [], stray: 0, end: start + (first === 0 && size === MAX_ACK_READ_BYTES ? size : first), size, total: stat.size }
       const lines: string[] = []
       let stray = 0
       for (const line of bytes.subarray(first, last + 1).toString('utf8').split(/\r?\n/)) {
@@ -652,7 +653,7 @@ export const antigravityMarkedLines = (path: unknown, conversationId: string, ho
         lines.push(...found)
         if (found.length === 0) stray += 1
       }
-      return { lines, stray, end: start + last + 1, size }
+      return { lines, stray, end: start + last + 1, size, total: stat.size }
     } finally { closeSync(fd) }
   } catch { return null }
 }
