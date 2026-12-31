@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import type { ReceiverState } from '../types'
 import { ackLine, addressFileName, addressFolder, addressKey, createReceiver, emptyReceiver, parseAddress } from '../hooks/receiver'
-import type { HubAnswer } from '../hooks/receiver'
+import type { HubAnswer, Receiver } from '../hooks/receiver'
 import { settleBoardAnswer } from '../hooks/digest'
 import { applyTaskCreate, emptyMirror, questionToken, waitsOnYou } from '../hooks/mirror'
 import { sha256 } from '../hooks/sha256'
@@ -993,6 +993,57 @@ test('a message that waits for the turn to end never reaches another session (#2
   await settle()
   expect(s5.submitted).toHaveLength(0)
   expect(s5.get().kept?.pending).toBeNull()
+
+  // It ends while the message is being saved as handed over, with a turn that has started and without one.
+  for (const busy of [true, false]) {
+    const s7 = world()
+    const box = s7.get()
+    box.queue.push(MESSAGE)
+    let ended: Promise<unknown> | undefined
+    const r7: Receiver = createReceiver({
+      session: async () => box.session,
+      address: async () => ({ origin: 'http://127.0.0.1:1', token: 't' }),
+      call: async (_, action, body) => {
+        if (action === 'register') return { status: 200, json: { id: 'c1', secret: 's', leaseMs: 15000 } }
+        if (action === 'poll') return { status: 200, json: { messages: body.receive === true ? box.queue.splice(0, 1) : [], leaseMs: 15000 } }
+        return { status: 200, json: { ok: true } }
+      },
+      isBusy: () => box.busy,
+      now: async () => box.at,
+      submit: (...args: unknown[]) => { box.submitted.push(args); return box.engine() },
+      load: async () => box.kept,
+      save: async state => {
+        box.kept = state
+        if (ended !== undefined || state.pending?.phase !== 'submitted') return
+        box.busy = busy
+        ended = r7.end()
+        await ended
+      },
+    })
+    await r7.tick()
+    await settle()
+    expect(ended).toBeDefined()
+    expect(box.submitted).toHaveLength(0)
+    expect(box.kept?.pending).toBeNull()
+  }
+
+  // Another session takes the window while the second accepted receipt is under way, before the goodbye of the first one is through.
+  const s8 = world()
+  s8.get().queue.push(MESSAGE)
+  s8.get().onReceipt = async () => { s8.get().busy = true }
+  const r8 = s8.receiver()
+  await r8.tick()
+  await settle()
+  s8.get().busy = false
+  s8.get().onReceipt = async () => { s8.get().session = '22222222-2222-3333-4444-555555555555' }
+  await r8.tick()
+  await settle()
+  expect(receipts(s8.sent).map(one => one.status)).toEqual(['accepted', 'accepted'])
+  expect(s8.submitted).toHaveLength(0)
+  await r8.tick()
+  await settle()
+  expect(s8.submitted).toHaveLength(0)
+  expect(s8.get().kept?.pending).toBeNull()
 })
 
 test('a message that waits for the turn to end is handed over once after a refused receipt or a reload (#2667)', async () => {

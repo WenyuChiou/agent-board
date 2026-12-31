@@ -173,7 +173,6 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
   const register = async (session: string, now: number): Promise<void> => {
     if (now < registerAfter) return
     registerAfter = now + REGISTER_AGAIN_MS
-    takesTurnRunning = false
     address = await deps.address().catch(() => null)
     if (address === null) return
     const { connection, secret, session: was } = await state()
@@ -200,11 +199,13 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     const submittedAt = await deps.now()
     // A /clear during that receipt ended this message's session: it stays out of the next one.
     if ((await state()).pending?.id !== pending.id) return
-    // A turn that started during that receipt, or during the save below, runs first: the message stays claimed, and the board takes
-    // the accepted receipt again once the turn has ended (#2667).
-    if (deps.isBusy()) return
     await set({ pending: { ...pending, phase: 'submitted', submittedAt } })
-    if ((await state()).pending?.id !== pending.id) return
+    // The session ended, or another one took this window, during the receipt or that save: the message stays out of the next one.
+    const session = await deps.session()
+    const after = await state()
+    if (after.pending?.id !== pending.id || after.session !== session) return
+    // A turn that started during the receipt or the save runs first: the message stays claimed, and the board takes the accepted
+    // receipt again once the turn has ended (#2667).
     if (deps.isBusy()) return set({ pending })
     isSubmitting = true
     deps.submit(pending.prompt).then(async entered => {

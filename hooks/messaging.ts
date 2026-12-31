@@ -613,10 +613,11 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
 const codeAfter = (code: string): string => ((parseInt(code, 16) + 1) % 0x1000000).toString(16).padStart(6, '0')
 // A claim of this connection that its receiver does not name in `holds` (`<message id> <ACK code>`, as two messages can draw one
 // code) and never said `starting` for goes back to the queue: the receiver never read the answer that handed it out, or has ended
-// that delivery with nothing asked of its host (#2751). Past the open limit it expires as any claim does. `state` itself when
-// nothing goes back.
+// that delivery with nothing asked of its host (#2751). So does a claim that a Claude session has not accepted when its poll says
+// that a turn runs: it waits for the end of that turn (#2667). Past the open limit it expires as any claim does. `state` itself
+// when nothing goes back.
 export const returnUnheld = (state: MessageState, target: Connection, holds: readonly string[], now: number): MessageState => {
-  const isUnheld = (one: Message): boolean => one.target === target.id && one.awaitsStart === true && one.status === 'uncertain' && one.error === ''
+  const isUnheld = (one: Message): boolean => one.target === target.id && (one.awaitsStart === true || target.turnRunning === true) && one.status === 'uncertain' && one.error === ''
     && one.hasAccepted !== true && !isMailboxTarget(one.target) && now - one.updated <= OPEN_LIMIT_MS && !holds.includes(`${one.id} ${one.nonce}`)
   if (!state.messages.some(isUnheld)) return state
   return { ...state, messages: state.messages.map(one => {

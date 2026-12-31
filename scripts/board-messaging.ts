@@ -872,7 +872,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // While a Codex app wait for this conversation can still take an answer (#1840), its app-quit receiver takes nothing: a
       // claim would hide the answer from the wait, and the Stop hook holds the app's turn, so a resume would only be refused.
       const isWaitedOn = one.agent === 'codex' && one.surface === SURFACE_IDS.codexApp && codexWait.isOpen(one.session)
-      const swept = holds === undefined || one.marksStart !== true || one.contested ? renewed : returnUnheld(renewed, next, holds, now)
+      const swept = one.contested || body.turnRunning !== true && (holds === undefined || one.marksStart !== true) ? renewed : returnUnheld(renewed, next, holds ?? [], now)
       const claimed = one.contested || body.receive === false || body.turnRunning === true || isWaitedOn ? { state: swept, messages: [] } : claimMessages(swept, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
