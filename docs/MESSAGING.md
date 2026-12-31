@@ -683,6 +683,9 @@ card names a question: `/api/messages/send` refuses the field with `UNKNOWN_FIEL
 
 Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.` and the ack line is `Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`
 With a source (or `'unverified'`), the who line is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.` and the ack line is the neutral `Reply first with this line alone: ACK <nonce>`.
+The marker lines of a message sent with `peer-send` (`agent-board --send`, the MCP tool) hold a number of their own (32 hex
+digits), not the ACK's. So a receiver cannot know the turn of such a message by a marker built from the ACK nonce: it
+looks for the whole message that it was handed (#2910).
 Only the source's agent name appears, never its session id. A line beginning with optional
 whitespace and `Agent Board message,` or `Agent Board message from ` is refused. Ordinary
 text such as `Please check the Agent Board message hub logs.` is allowed. Text containing

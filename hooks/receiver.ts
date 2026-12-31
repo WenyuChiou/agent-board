@@ -87,6 +87,14 @@ export const ackLine = (answer: string, nonce: string): string | null => {
   return line.length > ACK_ROOM ? ack : line
 }
 
+// Whether a turn's words are this message's: they hold the marker with the ACK's number, or the whole message. The marker of an
+// agent's message has a number of its own (#2910), and a person can quote that line, so there only the whole message counts.
+const isTurnOf = (one: ReceiverPending, text: string): boolean => {
+  const plain = (words: string): string => words.replace(/\r\n?/g, '\n').trim()
+
+  return text.includes(`<<<AB-${one.nonce}`) || plain(text).includes(plain(one.prompt))
+}
+
 export type TurnEnd = { isDelivery: boolean; answers: string | null }
 const NOT_DELIVERY: TurnEnd = { isDelivery: false, answers: null }
 
@@ -274,11 +282,11 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     },
     turnStarted: async (text, turnId) => {
       const { pending, isStopped, late } = await state()
-      if (pending !== null && pending.phase !== 'running' && text.includes(`<<<AB-${pending.nonce}`)) {
+      if (pending !== null && pending.phase !== 'running' && isTurnOf(pending, text)) {
         await set({ pending: { ...pending, phase: 'running', turnId } })
         return true
       }
-      if (late !== null && late !== undefined && text.includes(`<<<AB-${late.nonce}`)) {
+      if (late !== null && late !== undefined && isTurnOf(late, text)) {
         await set({ late: { ...late, turnId } })
         return true
       }
