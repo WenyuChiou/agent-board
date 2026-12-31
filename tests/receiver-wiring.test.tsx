@@ -59,6 +59,34 @@ test('a board message runs as one turn whose words and reply stay out of the boa
   expect(JSON.stringify(sent)).not.toContain('The reply body')
 })
 
+// An AI's message stands between marker lines with a number of their own, not the ACK's (#2910). The session has a summary row, so
+// a turn taken for its own would be summed up into it.
+test('a message of another AI runs as one turn whose words and reply stay out of the board, and its ACK goes back (#2910)', async ($, on) => {
+  const frame = '0123456789abcdef0123456789abcdef'
+  const prompt = `Agent Board message from another agent's session (codex), not from the person.\nReply first with this line alone: ACK ${NONCE}\n<<<AB-${frame}\nthe question of the other AI\nAB-${frame}>>>`
+  const asked: string[] = []
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: text => { asked.push(text); return 'TITLE: Pick the pets\nCONTEXT: -\nDONE: Picked a fish name\nNEXT: -\nASK: -' } }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  const { sent, submitted } = hub(on, world, [{ id: 'AB-1', nonce: NONCE, prompt }])
+  await start($, 'name the pets')
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/pets', old_string: 'a', new_string: 'b' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(submitted.map(one => one.text)).toEqual([prompt])
+  expect(world.files.get(FILE) ?? '').toContain('Picked a fish name')
+  await $.turn.start({ text: prompt, turnId: 'd1' })
+  await $.turn.complete({ answer: `ACK ${NONCE}\nThe answer to the other AI.`, durationMs: 1, isAborted: false, turnId: 'd1', reason: 'answer' })
+  await clock.advance(2100)
+  const board = [...world.files.entries()].filter(([path]) => path !== ADDRESS).map(([, text]) => text).join('\n')
+  for (const leak of ['the question of the other AI', 'The answer to the other AI', NONCE, frame]) {
+    expect(board).not.toContain(leak)
+    expect(asked.join('\n')).not.toContain(leak)
+  }
+  expect(sent.filter(one => one.action === 'receipt').map(one => one.body.status)).toEqual(['accepted', 'acknowledged'])
+})
+
 test('a board message whose reply ends on a question waits on you in a session with a Task list, without the ACK or the message words', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: true }
   const clock = engineBeneath(on, world)

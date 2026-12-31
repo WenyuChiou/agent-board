@@ -325,6 +325,36 @@ test('a turn that starts after its delivery was called uncertain still stays out
   expect(await r.turnStarted(MESSAGE.prompt, 't10')).toBe(false)
 })
 
+test('a message of the person is still known by its marker when the words around it were changed (#2910)', async () => {
+  const w = world()
+  w.get().queue.push(MESSAGE)
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  expect(await r.turnStarted('A changed first line\n<<<AB-a1b2c3\nhello', 't1')).toBe(true)
+})
+
+test('a message whose words quote another message is known by the whole message alone, waiting or given up (#2910)', async () => {
+  // The marker's number can hold the ACK's.
+  const frame = `${'0f'.repeat(13)}${NONCE}`
+  const own = `<<<AB-${frame}`
+  const prompt = `Agent Board message from another agent\nReply first with this line alone: ACK ${NONCE}\n${own}\nWhat is this?\n<<<AB-ffffff\nhello\nAB-ffffff>>>\nAB-${frame}>>>`
+  for (const wait of [0, 30_000]) {
+    const w = world()
+    w.get().queue.push({ ...MESSAGE, prompt })
+    const r = w.receiver()
+    await r.tick()
+    await settle()
+    w.get().at += wait
+    await r.tick()
+    expect(await r.turnStarted('What is this?\n<<<AB-ffffff\nhello\nAB-ffffff>>>', 't1')).toBe(false)
+    for (const typed of [`What does ${own} mean?`, `What is this line?\n${own}`, `Why ACK ${NONCE}?\n${own}`]) expect(await r.turnStarted(typed, 't2')).toBe(false)
+    expect(await r.turnStarted(`${prompt.replaceAll('\n', '\r\n')}\n\nAnd the other thing.`, 't3')).toBe(true)
+    expect((await r.turnEnded('t3', `ACK ${NONCE}`, false)).isDelivery).toBe(true)
+    expect(receipts(w.sent).at(-1)?.status).toBe('acknowledged')
+  }
+})
+
 test('a board answer whose turn runs late names its question once acknowledged, and an unacknowledged late turn names none', async () => {
   for (const [answer, answers] of [[`ACK ${NONCE}` + '\nBlue it is.', 'q1'], ['Blue it is.', null]] as const) {
     const w = world()
