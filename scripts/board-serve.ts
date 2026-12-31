@@ -65,7 +65,9 @@ export type ServeOptions = {
   // receiver that runs their next turn in the background once the app has let go of them (#557); none, no such receiver.
   // cliSessions: the Codex terminal sessions a background resume may reach, with the ended ones or without (#2037).
   // appHome: the Codex home `--codex-dir` named, where they were found, which those runs read too.
-  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; cliSessions?: (withEnded: boolean) => CodexAppSession[]; appHome?: string }
+  // unloadMs: a shorter wait for a test's board. resumeTickMs: how often the receivers that resume a conversation look there.
+  // Without them each receiver keeps its own.
+  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; resumeTickMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; cliSessions?: (withEnded: boolean) => CodexAppSession[]; appHome?: string }
   // The OpenClaw terminal receiver (#2039): the sessions the board lists, the OpenClaw program by full path (none: no
   // receiver), the state folder its transcripts are in, and the one to hand its runs when the board was given one.
   openclaw?: { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string }
@@ -2250,6 +2252,7 @@ export const startServer = (o: ServeOptions): void => {
       // An ended row is resumed only with a record of its own; then the daemon connection is kept for it as for an open one,
       // since only its listing tells that the daemon has let go.
       const { threads: openThreads, cliSessions } = o.codex
+      const tick = o.codex.resumeTickMs === undefined ? {} : { tickMs: o.codex.resumeTickMs }
       const isRecorded = (state: 'idle' | 'ended'): boolean => checkLiveResumeRecord('codex', state, o.routes ?? RECEIVER_ROUTES, SURFACE_IDS.codexCli, 'live').ok
       const cliList = cliSessions !== undefined && isRecorded('idle') ? () => cliSessions(isRecorded('ended')) : undefined
       const threads = (): string[] => [...openThreads(), ...(cliList === undefined ? [] : cliList().map(one => one.id))]
@@ -2265,7 +2268,7 @@ export const startServer = (o: ServeOptions): void => {
       if (o.codex.appSessions !== undefined) {
         const executable = o.codex.executable, appSessions = o.codex.appSessions
         codexAppReceiver = startCodexAppReceiver({
-          boardUrl: url, executable, sessions: appSessions,
+          boardUrl: url, executable, sessions: appSessions, ...tick,
           // The Codex home the conversations were found in, so their runs resume from it too.
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
@@ -2279,7 +2282,7 @@ export const startServer = (o: ServeOptions): void => {
       if (cliList !== undefined) {
         resumableCli = () => { try { return new Set(cliList().map(one => one.id)) } catch { return new Set() } }
         codexCliReceiver = startCodexAppReceiver({
-          boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
+          boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli, ...tick,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
           hasWaiting: id => messaging.hasWaitingFor('codex', id),
