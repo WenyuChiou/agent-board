@@ -15725,6 +15725,28 @@ test('a report that gives the open row a new title keeps it open, with the words
   } finally { await first.board.close(); await second.board.close() }
 })
 
+test('a stuck card has its message box once at each width, and the words typed in it stay when the board is drawn again (#2265)', async () => {
+  const stuck = minutes => groupedBlock('49950001', 'gemini', 'waiting', 'beta-demo', 'Sample stuck task', ['- [!] The sample file is missing'], minutes)
+  const first = await groupedPage(stuck(3)), second = await groupedPage(stuck(4))
+  try {
+    for (const width of [500, 1000, 1600]) {
+      const dom = await pageDom(first.html, first.model, { width })
+      const boxes = () => ['needs', 'detail-rail'].flatMap(id => pressWalk(dom.node(id))).filter(node => node.tag === 'textarea')
+      const inPanel = () => pressWalk(dom.node('detail-rail')).filter(node => node.tag === 'textarea').length
+      pressWalk(dom.node('needs')).find(node => node.className?.includes('q-toggle')).click()
+      await dom.flush()
+      assert.deepEqual([boxes().filter(isPageVisible).length, inPanel()], [1, width === 1000 ? 0 : 1], `${width}`)
+      const box = boxes().find(isPageVisible)
+      box.value = 'half typed'
+      box.events.input()
+      box.focus()
+      await dom.redraw(second.model)
+      assert.deepEqual(boxes().filter(isPageVisible).map(node => node.value), ['half typed'], `${width}`)
+      assert.equal(dom.active(), boxes().find(isPageVisible), `${width}: the next letter goes into the same words`)
+    }
+  } finally { await first.board.close(); await second.board.close() }
+})
+
 test('a question on a task that gets a new title keeps the answer half typed under it, and the box keeps the keyboard (#2759)', async () => {
   const renamed = groupedBlock('49940001', 'gemini', 'waiting', 'beta-demo', 'Zzz renamed question', ['- [?] Ship sample 1?'], 0)
   const { board, model, html } = await groupedPage([asking(1, 3), asking(2, 4)].join('\n'))
@@ -19970,7 +19992,8 @@ test('an opened card says its task and why it is stuck as written, and so does a
     const page = await pageDom(html, stuck, { width: 1000 })
     const card = page.node('needs').querySelectorAll('[data-ref-key]')[0]
     assert.equal(questionOf(card).textContent, 'Write the exports')
-    assert.deepEqual(lines(card, 'note'), [words])
+    // The line under it says how a message reaches this session (#2265).
+    assert.equal(lines(card, 'note')[0], words)
   } finally { await board.close() }
 })
 
