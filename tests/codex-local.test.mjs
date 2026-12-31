@@ -1,7 +1,7 @@
 import { codexHomes } from './helpers/codex-env.mjs'
 import { placedIn, refuseFlush, watchPlaced } from './helpers/flushed-writes.mjs'
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createRequire, registerHooks } from 'node:module'
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { availableParallelism, constants, homedir, setPriority, tmpdir } from 'node:os'
@@ -26,7 +26,7 @@ import { runCodexStop } from './helpers/codex-stop-worker.mjs'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
 import { assertNativeProbeReturned, nativeProbeDiagnostic } from './fixtures/native-probe-diagnostic.mjs'
-import { withDeniedCreation } from './fixtures/windows-create-denied.mjs'
+import { withDeniedCreation, withDeniedRead } from './fixtures/windows-create-denied.mjs'
 import { generatedHookCommand } from './fixtures/generated-hook-command.mjs'
 import { assertClassifierExited, classifierStartMs, observeClassifierExit } from './fixtures/classifier-exit-proof.mjs'
 import { partTest } from '../scripts/ci-impact.mjs'
@@ -24529,3 +24529,443 @@ test('a Cursor reply that takes a stopped lock while its stop waits too ends as 
 test('a Cursor stop that takes a stopped lock before the reply is in the queue ends as after any released lock (#2882)', async () => {
   for (const free of ['released', 'noted']) await fixture(f => assert.deepEqual(cursorPairAtLock(f, false, free), PAIR_END, free))
 })
+
+// agy's terminal sandbox refuses even to read the board script, which lies outside the workspace (#2549). The report command that the
+// hook hands the model then prints a line of its own, which no board has checked, and the conversation's next hook brings it in.
+const denyRead2549 = async (file, action) => {
+  if (process.platform === 'win32') return withDeniedRead(file, action)
+  const { mode } = statSync(file)
+  chmodSync(file, 0o000)
+  try { return await action() } finally { chmodSync(file, mode & 0o777) }
+}
+// The report command in what a hook printed.
+const commandIn2549 = stdout => {
+  const found = []
+  const walk = value => {
+    if (typeof value === 'string') found.push(...(value.match(/node --input-type=commonjs -e "[^"]*" --/g) ?? []))
+    else if (value !== null && typeof value === 'object') Object.values(value).forEach(walk)
+  }
+  walk(JSON.parse(stdout))
+  assert.equal(found.length, 1, stdout)
+  return found[0]
+}
+// An unchecked line written by hand, in the format the command prints.
+const unchecked2549 = (session, at, raw, progress) => markOf1384(session, at, raw, progress).replace('AGENT_BOARD_REPORT_V1', 'AGENT_BOARD_UNCHECKED_V1')
+const placeOf2549 = (f, session, progress) => join(f.root, 'antigravity-reports', `${createHash('sha256').update(`antigravity:${session}:${boardOf1384(progress)}:unchecked`).digest('hex')}.json`)
+// A board that setup prepared, with the report command its hook gave to the conversation.
+const setup2549 = f => {
+  const a = agy1384(f)
+  return { ...a, command: commandIn2549(a.hook('waiting', 'SessionStart').stdout), line: (at, raw, progress = a.progress) => unchecked2549(a.conv, at, raw, progress) }
+}
+// The model's own shell runs the command from its workspace.
+const shell2549 = f => {
+  const cwd = join(f.home, 'synthetic-workspace')
+  mkdirSync(cwd, { recursive: true })
+  return { shell: true, cwd, env: f.env, windowsHide: true }
+}
+const pipe2549 = (f, command, input) => spawnSync(command, { ...shell2549(f), input, encoding: 'utf8', timeout: 15000 })
+// Antigravity as the connector of the Claude Code plugin sets it up: the board script lies beside progress.md, and no install record exists.
+const connected2549 = f => {
+  mkdirSync(join(f.home, '.gemini', 'antigravity-cli'), { recursive: true })
+  const conv = 'synthetic-agy-conv-2549', folder = join(f.home, '.claude'), progress = join(folder, 'progress.md'), script = join(folder, 'agent-board.mjs')
+  f.save(progress, '## Synthetic connected board\n')
+  legacyConnect(f, progress)
+  assert.ok(JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))['agent-board'], 'the connector set up the hooks')
+  assert.equal(existsSync(join(f.root, 'install-antigravity.json')), false)
+  const transcript = join(f.home, '.gemini', 'antigravity-cli', 'brain', conv, 'transcript.jsonl')
+  f.save(transcript, '')
+  let index = 0
+  const entry = (source, type, content, extra = {}) => appendFileSync(transcript, `${JSON.stringify({ step_index: index++, source, type, status: 'DONE', created_at: '2026-01-31T09:30:00Z', content, ...extra })}\n`)
+  // One command of the model and its output, as agy keeps them.
+  const output = (command, stdout) => {
+    entry('MODEL', 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'run_command', args: { CommandLine: command } }] })
+    entry('MODEL', 'GENERIC', `Created At: 2026-01-31T09:30:00Z\nCommand exited with code 0.\n\nCommand output:\n${stdout}`)
+  }
+  const hook = (event = 'PostInvocation', state = 'working') => {
+    const result = spawnSync(process.execPath, [script, '--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--progress-file', progress, '--home', f.home],
+      { env: f.env, input: JSON.stringify({ conversationId: conv, transcriptPath: transcript }), encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    assert.equal(result.status, 0, result.stderr)
+    return result
+  }
+  return { conv, folder, progress, script, output, hook, command: () => commandIn2549(hook('SessionStart', 'waiting').stdout), text: () => readFileSync(progress, 'utf8'),
+    reportedAt: () => JSON.parse(readFileSync(join(f.home, '.agent-board', 'sessions', `${createHash('sha256').update(`antigravity:${conv}`).digest('hex')}.json`), 'utf8')).reportedAt }
+}
+const plan2549 = title => ({ title, state: 'waiting', steps: [`- [x] ${title} first`, `- [?] ${title} question?`] })
+const badPlan2549 = { title: 'Synthetic refused plan', state: 'working', steps: 'not a list' }
+const dropped2549 = (f, code) => hookLog(f).match(new RegExp(`PENDING_DROPPED_${code}`, 'g'))?.length ?? 0
+// The block without the time of the hook's own event.
+const block2549 = text => text.replace(/ updated=\S+/g, '')
+// The whole output of a kept report: one unchecked line and `kept`, with the board and the conversation's record untouched.
+const kept2549 = async (f, a, input, plan) => {
+  const before = [a.text(), readFileSync(a.recordFile, 'utf8')], start = Date.now()
+  const result = await denyRead2549(f.script, () => pipe2549(f, a.command, input))
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  const [line, answer, ...rest] = result.stdout.trimEnd().split(/\r?\n/), at = Number(line.split(' ')[3])
+  assert.equal(line, a.line(at, plan))
+  assert.ok(at >= start && at <= Date.now(), line)
+  assert.deepEqual([JSON.parse(answer), rest], [{ kept: true }, []])
+  assert.deepEqual([a.text(), readFileSync(a.recordFile, 'utf8')], before)
+  return { stdout: result.stdout, at }
+}
+
+test('a report command that may not open the board script prints one unchecked line and writes nothing (#2549)', { skip: noDeny1384 }, () => fixture(async f => {
+  const a = setup2549(f), plan = plan2549('Synthetic unread 工作')
+  // The first message of a conversation hands out the same command as its start.
+  const first = f.command(a.hookArgs('working', 'PreInvocation'), { conversationId: a.conv, transcriptPath: a.transcript, invocationNum: 0 })
+  assert.equal(commandIn2549(first.stdout), a.command)
+  // No shell or prompt template reads a character of the command.
+  assert.doesNotMatch(a.command.slice('node --input-type=commonjs -e "'.length, -'" --'.length), /[!$`%"\\]/)
+  await kept2549(f, a, `\uFEFF${JSON.stringify(plan)}\r\n`, plan)
+}))
+
+test('the next hook puts the report of an unchecked line on the board (#2549)', { skip: noDeny1384 }, () => fixture(async f => {
+  const a = setup2549(f), plan = plan2549('Synthetic unread'), log = hookLog(f)
+  const { stdout, at } = await kept2549(f, a, JSON.stringify(plan), plan)
+  a.entry('MODEL', 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'run_command', args: { CommandLine: a.command } }] })
+  a.output(stdout)
+  assert.equal(a.hook().status, 0)
+  const text = a.text()
+  for (const one of [/### Synthetic unread\n/, /- \[x\] Synthetic unread first\n/, /- \[\?\] Synthetic unread question\?/]) assert.match(text, one)
+  assert.equal(a.reportedAt(), at)
+  assert.equal(a.hook().status, 0)
+  assert.equal(block2549(a.text()), block2549(text))
+  assert.deepEqual([a.reportedAt(), hookLog(f)], [at, log])
+}))
+
+test('the next hook puts the report of an unchecked line on the board when the plugin connected Antigravity (#2549)', { skip: noDeny1384 }, () => fixture(async f => {
+  const c = connected2549(f), command = c.command(), log = hookLog(f)
+  const result = await denyRead2549(c.script, () => pipe2549(f, command, JSON.stringify(plan2549('Synthetic connected'))))
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  assert.doesNotMatch(c.text(), /Synthetic connected first/)
+  c.output(command, result.stdout)
+  c.hook()
+  const text = c.text(), at = Number(result.stdout.split(' ')[3])
+  for (const one of [/### Synthetic connected\n/, /- \[x\] Synthetic connected first\n/, /- \[\?\] Synthetic connected question\?/]) assert.match(text, one)
+  assert.equal(c.reportedAt(), at)
+  c.hook()
+  assert.deepEqual([block2549(c.text()), hookLog(f), c.reportedAt()], [block2549(text), log, at])
+}))
+
+test('an unchecked line has the time from before the command tried to open the script (#2549)', () => fixture(f => {
+  const a = setup2549(f), slow = join(f.home, 'open-refused-late.cjs')
+  // While the command waits for its look at the script, a report of the same conversation reaches the board; then the look is refused.
+  writeFileSync(slow, `const fs = require('node:fs'), open = fs.openSync
+fs.openSync = (file, ...rest) => {
+  if (String(file) !== ${JSON.stringify(f.script)}) return open(file, ...rest)
+  const direct = require('node:child_process').spawnSync(process.execPath, ${JSON.stringify([f.script, '--codex-report', '--agent', 'antigravity', '--session', a.conv, '--progress-file', a.progress, '--home', f.home, '--data-dir', f.root])},
+    { env: { ...process.env, NODE_OPTIONS: '' }, input: ${JSON.stringify(JSON.stringify(plan2549('Synthetic direct')))}, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+  if (direct.status !== 0) { process.stderr.write('direct report: ' + direct.status + ' ' + direct.stderr); process.exit(1) }
+  throw Object.assign(Error('synthetic refusal'), { code: 'EPERM' })
+}
+`)
+  const result = pipe2549(requiring(f, slow), a.command, JSON.stringify(plan2549('Synthetic slow')))
+  assert.deepEqual([result.status, result.stderr], [0, ''])
+  const at = Number(result.stdout.split(' ')[3]), direct = a.reportedAt()
+  assert.ok(at < direct, `${at} ${direct}`)
+  a.output(result.stdout)
+  assert.equal(a.hook().status, 0)
+  assert.match(a.text(), /- \[\?\] Synthetic direct question\?/)
+  assert.doesNotMatch(a.text(), /Synthetic slow/)
+  assert.equal(a.reportedAt(), direct)
+}))
+
+test('a report that cannot be an unchecked line fails in the command with a fixed reason (#2549)', { skip: noDeny1384 }, () => fixture(async f => {
+  const a = setup2549(f), large = step => JSON.stringify({ title: 'Synthetic large', state: 'working', steps: [`- [~] ${step}`] })
+  await denyRead2549(f.script, () => {
+    for (const [input, reason] of [['Synthetic words', 'INVALID_JSON'], ['', 'INVALID_JSON'], ['["Synthetic list"]', 'INVALID_JSON_OBJECT'], ['null', 'INVALID_JSON_OBJECT'],
+      // The bytes of an old Windows code page: `é` is one byte there. Read as UTF-8 it would turn into another character.
+      [Buffer.from(JSON.stringify(plan2549('Synthetic café')), 'latin1'), 'INVALID_JSON'],
+      // An error that quotes one of these lines would put it into the transcript, where the next hook takes it for a report.
+      [`${a.mark(a.conv, Date.now(), plan2549('Synthetic quoted'))}\n`, 'INVALID_JSON'], [`${a.line(Date.now(), plan2549('Synthetic quoted'))}\n`, 'INVALID_JSON'],
+      // Nested so deep that it cannot be written out again.
+      [`{"title":${'['.repeat(200000)}${']'.repeat(200000)}}`, 'INVALID_JSON'],
+      // Random bytes do not get smaller, so this is over 4096 bytes in one line. No hook reads a plan over 1 MiB, and the board script
+      // takes no more than that in, blanks counted.
+      [large(randomBytes(4096).toString('base64url')), 'REPORT_TOO_LARGE'], [large('x'.repeat(1024 * 1024)), 'REPORT_TOO_LARGE'], [large('x') + ' '.repeat(1024 * 1024), 'REPORT_TOO_LARGE'],
+      // Under 1 MiB as typed, over it once the numbers are written out, and small enough for one line when packed.
+      [`{"title":"Synthetic large","state":"working","steps":[],"numbers":[${Array(48000).fill('1e20').join(',')}]}`, 'REPORT_TOO_LARGE']]) {
+      const result = pipe2549(f, a.command, input)
+      assert.deepEqual([result.status, result.stdout, result.stderr.trimEnd()], [1, '', reason], String(input).slice(0, 60))
+    }
+  })
+}))
+
+test('a report command with a terminal as its input fails instead of waiting (#2549)', { skip: noDeny1384 }, () => fixture(async f => {
+  const terminal = join(f.home, 'input-is-a-terminal.cjs')
+  writeFileSync(terminal, `require('node:tty').isatty = fd => fd === 0\n`)
+  const a = setup2549(f), [, source] = /^node --input-type=commonjs -e "([^"]*)" --$/.exec(a.command)
+  await denyRead2549(f.script, async () => {
+    // Without a shell in between, so that the stop reaches the command itself. The input stays open and says nothing, as a terminal does.
+    const child = spawn(process.execPath, ['--input-type=commonjs', '-e', source, '--'], { ...shell2549(requiring(f, terminal)), shell: false })
+    const said = ['', ''], limit = setTimeout(() => child.kill(), 10000)
+    child.stdout.on('data', text => { said[0] += text })
+    child.stderr.on('data', text => { said[1] += text })
+    const ended = new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve) }), closed = new Promise(resolve => child.on('close', resolve))
+    try {
+      const code = await ended
+      await closed
+      assert.deepEqual([code, said[0], said[1].trimEnd()], [1, '', 'NO_REPORT'])
+    } finally {
+      clearTimeout(limit)
+      child.stdin.destroy()
+      child.kill()
+      await closed
+    }
+  })
+}))
+
+test('an unchecked line the board refuses is dropped and logged once (#2549)', () => fixture(f => {
+  const a = setup2549(f)
+  a.output(`${a.line(Date.now() - 1000, badPlan2549)}\n`)
+  for (let turn = 0; turn < 2; turn++) {
+    const result = a.hook()
+    assert.equal(result.status, 0, result.stderr)
+    assert.doesNotMatch(a.text(), /Synthetic refused plan/)
+    assert.equal(dropped2549(f, 'MARK_REFUSED'), 1)
+  }
+}))
+
+test('a refused unchecked line is logged only after its place is saved (#2549)', () => fixture(f => {
+  const a = setup2549(f), place = placeOf2549(f, a.conv, a.progress), refusing = join(f.home, 'place-not-saved.cjs'), tried = join(f.home, 'place-tried'), log = hookLog(f)
+  a.output(`${a.line(Date.now() - 1000, badPlan2549)}\n`)
+  writeFileSync(refusing, `const fs = require('node:fs'), rename = fs.renameSync
+fs.renameSync = (from, to) => {
+  if (String(to) !== ${JSON.stringify(place)}) return rename(from, to)
+  fs.writeFileSync(${JSON.stringify(tried)}, '')
+  throw Object.assign(Error('synthetic refusal'), { code: 'EACCES' })
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const refused = f.command(a.hookArgs('working', 'PostInvocation'), { conversationId: a.conv, transcriptPath: a.transcript }, requiring(f, refusing).env)
+  assert.equal(refused.status, 0, refused.stderr)
+  assert.deepEqual([existsSync(tried), existsSync(place), hookLog(f)], [true, false, log])
+  for (let turn = 0; turn < 2; turn++) {
+    assert.equal(a.hook().status, 0)
+    assert.deepEqual([existsSync(place), dropped2549(f, 'MARK_REFUSED')], [true, 1])
+  }
+}))
+
+test('of several unchecked lines the one with the latest time counts (#2549)', () => fixture(f => {
+  const a = setup2549(f), at = Date.now() - 5000
+  a.output(`${a.mark(a.conv, at + 1000, plan2549('Synthetic between'))}\n`)
+  assert.equal(a.hook().status, 0)
+  assert.equal(a.reportedAt(), at + 1000)
+  // Of two reports of one time, the later line counts. The last line is of a command that was slow to end.
+  for (const [time, title] of [[2000, 'Synthetic tied'], [2000, 'Synthetic newest'], [0, 'Synthetic delayed']]) a.output(`${a.line(at + time, plan2549(title))}\n`)
+  assert.equal(a.hook().status, 0)
+  assert.match(a.text(), /- \[\?\] Synthetic newest question\?/)
+  assert.doesNotMatch(a.text(), /Synthetic (between|tied|delayed)/)
+  assert.equal(a.reportedAt(), at + 2000)
+}))
+
+test('an unchecked line for another board is not applied (#2549)', () => fixture(f => {
+  const a = setup2549(f)
+  a.output(`${a.line(Date.now() - 1000, plan2549('Synthetic elsewhere'), join(f.home, 'other-board', 'progress.md'))}\n`)
+  for (let turn = 0; turn < 2; turn++) {
+    assert.equal(a.hook().status, 0)
+    assert.doesNotMatch(a.text(), /Synthetic elsewhere/)
+    assert.equal(dropped2549(f, 'MARK_OTHER_BOARD'), 1)
+  }
+}))
+
+test('an unchecked line that names another conversation is not applied (#2549)', () => fixture(f => {
+  const a = setup2549(f), at = Date.now() - 5000
+  a.output(`${a.line(at, plan2549('Synthetic own'))}\n`)
+  // Later than the own line, so it would win if its conversation were not checked.
+  a.output(`${unchecked2549(a.other, at + 1000, plan2549('Synthetic stranger'), a.progress)}\n`)
+  assert.equal(a.hook().status, 0)
+  assert.match(a.text(), /- \[\?\] Synthetic own question\?/)
+  assert.doesNotMatch(a.text(), /Synthetic stranger/)
+  assert.equal(a.reportedAt(), at)
+}))
+
+test('an unchecked line over a day old, or with a time still to come, is not applied (#2549)', () => fixture(f => {
+  const a = setup2549(f), at = Date.now(), hour = 3_600_000
+  a.output(`${a.line(at - 25 * hour, plan2549('Synthetic stale'))}\n`)
+  assert.equal(a.hook().status, 0)
+  assert.doesNotMatch(a.text(), /Synthetic stale/)
+  a.output(`${a.line(at - 23 * hour, plan2549('Synthetic yesterday'))}\n`)
+  a.output(`${a.line(at + hour, plan2549('Synthetic tomorrow'))}\n`)
+  assert.equal(a.hook().status, 0)
+  assert.match(a.text(), /- \[\?\] Synthetic yesterday question\?/)
+  assert.doesNotMatch(a.text(), /Synthetic tomorrow/)
+  assert.equal(a.reportedAt(), at - 23 * hour)
+}))
+
+test('a busy board leaves an unchecked line for the next hook (#2549)', () => fixture(f => {
+  const a = setup2549(f), at = Date.now() - 5000, lock = `${a.progress}.agent-board-lock`
+  // A short read that finds no line keeps no file.
+  a.output('Synthetic words\n')
+  assert.equal(a.hook().status, 0)
+  assert.equal(existsSync(placeOf2549(f, a.conv, a.progress)), false)
+  a.output(`${a.line(at, plan2549('Synthetic waiting'))}\n`)
+  f.save(lock, JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'synthetic-held-lock' }))
+  assert.equal(a.hook().status, 0)
+  assert.doesNotMatch(a.text(), /Synthetic waiting/)
+  assert.equal(existsSync(placeOf2549(f, a.conv, a.progress)), false)
+  unlinkSync(lock)
+  assert.equal(a.hook().status, 0)
+  assert.match(a.text(), /- \[\?\] Synthetic waiting question\?/)
+  assert.equal(a.reportedAt(), at)
+}))
+
+test('an unchecked line waits one hook behind a marked line of the board script (#2549)', async () => {
+  for (const isNewer of [true, false]) await fixture(f => {
+    const a = setup2549(f), at = Date.now() - 5000, own = at + (isNewer ? 1000 : -1000)
+    a.output(`${a.mark(a.conv, at, plan2549('Synthetic checked'))}\n`)
+    a.output(`${a.line(own, plan2549('Synthetic unchecked'))}\n`)
+    assert.equal(a.hook().status, 0)
+    assert.match(a.text(), /- \[\?\] Synthetic checked question\?/)
+    assert.equal(existsSync(placeOf2549(f, a.conv, a.progress)), false)
+    assert.equal(a.reportedAt(), at)
+    assert.equal(a.hook().status, 0)
+    assert.match(a.text(), isNewer ? /- \[\?\] Synthetic unchecked question\?/ : /- \[\?\] Synthetic checked question\?/)
+    assert.equal(existsSync(placeOf2549(f, a.conv, a.progress)), true)
+    assert.equal(a.reportedAt(), Math.max(at, own))
+  })
+})
+
+test('an unchecked line that had to wait is found behind any later entries (#2549)', async () => {
+  for (const reason of ['a busy board', 'a marked line']) await fixture(f => {
+    const a = setup2549(f), at = Date.now() - 5000, lock = `${a.progress}.agent-board-lock`
+    if (reason === 'a busy board') f.save(lock, JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'synthetic-held-lock' }))
+    else a.output(`${a.mark(a.conv, at - 1000, plan2549('Synthetic checked'))}\n`)
+    a.output(`${a.line(at, plan2549('Synthetic waiting'))}\n`)
+    assert.equal(a.hook().status, 0, reason)
+    assert.doesNotMatch(a.text(), /Synthetic waiting/, reason)
+    if (existsSync(lock)) unlinkSync(lock)
+    // More than the 256 KiB that a hook without a place reads of the marked lines.
+    for (let index = 0; index < 3; index++) a.output('x'.repeat(100 * 1024))
+    assert.equal(a.hook().status, 0, reason)
+    assert.match(a.text(), /- \[\?\] Synthetic waiting question\?/, reason)
+    assert.equal(a.reportedAt(), at, reason)
+  })
+})
+
+test('a later unchecked report stays when an older line of the board script is read after it (#2549)', async () => {
+  const at = Date.now() - 5000, asked = plan2549('Synthetic asked'), later = { title: 'Synthetic later', state: 'working', steps: ['- [~] Synthetic later step'] }
+  // The note with the start time of the conversation differs from run to run.
+  const block = a => block2549(a.text()).replace(/^> .*\n/gm, '')
+  let inOrder
+  await fixture(f => {
+    const a = setup2549(f)
+    for (const [time, plan] of [[0, asked], [1000, later]]) {
+      a.output(`${a.mark(a.conv, at + time, plan)}\n`)
+      assert.equal(a.hook().status, 0)
+    }
+    inOrder = block(a)
+  })
+  assert.match(inOrder, /### Synthetic later\n- \[~\] Synthetic later step\n/)
+  await fixture(f => {
+    const a = setup2549(f)
+    a.output(`${a.mark(a.conv, at - 1000, plan2549('Synthetic start'))}\n`)
+    assert.equal(a.hook().status, 0)
+    // One hook reads 8 MiB on from its saved place. The board script's line lies behind that, and the unchecked ones are read up to it.
+    for (let index = 0; index < 85; index++) a.output('x'.repeat(100 * 1024))
+    f.save(placeOf2549(f, a.conv, a.progress), JSON.stringify({ version: 1, file: resolve(a.transcript), offset: statSync(a.transcript).size }))
+    a.output(`${a.mark(a.conv, at, asked)}\n`)
+    a.output(`${a.line(at + 1000, later)}\n`)
+    const end = statSync(a.transcript).size, read = () => JSON.parse(readFileSync(a.offsetFile, 'utf8')).offset
+    for (const isRead of [false, true]) {
+      assert.equal(a.hook().status, 0)
+      assert.equal(read() === end, isRead)
+      assert.equal(block(a), inOrder)
+      assert.equal(a.reportedAt(), at + 1000)
+    }
+  })
+})
+
+test('an entry longer than one read holds back no line behind it (#2549)', async () => {
+  for (const kind of ['line', 'mark']) await fixture(f => {
+    const a = setup2549(f), at = Date.now() - 5000, own = (time, plan) => kind === 'line' ? a.line(time, plan) : a.mark(a.conv, time, plan)
+    a.output(`${own(at, plan2549('Synthetic before'))}\n`)
+    assert.equal(a.hook().status, 0)
+    a.output('x'.repeat(9 * 1024 * 1024))
+    a.output(`${own(at + 1000, plan2549('Synthetic behind'))}\n`)
+    // The first hook reads up to the long entry, the second passes 8 MiB of it over, the third reads its rest and the line.
+    for (const [title, time] of [['Synthetic before', at], ['Synthetic before', at], ['Synthetic behind', at + 1000]]) {
+      assert.equal(a.hook().status, 0, kind)
+      assert.match(a.text(), new RegExp(`### ${title}\\n`), kind)
+      assert.equal(a.reportedAt(), time, kind)
+    }
+  })
+})
+
+test('the rest of an entry longer than one read is not read as an entry (#2549)', async () => {
+  for (const kind of ['line', 'mark']) await fixture(f => {
+    const a = setup2549(f), at = Date.now() - 5000, own = (time, title) => `${kind === 'line' ? a.line(time, plan2549(title)) : a.mark(a.conv, time, plan2549(title))}\n`
+    a.output(own(at, 'Synthetic before'))
+    assert.equal(a.hook().status, 0)
+    // The hook comes while the long entry is still being written. Its rest alone would be a whole entry with a report.
+    appendFileSync(a.transcript, 'x'.repeat(8 * 1024 * 1024))
+    assert.equal(a.hook().status, 0)
+    a.entry('MODEL', 'GENERIC', `Command output:\n${own(at + 1000, 'Synthetic rest')}`)
+    for (const title of ['Synthetic before', 'Synthetic behind']) {
+      if (title === 'Synthetic behind') a.output(own(at + 2000, title))
+      assert.equal(a.hook().status, 0, kind)
+      assert.match(a.text(), new RegExp(`### ${title}\\n`), kind)
+      assert.doesNotMatch(a.text(), /Synthetic rest/, kind)
+    }
+  })
+})
+
+test('a report command that can open the board script writes the board itself and prints no line (#2549, guard)', () => fixture(f => {
+  const a = setup2549(f)
+  const result = pipe2549(f, a.command, JSON.stringify(plan2549('Synthetic direct')))
+  assert.equal(result.status, 0, result.stderr)
+  assert.doesNotMatch(result.stdout, /AGENT_BOARD_/)
+  assert.match(a.text(), /- \[\?\] Synthetic direct question\?/)
+}))
+
+test('a report command whose board script is gone fails and does not say that the report is kept (#2549, guard)', () => fixture(f => {
+  const a = setup2549(f)
+  renameSync(f.script, `${f.script}.gone`)
+  const result = pipe2549(f, a.command, JSON.stringify(plan2549('Synthetic uninstalled')))
+  assert.equal(result.status, 1, result.stderr)
+  assert.equal(result.stdout, '')
+}))
+
+test('a hook that cannot read the transcript now hands out the command as before (#2549, guard)', { skip: noDeny1384 }, () => fixture(async f => {
+  const a = agy1384(f), folder = dirname(a.transcript), isFolder = join(folder, '.system_generated', 'logs', 'transcript.jsonl')
+  mkdirSync(isFolder, { recursive: true })
+  f.save(a.transcriptOf(a.other), '')
+  f.save(join(f.home, 'transcript.jsonl'), '')
+  const given = path => commandIn2549(f.command(a.hookArgs('waiting', 'SessionStart'), { conversationId: a.conv, transcriptPath: path }).stdout)
+  const before = /^node --input-type=commonjs -e "const p=String\.fromCodePoint\([\d,]+\);process\.argv\.splice\(1,0,p\);process\.argv\.push\((?:String\.fromCodePoint\([\d,]+\),?)+\);import\(require\('node:url'\)\.pathToFileURL\(p\)\.href\)" --$/
+  for (const path of [undefined, 'transcript.jsonl', a.transcriptOf(a.other), join(f.home, 'transcript.jsonl'), isFolder, join(folder, 'Transcript.jsonl'), join(folder, 'transcript_full.jsonl')]) {
+    assert.match(given(path), before, String(path))
+  }
+  assert.match(await denyRead2549(a.transcript, () => given(a.transcript)), before)
+}))
+
+test('a marked line of the board script is applied as before when refused unchecked lines follow it (#2549, guard)', () => fixture(f => {
+  const a = setup2549(f), counting = join(f.home, 'count-locks.cjs'), turns = join(f.home, 'lock-turns')
+  writeFileSync(counting, `const fs = require('node:fs'), open = fs.openSync
+fs.openSync = (file, flags, ...rest) => {
+  const fd = open(file, flags, ...rest)
+  if (flags === 'wx' && String(file) === ${JSON.stringify(`${a.progress}.agent-board-lock`)}) fs.writeFileSync(${JSON.stringify(turns)}, '.', { flag: 'a' })
+  return fd
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const counted = [0, 5].map((refused, round) => {
+    const at = Date.now() - 5000 + round * 1000
+    a.output(`${a.mark(a.conv, at, plan2549(`Synthetic round ${round}`))}\n`)
+    for (let index = 1; index <= refused; index++) a.output(`${a.line(at + index, badPlan2549)}\n`)
+    writeFileSync(turns, '')
+    const result = f.command(a.hookArgs('working', 'PostInvocation'), { conversationId: a.conv, transcriptPath: a.transcript }, requiring(f, counting).env)
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(a.text(), new RegExp(`- \\[\\?\\] Synthetic round ${round} question\\?`))
+    return readFileSync(turns, 'utf8').length
+  })
+  assert.ok(counted[0] > 0)
+  assert.equal(counted[1], counted[0])
+}))
+
+test('a report that the board folder refuses in the connector shape fails as before (#2549, guard)', { skip: noDeny1384 }, () => fixture(async f => {
+  const c = connected2549(f), command = c.command()
+  const result = await denyFolder1384(c.folder, () => pipe2549(f, command, JSON.stringify(plan2549('Synthetic refused'))))
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stderr, /permission denied|EACCES/)
+  assert.equal(result.stdout, '')
+}))
