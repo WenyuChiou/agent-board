@@ -23,8 +23,9 @@ registerHooks({
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
-const { SURFACE_IDS, isRoute, routeLine, sendDecision } = await import('../hooks/messaging.ts')
+const { SURFACE_IDS, claimMessages, isRoute, messageReceipt, queueMessage, routeLine, sendDecision } = await import('../hooks/messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+const { messageStatus } = await import('../hooks/message-status.ts')
 const { routeText } = await import('../hooks/serve.ts')
 const { checkLiveResumeRecord, disallowedPermissionFlag, runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { CODEX_APP_ORIGINATOR, isWriterHeld, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
@@ -444,7 +445,7 @@ test('a store that stays busy is asked for a give-back five times at most, and a
 test('a run that may have reached the model and gives no ACK is uncertain, never given back or tried again', async () => {
   for (const [result, code] of [
     [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'TURN_NOT_COMPLETED'],
     [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
   ]) {
     const { app, client } = receiver({ results: [result] })
@@ -453,6 +454,37 @@ test('a run that may have reached the model and gives no ACK is uncertain, never
     await assert.rejects(deliverWith(client.attached.get(THREAD), cb), new RegExp(code))
     assert.deepEqual(cb.said, ['starting', 'begin'], code)
     app.kill()
+  }
+})
+
+// What the board keeps of a run that ended with this result, as its receipt says it, and whether the next answer may go.
+const afterRun = async (surface, result) => {
+  const { app, client } = receiver({ results: [result], surface })
+  await app.tick()
+  const error = await deliverWith(client.attached.get(THREAD), callbacks()).then(() => '', problem => problem.message)
+  app.kill()
+  const now = Date.now()
+  const binding = { id: 'c-app', agent: 'codex', session: THREAD, surface, turn: 'session', scope: 'session', expires: now + 60_000 }
+  const words = (id, text) => ({ id, target: binding.id, turn: binding.turn, text })
+  const queued = queueMessage({ messages: [], mailboxes: [] }, words('first', 'Blue.'), 'board', binding, now).state
+  const claimed = claimMessages(queued, binding, now, NONCE).state
+  const ended = messageReceipt(claimed, binding, { id: 'first', nonce: claimed.messages[0].nonce, status: 'uncertain', reply: '', error }, now)
+  let next = ''
+  try { next = claimMessages(queueMessage(ended, words('second', 'Green.'), 'board', binding, now).state, binding, now, 'CD34EF').messages[0]?.id ?? 'kept back' } catch (problem) { next = problem.message }
+  return { error, next, line: messageStatus(ended.messages[0], now, EN)?.line }
+}
+
+test('a background run that ended with a failure holds back no later answer, and its own line says the turn stopped (#2501)', async () => {
+  for (const surface of [SURFACE_IDS.codexApp, SURFACE_IDS.codexCli]) {
+    const failed = { ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }
+    assert.deepEqual(await afterRun(surface, failed), { error: 'TURN_NOT_COMPLETED', next: 'second', line: 'Unsure · its turn stopped · check its window' }, surface)
+  }
+})
+
+test('a run that may still go on holds the next answer back, as before: no exit code, or its output still open (#2501)', async () => {
+  for (const over of [{ exitCode: null }, { exitCode: 1, isOutputOpen: true }]) {
+    const { error, next } = await afterRun(SURFACE_IDS.codexApp, { ...answered, ...over, stdout: '', stdoutHead: '' })
+    assert.deepEqual([error, next], ['EXIT_FAILED', 'PAIR_BUSY'], JSON.stringify(over))
   }
 })
 
