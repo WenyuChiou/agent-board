@@ -1,0 +1,741 @@
+import { EN, FILE, SESSION, buildView, engineBeneath, expect, parseProgress, test, type Engine, type On, type World } from './pane-helpers'
+import { boardText } from '../hooks/board'
+import { emptyQuestions, parseQuestions } from '../hooks/questions'
+
+// Claude Code goes on in the same process after /clear, under another session id and with no session.start, and a value that
+// a plugin holds in `$.state` stays with the conversation it left: the next one starts with nothing (#2911).
+const CLEARED = 'aaaaaaaa-6193-5040-aacc-e0546d6784f1'
+const LATER = 'bbbbbbbb-6193-5040-aacc-e0546d6784f1'
+
+const worldOf = (over: Partial<World> = {}): World => ({
+  files: new Map(), mtime: 1, hasTasks: true, asked: [], store: { lang: 'en', autoConnectOff: true },
+  reply: () => 'TITLE: Update colors\nCONTEXT: -\nDONE: Checked the palette\nNEXT: -\nASK: -\nWHY: -', ...over,
+})
+
+type Host = { clock: ReturnType<typeof engineBeneath>; goesBy: (id: string) => void; to: (id: string, reason?: 'clear' | 'resume', isHeard?: boolean) => Promise<void>; counted: Record<string, number>; folder: string; hold: { key: string; release: Promise<void>; reached: () => void } | null; typed: ((text: string) => void | Promise<void>) | null }
+
+const hostOf = ($: Engine, on: On, world: World): Host => {
+  let current = SESSION
+  const host: Host = { clock: null as never, goesBy: id => { current = id; states.clear() }, to: async () => undefined, counted: {}, folder: '/work/persona_framework', hold: null, typed: null }
+  const states = new Map<string, { value: unknown; version: number }>()
+  const at = (e: { key: string; id?: string }): string => JSON.stringify([current, e.key, e.id ?? null])
+  const count = (name: string): void => { host.counted[name] = (host.counted[name] ?? 0) + 1 }
+  const pause = async (key: string): Promise<void> => {
+    const hold = host.hold
+    if (hold?.key === key) { host.hold = null; hold.reached(); await hold.release }
+  }
+  on('state.get', { plugin: 'agent-board' }, async ($, e) => {
+    await pause(`state.get:${e.key}`)
+    return { value: { value: states.get(at(e))?.value, version: states.get(at(e))?.version ?? 0 } } as never
+  })
+  on('state.set', { plugin: 'agent-board' }, async ($, e) => {
+    await pause(`state.set:${e.key}`)
+    const version = states.get(at(e))?.version ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } } as never
+    states.set(at(e), { value: e.value, version: version + 1 })
+    return { value: { isSet: true, version: version + 1 } } as never
+  })
+  host.clock = engineBeneath(((...args: Parameters<On>) => {
+    // What the test holds back: the read of a key of the store, one of these two events, or the answer to a new task.
+    const isNewTask = args[0] === 'tool.call' && (args[1] as { tool?: string }).tool === 'TaskCreate'
+    if (args[0] === 'store.get' || args[0] === 'session.id' || args[0] === 'session.repo' || isNewTask) {
+      const answer = args[0] === 'session.id' ? () => ({ value: current }) : args.at(-1) as (...given: unknown[]) => unknown
+      return Reflect.apply(on, undefined, [...args.slice(0, -1), async ($: unknown, e: { key?: string }, next: unknown) => {
+        const key = isNewTask ? 'TaskCreate' : e.key ?? args[0]
+        count(key)
+        // What was read is what stood there when it was asked for, however late it comes.
+        const value = await answer($, e, next)
+        await pause(key)
+        return value
+      }])
+    }
+    return Reflect.apply(on, undefined, args)
+  }) as On, world)
+  on('session.cwd', () => ({ value: host.folder }) as never)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }) as never)
+  // Claude Code starts the turn of a prompt before the prompt's own hooks have ended.
+  on('prompt.submit', async ($, e) => { await host.typed?.(e.text); return { text: e.text } as never })
+  // It waits for the end's own hooks, though no longer than a moment: with `isHeard` false that has run out.
+  host.to = async (id, reason = 'clear', isHeard = true) => {
+    const ended = $.session.end({ reason, sessionId: current, resume: { sessionId: id } } as never)
+    if (isHeard) await ended
+    else { ended.catch(() => undefined); for (let step = 0; step < 50; step += 1) await Promise.resolve() }
+    host.goesBy(id)
+  }
+  return host
+}
+
+const begin = async ($: Engine, isInteractive = true): Promise<void> => {
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive } as never)
+}
+const turn = async ($: Engine, turnId: string, text: string): Promise<void> => { await $.turn.start({ text, turnId }) }
+const over = async ($: Engine, turnId: string, answer: string): Promise<void> => {
+  await $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+}
+const task = async ($: Engine, subject: string): Promise<void> => { await $.tool.call({ tool: 'TaskCreate', subject, description: '' }) }
+const edit = async ($: Engine): Promise<void> => { await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colors', old_string: 'red', new_string: 'blue' }) }
+const boardOf = (world: World): string => world.files.get(FILE) ?? ''
+// The session's block, from its opening comment to its closing one; '' when the board has none.
+const blockOf = (world: World, id: string): string => {
+  const text = boardOf(world)
+  const from = text.indexOf(`<!-- auto session=${id.slice(0, 8)}`)
+  return from < 0 ? '' : text.slice(from, text.indexOf(`<!-- /auto session=${id.slice(0, 8)}`, from))
+}
+// Holds back the next read of `key`: `reached` when it is asked for, `release` lets it go.
+const holding = (host: Host, key: string): { reached: Promise<void>; release: () => void } => {
+  let release = (): void => undefined
+  const reached = new Promise<void>(done => { host.hold = { key, reached: done, release: new Promise(go => { release = go }) } })
+  return { reached, release: () => release() }
+}
+const storedRows = (world: World): string[] => Object.keys(world.store ?? {}).filter(key => key.startsWith('mirror:'))
+const settled = async (host: Host): Promise<void> => { await host.clock.advance(10) }
+
+test('a task made after /clear is on the board under the new conversation, in the person’s language, and the old block stays as it ended (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await over($, 't1', 'Read it.')
+  await settled(host)
+  await host.to(CLEARED)
+  const old = blockOf(world, SESSION)
+  expect(old).toContain('state=ended')
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  const block = blockOf(world, CLEARED)
+  expect(block).toContain('Draft the guide')
+  expect(block).toContain('state=working')
+  expect(block).toContain('dir=%2Fwork%2Fpersona_framework')
+  expect(block).not.toMatch(/[\u4e00-\u9fff]/)
+  expect(block).not.toContain('Read the palette')
+  expect(blockOf(world, SESSION)).toBe(old)
+  expect(world.asked?.at(-1)).toContain('Draft the guide')
+  expect(world.asked?.at(-1)).not.toMatch(/[\u4e00-\u9fff]/)
+})
+
+test('a turn with no task list after /clear is summed up on the board, its closing question included (#2911)', async ($, on) => {
+  const world = worldOf({ hasTasks: false })
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  await turn($, 't1', 'Check the palette and update colors')
+  await edit($)
+  await over($, 't1', 'Checked the palette and updated colors. Blue or green?')
+  await settled(host)
+  const block = blockOf(world, CLEARED)
+  expect(block).toContain('Checked the palette')
+  expect(block).toContain('Blue or green?')
+  const ledger = parseQuestions(world.files.get(FILE.replace('.md', '-questions.json')) ?? '') ?? emptyQuestions()
+  const view = buildView(parseProgress(boardOf(world)), [], null, Date.parse('2026-10-16T12:00:00Z'), 0, {}, EN, [], {}, ledger)
+  expect(view.waiting.map(one => one.text)).toEqual(['Blue or green?'])
+  expect(boardText(view, [], EN)).toContain('Blue or green?')
+})
+
+test('the folder moved to before /clear is the one the new block names (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  host.folder = '/work/other'
+  await host.to(CLEARED)
+  await turn($, 't1', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('dir=%2Fwork%2Fother')
+})
+
+test('a project that is slow to look up holds the first turn after /clear back for a second, and the next turn makes the row (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  const { reached, release } = holding(host, 'session.repo')
+  let isHeldBack = true
+  const started = turn($, 't1', 'Write the guide').then(() => { isHeldBack = false })
+  await reached
+  await host.clock.advance(999)
+  expect(isHeldBack).toBe(true)
+  await host.clock.advance(1)
+  await started
+  await task($, 'Draft the guide')
+  release()
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toBe('')
+  expect(storedRows(world)).not.toContain(`mirror:${CLEARED}`)
+  await over($, 't1', 'Drafted.')
+  await turn($, 't2', 'Go on')
+  await task($, 'Check the links')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Check the links')
+})
+
+test('notifications stay off after /clear for a person who turned them off (#2911)', async ($, on) => {
+  const world = worldOf({ store: { lang: 'en', autoConnectOff: true, notifyOff: true } })
+  const notified: string[] = []
+  on('ui.notify', ($, e) => { notified.push(e.text); return { value: { isSent: true as const, channel: 'terminal_bell' as const } } })
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await over($, 't2', 'Drafted. Blue or green?')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Blue or green?')
+  expect(notified).toEqual([])
+})
+
+test('notifications turned off before /clear stay off after it, and can be turned on again there (#2911)', async ($, on) => {
+  const world = worldOf()
+  const notified: string[] = []
+  on('ui.notify', ($, e) => { notified.push(e.text); return { value: { isSent: true as const, channel: 'terminal_bell' as const } } })
+  const host = hostOf($, on, world)
+  await begin($)
+  await $.command.run({ command: 'progress', args: 'notify off' } as never)
+  await host.to(CLEARED)
+  await turn($, 't1', 'Write the guide')
+  await task($, 'Draft the guide')
+  await over($, 't1', 'Drafted. Blue or green?')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Blue or green?')
+  expect(notified).toEqual([])
+  await $.command.run({ command: 'progress', args: 'notify on' } as never)
+  await host.to(LATER)
+  await turn($, 't2', 'Paint the door')
+  await task($, 'Mix the paint')
+  await over($, 't2', 'Mixed. Large or small?')
+  await settled(host)
+  expect(notified).toHaveLength(1)
+  expect(notified[0]).toContain('Mix the paint')
+})
+
+test('notifications turned on while the plugin still reads that they are off are on, after /clear too (#2911)', async ($, on) => {
+  const world = worldOf({ store: { lang: 'en', autoConnectOff: true, notifyOff: true } })
+  const notified: string[] = []
+  on('ui.notify', ($, e) => { notified.push(e.text); return { value: { isSent: true as const, channel: 'terminal_bell' as const } } })
+  const host = hostOf($, on, world)
+  const read = holding(host, 'notifyOff')
+  const started = begin($)
+  await read.reached
+  const pressed = $.command.run({ command: 'progress', args: 'notify on' } as never)
+  await settled(host)
+  read.release()
+  await Promise.all([started, pressed])
+  await host.to(CLEARED)
+  await turn($, 't1', 'Write the guide')
+  await task($, 'Draft the guide')
+  await over($, 't1', 'Drafted. Blue or green?')
+  await settled(host)
+  expect(notified).toHaveLength(1)
+  expect(notified[0]).toContain('Draft the guide')
+})
+
+test('a session whose own start is still reading its row at /clear does not take the next one’s place (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  const read = holding(host, `mirror:${SESSION}`)
+  const started = begin($)
+  await read.reached
+  await host.to(CLEARED)
+  await turn($, 't1', 'Count the pages')
+  await task($, 'Count the first chapter')
+  read.release()
+  await started
+  await task($, 'Count the second chapter')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Count the first chapter')
+  expect(blockOf(world, CLEARED)).toContain('Count the second chapter')
+  expect(blockOf(world, SESSION)).toBe('')
+  expect(storedRows(world)).toEqual([`mirror:${CLEARED}`])
+})
+
+test('the next conversation is on the board although the end of the one before it still waits for its last summary (#2911)', async ($, on) => {
+  const world = worldOf({ hasTasks: false })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await edit($)
+  let release = (): void => undefined
+  const reached = new Promise<void>(done => { world.holdStore = { key: `mirror:${SESSION}`, reached: done, release: new Promise(go => { release = go }) } })
+  const ended = over($, 't1', 'Checked the palette.')
+  await host.clock.advance(10)
+  await reached
+  await host.to(CLEARED, 'clear', false)
+  const started = turn($, 't2', 'Count the pages')
+  await host.clock.advance(3_000)
+  await started
+  world.hasTasks = true
+  await task($, 'Count the first chapter')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Count the first chapter')
+  release()
+  await ended
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Count the first chapter')
+})
+
+test('a turn that still asks whether it is a board message at /clear leaves the next turn its own words (#2911)', async ($, on) => {
+  const world = worldOf({ hasTasks: false, store: { lang: 'en' }, reply: prompt => `TITLE: Work\nCONTEXT: -\nDONE: ${prompt.includes('Count the pages') ? 'Counted the pages' : 'Checked the palette'}\nNEXT: -\nASK: -\nWHY: -` })
+  const host = hostOf($, on, world)
+  await begin($)
+  const asked = holding(host, 'state.get:receiver')
+  const left = turn($, 't1', 'Check the palette')
+  await asked.reached
+  await host.to(CLEARED, 'clear', false)
+  await host.clock.advance(600)
+  await turn($, 't2', 'Count the pages')
+  await edit($)
+  asked.release()
+  await left
+  await over($, 't2', 'Done.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Counted the pages')
+  expect(world.asked?.join('\n')).not.toContain('Check the palette')
+})
+
+test('a notice about a job of the conversation that was left ends no job of the new one (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  on('tool.call', { tool: 'SyntheticBackground' }, () => ({ result: 'started' }) as never)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  let release = (): void => undefined
+  const reached = new Promise<void>(done => {
+    host.typed = () => { host.typed = null; done(); return new Promise(go => { release = go }) }
+  })
+  const notice = $.prompt.submit({ text: '<task-notification></task-notification>', origin: { kind: 'task-notification' }, turnId: 't1', wait: false } as never)
+  await reached
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  release()
+  await notice
+  await $.tool.call({ tool: 'SyntheticBackground', run_in_background: true } as never)
+  await over($, 't2', 'It runs.')
+  await settled(host)
+  expect(world.store?.[`mirror:${CLEARED}`]).toMatchObject({ backgroundJobs: 1 })
+})
+
+test('other work in the project is told once to a session of Claude Code, and not again after /clear (#2911)', async ($, on) => {
+  const file = '# 專案進度\n\n## persona_framework\n<!-- auto session=a81d0c42 agent=codex state=working updated=2026-10-16T11:00:00.000Z -->\n### Other work\n- [~] One\n<!-- /auto session=a81d0c42 -->\n'
+  const world = worldOf({ files: new Map([[FILE, file]]), appended: [] })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  expect(world.appended?.length).toBe(1)
+  await host.to(CLEARED)
+  await host.clock.advance(6_000)
+  await turn($, 't2', 'Write the guide')
+  await settled(host)
+  expect(world.appended?.length).toBe(1)
+  // Nor is it noted as told, so that the conversation is told when Claude Code starts with it.
+  expect(Object.keys(world.store ?? {}).filter(key => key.startsWith('hinted:'))).toEqual([`hinted:${SESSION}`])
+})
+
+test('a conversation begun with /clear and left without a prompt leaves nothing on the board, nor in the store (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'Nothing yet.', toolUses: [] }] }) as never)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await over($, 't1', 'Read it.')
+  await settled(host)
+  await host.to(CLEARED)
+  const before = boardOf(world)
+  await host.clock.advance(6_000)
+  await $.session.compact({ trigger: 'manual', messages: [] } as never)
+  await host.clock.advance(6_000)
+  await host.to(LATER)
+  await host.clock.advance(6_000)
+  expect(boardOf(world)).toBe(before)
+  expect(before).toContain('Read the palette')
+  expect(storedRows(world)).toEqual([`mirror:${SESSION}`])
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  expect(blockOf(world, LATER)).toContain('Draft the guide')
+  expect(boardOf(world)).not.toContain(CLEARED.slice(0, 8))
+})
+
+// The model's answer about the conversation that was left comes when the next one has its own block.
+const held = (world: World): { reached: Promise<void>; release: () => void } => {
+  let release = (): void => undefined
+  const reached = new Promise<void>(done => { world.holdComplete = { reached: done, release: new Promise(go => { release = go }) } })
+  return { reached, release: () => release() }
+}
+
+test('a summary of the conversation before /clear that comes late stays out of the new one (#2911)', async ($, on) => {
+  const world = worldOf({ hasTasks: false, reply: prompt => `TITLE: ${prompt.includes('Count the pages') ? 'Pages' : 'Colors'}\nCONTEXT: -\nDONE: ${prompt.includes('Count the pages') ? 'Counted the pages' : 'Checked the palette'}\nNEXT: -\nASK: -\nWHY: -` })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await edit($)
+  const late = held(world)
+  await over($, 't1', 'Checked the palette.')
+  const ticking = host.clock.advance(5)
+  await late.reached
+  await host.to(CLEARED)
+  await turn($, 't2', 'Count the pages')
+  await edit($)
+  await over($, 't2', 'Counted the pages.')
+  await settled(host)
+  const before = blockOf(world, CLEARED)
+  expect(before).toContain('Counted the pages')
+  late.release()
+  await ticking
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toBe(before)
+  expect(boardOf(world)).not.toContain('Checked the palette')
+})
+
+test('a name for the task list before /clear that comes late stays off the new one (#2911)', async ($, on) => {
+  const world = worldOf({ reply: prompt => prompt.includes('Read the palette') ? 'Choose the new colors\nThe old palette is hard to read.' : 'Write the setup guide\nNew people get lost at the first step.' })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  const late = held(world)
+  await task($, 'Read the palette')
+  const ticking = host.clock.advance(5)
+  await late.reached
+  await over($, 't1', 'Read it.')
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('### Write the setup guide')
+  late.release()
+  await ticking
+  await settled(host)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('### Write the setup guide')
+  expect(blockOf(world, CLEARED)).not.toContain('The old palette is hard to read')
+})
+
+test('a name that comes late stays off the new conversation when both were begun by clearing the same one (#2911)', async ($, on) => {
+  const world = worldOf({ reply: prompt => prompt.includes('Read the palette') ? 'Choose the new colors\nThe old palette is hard to read.' : 'Write the setup guide\nNew people get lost at the first step.' })
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  await turn($, 't1', 'Check the palette')
+  const late = held(world)
+  await task($, 'Read the palette')
+  const ticking = host.clock.advance(5)
+  await late.reached
+  await over($, 't1', 'Read it.')
+  await host.to(SESSION, 'resume')
+  await host.to(LATER)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  expect(blockOf(world, LATER)).toContain('### Write the setup guide')
+  late.release()
+  await ticking
+  await settled(host)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, LATER)).toContain('### Write the setup guide')
+  expect(blockOf(world, LATER)).not.toContain('The old palette is hard to read')
+})
+
+test('a new name for the grown task list before /clear that comes late stays off the new one (#2911)', async ($, on) => {
+  const world = worldOf({ reply: prompt => prompt.includes('Read the palette') ? 'Choose the new colors\nThe old palette is hard to read.' : 'Write the setup guide\nNew people get lost at the first step.' })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await settled(host)
+  for (const one of ['Change the reds', 'Change the blues', 'Change the greens']) await task($, one)
+  await settled(host)
+  const late = held(world)
+  await over($, 't1', 'Four left.')
+  const ticking = host.clock.advance(5)
+  await late.reached
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('### Write the setup guide')
+  late.release()
+  await ticking
+  await settled(host)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('### Write the setup guide')
+  expect(blockOf(world, CLEARED)).not.toContain('The old palette is hard to read')
+})
+
+test('a hand-over line written for the conversation before /clear stays off the new one (#2911)', async ($, on) => {
+  const world = worldOf({ reply: prompt => prompt.includes('The palette is half done') ? 'Go on with the palette' : 'Write the setup guide\nNew people get lost at the first step.' })
+  const host = hostOf($, on, world)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'The palette is half done', toolUses: [] }] }) as never)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await settled(host)
+  const late = held(world)
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'Check the palette', toolUses: [] }] } as never)
+  const ticking = host.clock.advance(5)
+  await late.reached
+  await over($, 't1', 'Read it.')
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  late.release()
+  await ticking
+  await settled(host)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Draft the guide')
+  expect(boardOf(world)).not.toContain('Go on with the palette')
+})
+
+test('a `claude -p` run that goes on under another id still leaves no block (#2911)', async ($, on) => {
+  const world = worldOf({ hasNoSurface: true })
+  const host = hostOf($, on, world)
+  await begin($, false)
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(boardOf(world)).not.toContain('auto session=')
+})
+
+test('a turn that ended right before /clear is not summed up into the new conversation (#2911)', async ($, on) => {
+  const world = worldOf({ hasTasks: false, reply: prompt => `TITLE: Work\nCONTEXT: -\nDONE: ${prompt.includes('Count the pages') ? 'Counted the pages' : 'Checked the palette'}\nNEXT: -\nASK: -\nWHY: -` })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await edit($)
+  // Its summary is put off by a moment, and the new conversation has its row before that.
+  await over($, 't1', 'Checked the palette.')
+  await host.to(CLEARED)
+  await turn($, 't2', 'Count the pages')
+  await edit($)
+  await over($, 't2', 'Counted the pages.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Counted the pages')
+  expect(boardOf(world)).not.toContain('Checked the palette')
+  // Nor is the model asked about it.
+  expect(world.asked?.join('\n')).not.toContain('Check the palette')
+})
+
+test('a compaction right before /clear leaves no hand-over line in the new conversation (#2911)', async ($, on) => {
+  const world = worldOf({ reply: prompt => prompt.includes('The palette is half done') ? 'Go on with the palette' : 'Write the setup guide\nNew people get lost at the first step.' })
+  const host = hostOf($, on, world)
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'The palette is half done', toolUses: [] }] }) as never)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await over($, 't1', 'Read it.')
+  await settled(host)
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'Check the palette', toolUses: [] }] } as never)
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Draft the guide')
+  expect(boardOf(world)).not.toContain('Go on with the palette')
+  expect(world.asked?.join('\n')).not.toContain('The palette is half done')
+})
+
+test('a turn whose start outlives its conversation leaves the next turn its own words (#2911)', async ($, on) => {
+  const world = worldOf({ hasTasks: false })
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(LATER)
+  const { reached, release } = holding(host, 'session.repo')
+  const left = turn($, 't2', 'Write the guide')
+  await reached
+  await host.to(CLEARED)
+  // The older turn goes on while the newer one is making its row.
+  const newer = holding(host, 'session.repo')
+  const next = turn($, 't3', 'Count the pages')
+  await newer.reached
+  release()
+  await left
+  newer.release()
+  await next
+  await edit($)
+  await over($, 't3', 'Counted the pages.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('auto session=')
+  expect(world.asked?.at(-1)).toContain('Count the pages')
+  expect(world.asked?.join('\n')).not.toContain('Write the guide')
+  expect((world.store?.[`mirror:${CLEARED}`] as { firstPrompt?: string } | undefined)?.firstPrompt).toBe('Count the pages')
+  expect(storedRows(world)).toEqual([`mirror:${CLEARED}`])
+  expect(blockOf(world, LATER)).toBe('')
+})
+
+test('a task made right before /clear does not take the name from the first task after it (#2911)', async ($, on) => {
+  const world = worldOf({ reply: prompt => prompt.includes('Read the palette') ? 'Choose the new colors\nThe old palette is hard to read.' : 'Write the setup guide\nNew people get lost at the first step.' })
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  // The naming is put off by a moment, and the new conversation has a task before that.
+  await task($, 'Read the palette')
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('### Write the setup guide')
+})
+
+test('a task of the conversation before /clear that Claude Code answers for late stays off the new one (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  const answer = holding(host, 'TaskCreate')
+  const late = task($, 'Read the palette')
+  await answer.reached
+  await host.to(CLEARED)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  const block = blockOf(world, CLEARED)
+  expect(block).toContain('Draft the guide')
+  answer.release()
+  await late
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toBe(block)
+  await over($, 't2', 'Drafted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).not.toContain('Read the palette')
+})
+
+test('a save of the conversation before /clear that lands late stays with that one’s row (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await settled(host)
+  const { reached, release } = holding(host, 'state.set:mine')
+  const ended = over($, 't1', 'Read it. Blue or green?')
+  await reached
+  await host.to(CLEARED, 'clear', false)
+  await turn($, 't2', 'Write the guide')
+  await task($, 'Draft the guide')
+  release()
+  await ended
+  await settled(host)
+  const block = blockOf(world, CLEARED)
+  expect(block).toContain('Draft the guide')
+  expect(block).toContain('state=working')
+  expect(block).not.toContain('Blue or green?')
+  expect(block).not.toContain('Read the palette')
+})
+
+test('a turn start that comes before Claude Code goes by the new id leaves the old row as it was, and the next turn makes the new one (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await over($, 't1', 'Read it.')
+  await settled(host)
+  await $.session.end({ reason: 'clear', sessionId: SESSION, resume: { sessionId: CLEARED } } as never)
+  const old = blockOf(world, SESSION)
+  const kept = JSON.stringify(world.store?.[`mirror:${SESSION}`])
+  await turn($, 't2', 'Write the guide')
+  await settled(host)
+  expect(blockOf(world, SESSION)).toBe(old)
+  expect(JSON.stringify(world.store?.[`mirror:${SESSION}`])).toBe(kept)
+  host.goesBy(CLEARED)
+  await turn($, 't3', 'Go on')
+  await task($, 'Draft the guide')
+  await settled(host)
+  expect(blockOf(world, SESSION)).toBe(old)
+  expect(blockOf(world, CLEARED)).toContain('Draft the guide')
+})
+
+test('a turn start that ends after the next turn has begun leaves the row that one made (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  const { reached, release } = holding(host, 'session.repo')
+  const late = turn($, 't1', 'Write the guide')
+  await reached
+  await turn($, 't2', 'Draft it first')
+  await task($, 'Draft the guide')
+  release()
+  await late
+  await task($, 'Check the links')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Draft the guide')
+  expect(blockOf(world, CLEARED)).toContain('Check the links')
+})
+
+test('a turn start that is still on its way at the next /clear leaves no row behind (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  const { reached, release } = holding(host, 'session.id')
+  const left = turn($, 't1', 'Write the guide')
+  await reached
+  await host.to(LATER)
+  release()
+  await left
+  await turn($, 't2', 'Count the pages')
+  await task($, 'Count the first chapter')
+  await settled(host)
+  expect(blockOf(world, LATER)).toContain('Count the first chapter')
+  expect(storedRows(world)).toEqual([`mirror:${LATER}`])
+  expect((world.store?.[`mirror:${LATER}`] as { firstPrompt?: string } | undefined)?.firstPrompt).toBe('Count the pages')
+})
+
+test('the turns after the first one find the row there and do not begin it anew (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  await turn($, 't1', 'Write the guide')
+  await task($, 'Draft the guide')
+  await over($, 't1', 'Drafted.')
+  await settled(host)
+  const asked = host.counted['session.repo']
+  await turn($, 't2', 'Go on')
+  expect(host.counted['session.repo']).toBe(asked)
+  await task($, 'Check the links')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Draft the guide')
+  expect(blockOf(world, CLEARED)).toContain('Check the links')
+})
+
+test('a conversation gone back to with /resume keeps the row it has, and a /clear after it begins a new one (#2911)', async ($, on) => {
+  const kept = { title: 'Count the pages', sessionId: LATER }
+  const world = worldOf({ store: { lang: 'en', autoConnectOff: true, [`mirror:${LATER}`]: kept } })
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  await turn($, 't1', 'Write the guide')
+  await task($, 'Draft the guide')
+  await settled(host)
+  await over($, 't1', 'Drafted.')
+  await host.to(LATER, 'resume')
+  await turn($, 't2', 'Go on')
+  await task($, 'Count the last chapter')
+  await over($, 't2', 'Counted.')
+  await settled(host)
+  expect(blockOf(world, CLEARED)).toContain('Draft the guide')
+  expect(blockOf(world, CLEARED)).not.toContain('Count the last chapter')
+  expect(blockOf(world, CLEARED)).toContain('state=ended')
+  expect(blockOf(world, LATER)).toBe('')
+  expect(world.store?.[`mirror:${LATER}`]).toEqual(kept)
+  await host.to(SESSION)
+  await turn($, 't3', 'Check the palette')
+  await task($, 'Read the palette')
+  await settled(host)
+  expect(blockOf(world, SESSION)).toContain('Read the palette')
+  expect(blockOf(world, SESSION)).not.toContain('Count the last chapter')
+})
