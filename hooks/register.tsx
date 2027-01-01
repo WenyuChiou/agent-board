@@ -9,7 +9,7 @@ import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, S
 import { FLUSH_DONE, LEDGER_FLUSH, LEDGER_LINK, LEDGER_RENAMES, LINK_EXISTS, LINK_KEPT_SOURCE, PENDING_COMMIT, PENDING_STAGE, pendingStage } from './ledger-move'
 import type { PendingStage } from './ledger-move'
 import type { LegacyConnectRequest, ConnectState } from '../scripts/connect-transaction'
-import { atom, read, update } from 'claude-code'
+import { atom, memberOf, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, PromptSubmitResult, Register } from 'claude-code'
 
 import type { RenderSurface } from 'claude-code'
@@ -187,6 +187,7 @@ const EMPTY: ProgressSnapshot = { path: '', isMissing: true, error: null, mtimeM
 const snapshot = atom({ plugin: 'agent-board', key: 'snapshot' } as const, EMPTY)
 const here = atom({ plugin: 'agent-board', key: 'here' } as const, [] as string[])
 const mine = atom({ plugin: 'agent-board', key: 'mine' } as const, null as ProgressMirror | null)
+const mineAfter = atom({ plugin: 'agent-board', key: 'mineAfter' } as const, null as ProgressMirror | null)
 const now = atom({ plugin: 'agent-board', key: 'now' } as const, 0)
 const hasTaskTools = atom({ plugin: 'agent-board', key: 'hasTaskTools' } as const, true)
 
@@ -227,12 +228,22 @@ const revising = atom({ plugin: 'agent-board', key: 'revising' } as const, '')
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-const wordsOf = async ($: EngineInterface): Promise<Strings> => STRINGS[langOf(await read($, lang)) ?? 'zh-TW']
+// `$.state` starts empty after a /clear. The language and whether notifications are off hold for the process, so the next
+// conversation takes them from here.
+let langInUse = ''
+let isNotifyOff = false
+// Both are still read: what is drawn from them is drawn again when they change.
+const currentLang = async ($: EngineInterface): Promise<Lang> => {
+  const held = await read($, lang)
+  return langOf(langInUse || held) ?? 'zh-TW'
+}
+const isNotifying = async ($: EngineInterface): Promise<boolean> => (await read($, isNotifyOn)) && !isNotifyOff
+const wordsOf = async ($: EngineInterface): Promise<Strings> => STRINGS[await currentLang($)]
 
 // The step for an approval that has waited long enough, only in a session that keeps a Task list (the
 // same rule as a closing question); a failed save leaves the tool's own dialog untouched.
 const showApproval = async ($: EngineInterface, own: Conversation, id: string, tool: string): Promise<void> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($, own)
   if (mirror === null || mirror.source !== 'tasks' || mirror.tasks.length === 0) return
   const step = (await wordsOf($)).claudeApprovalStep(tool)
   // The dialog can end while the words are read: the save checks again, and the flag is set first
@@ -336,10 +347,15 @@ let countedDay = ''
 // Set once the questions and due dates already on file at the start are counted as told.
 let isReminderSeeded = false
 let isReminding = false
-// What is kept for one conversation: one object for each load of the plugin. Hooks, timers and presses take `conversation`
-// first, before they wait for anything, and pass it on. Only `submitOwn` and the receiver's `isBusy` read it at the moment they
-// run: both are about the session as it is then.
-const newConversation = () => ({
+// What is kept for one conversation. This process has one open at a time, and after a /clear it goes on with the next one, for
+// which no session.start is raised. Hooks, timers and presses take `conversation` first, before they wait for anything, and pass
+// it on, so that what comes late for one that was left stays out of the next one (#2911). Only `submitOwn` and the receiver's
+// `isBusy` read it at the moment they run: both are about the session as it is then.
+const newConversation = (after = '') => ({
+  // The session id that a /clear left behind. '' for a conversation that Claude Code started or went back to.
+  after,
+  // The name `$.state` holds its row under after a /clear: its own, since one conversation can be cleared more than once.
+  rowName: after === '' ? '' : Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join(''),
   isTurnRunning: false,
   // Calls whose check says that a person has to approve them, under their tool_use_id. In auto mode a classifier answers that and
   // nobody is asked, so a call waits here for the permission request that says so (#2505).
@@ -395,7 +411,9 @@ const newConversation = () => ({
   openStarts: new Set<Set<string>>(),
 })
 type Conversation = ReturnType<typeof newConversation>
-const conversation = newConversation()
+let conversation = newConversation()
+// A first turn's wait for its project and folder.
+const PLACE_MS = 1000
 const SUMMARY_MS = 5000
 const SUMMARY_END_MS = 500
 let isDraining = false
@@ -840,7 +858,7 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
   let at = 0
   try {
     at = await $.clock.now()
-    const mirror = await read($, mine)
+    const mirror = await mineOf($)
     const answered = await read($, hiddenAsks)
     const pending = [...(await pendingTurns($)), ...captured]
     // A delayed save keeps the turn's age, including when a normal poll saw its block first. Each
@@ -1081,7 +1099,7 @@ const questionsKey = async ($: EngineInterface, path: string, added: number, pro
   )
   if (files === null) return null
 
-  return JSON.stringify([path, files, await pendingTurns($), ownQuestionsKey(await read($, mine)), await read($, hiddenAsks), added])
+  return JSON.stringify([path, files, await pendingTurns($), ownQuestionsKey(await mineOf($)), await read($, hiddenAsks), added])
 }
 
 const pollAnsweredQuestions = async ($: EngineInterface, path: string, projects: readonly ProgressProject[] | undefined, evidence: readonly AgentTurn[] = [], progress?: { mtimeMs: number; size: number } | null, answered?: { mtimeMs: number; size: number } | null): Promise<void> => {
@@ -1134,7 +1152,7 @@ const setAnswered = async ($: EngineInterface, item: WaitingItem, isHidden: bool
   if (!(await pollQuestions($, snap.path || (await progressPath($)), snap.projects))) return { isDone: false, reason: 'ledgerUnreadable' }
   const ledger = await read($, questionLedger)
   const gone = await pluginGoneBlocks($, snap.projects)
-  const currentView = boardView(snap.projects, [], await read($, mine), await $.clock.now(), 0, {}, await wordsOf($), await read($, hiddenAsks), {}, ledger, await questionProofsFor($, snap.path || (await progressPath($))), await pendingTurns($), cutOffScopes(snap.projects, snap.cutSpans ?? []), gone)
+  const currentView = boardView(snap.projects, [], await mineOf($), await $.clock.now(), 0, {}, await wordsOf($), await read($, hiddenAsks), {}, ledger, await questionProofsFor($, snap.path || (await progressPath($))), await pendingTurns($), cutOffScopes(snap.projects, snap.cutSpans ?? []), gone)
   if (![...currentView.waiting, ...(currentView.reminder ?? []), ...(currentView.older ?? []), ...currentView.hidden].some(one => (!isHidden || one.canHide !== false) && one.hideKey === item.hideKey && one.project === item.project && one.text === item.text && one.note === item.note)) return { isDone: false, reason: 'notFound' }
   const file = answeredPath(snap.path || (await progressPath($)))
   let reason: 'notFound' | 'progressUnreadable' | 'ledgerUnreadable' | 'writeFailed' = 'writeFailed'
@@ -1156,7 +1174,7 @@ const setAnswered = async ($: EngineInterface, item: WaitingItem, isHidden: bool
     const at = await $.clock.now()
     const frozen = cutOffScopes(fresh, cutOffSpans(source, progressChangedAt !== null && at - progressChangedAt >= CUT_SETTLE_MS))
     const retryGone = await pluginGoneBlocks($, fresh)
-    const current = boardView(fresh, [], await read($, mine), at, 0, {}, await wordsOf($), await read($, hiddenAsks), {}, latest, await questionProofsFor($, snap.path || (await progressPath($))), await pendingTurns($), frozen, retryGone)
+    const current = boardView(fresh, [], await mineOf($), at, 0, {}, await wordsOf($), await read($, hiddenAsks), {}, latest, await questionProofsFor($, snap.path || (await progressPath($))), await pendingTurns($), frozen, retryGone)
     if (![...current.waiting, ...(current.reminder ?? []), ...(current.older ?? []), ...current.hidden].some(one => (!isHidden || one.canHide !== false) && one.hideKey === item.hideKey && one.project === item.project && one.text === item.text && one.note === item.note)) { reason = 'notFound'; return null }
     await rewrite(
       $,
@@ -1167,7 +1185,7 @@ const setAnswered = async ($: EngineInterface, item: WaitingItem, isHidden: bool
         const proofs = await questionProofsFor($, snap.path || (await progressPath($)))
         // A question kept from an archived block has a retired identity by then, and can still be hidden (#400).
         if (proofs === null || (isHidden && proofs.retired.includes(sha256(item.hideKey)) && !isKeptQuestion(latest, item.hideKey))) return AGAIN
-        return now === null ? AGAIN : answeredJson(withAnswered(now, isHidden ? [item.hideKey] : acknowledgementKeys(observeQuestions(latest, fresh, await read($, mine), now, await $.clock.now(), true, 'preview', undefined, [], [], frozen).ledger, item.hideKey), isHidden))
+        return now === null ? AGAIN : answeredJson(withAnswered(now, isHidden ? [item.hideKey] : acknowledgementKeys(observeQuestions(latest, fresh, await mineOf($), now, await $.clock.now(), true, 'preview', undefined, [], [], frozen).ledger, item.hideKey), isHidden))
       },
       check => parseAnswered(check)?.includes(item.hideKey) === isHidden,
     )
@@ -1375,7 +1393,7 @@ const storedMessages = async ($: EngineInterface, now: number): Promise<PaneMode
 // This pane's own session as the board addresses it, as its own questions carry it (view.ts), for its card's status line,
 // with when it last reported: an answer handed over before that reads Answered, as on its row elsewhere.
 const ownSessionOf = async ($: EngineInterface): Promise<Pick<PaneModel, 'ownSession'>> => {
-  const own = await read($, mine)
+  const own = await mineOf($)
   return own === null || own.sessionId === '' ? {} : { ownSession: { agent: own.agent ?? '', session: own.sessionId, at: own.updated } }
 }
 
@@ -1481,7 +1499,7 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
       if (result !== null) {
         const at = await $.clock.now()
         const frozen = cutOffScopes(projects, cutOffSpans(source, at - changedAt >= CUT_SETTLE_MS))
-        const view = boardView(projects, [], await read($, mine), at, 0, {}, await wordsOf($), await read($, hiddenAsks), {}, await read($, questionLedger), await questionProofsFor($, path), await pendingTurns($), frozen, new Set(gone))
+        const view = boardView(projects, [], await mineOf($), at, 0, {}, await wordsOf($), await read($, hiddenAsks), {}, await read($, questionLedger), await questionProofsFor($, path), await pendingTurns($), frozen, new Set(gone))
         const rows = [...view.stopped, ...view.recent]
         // A kept copy's result stays while that copy is drawn, and a "changed" one also while a card
         // with its id is: the session came back, and the result says why the copy went.
@@ -1848,7 +1866,7 @@ const answerFromBoard = async ($: EngineInterface, isWhole: boolean): Promise<{ 
     if (board?.isError === true) return { result: board.text, isError: true }
     if (board !== null && ran.exitCode === 0) {
       // The message that asked took this conversation's own question off the board for now.
-      const mirror = await read($, mine)
+      const mirror = await mineOf($)
       return { result: mirror !== null && isReplyNoted(mirror) ? `${s.boardReadOwnQuestion}\n${board.text}` : board.text }
     }
     code = ran.isStdoutTruncated ? 'TOO_LONG' : ran.exitCode === 0 ? 'NOT_JSON' : `EXIT_${ran.exitCode}`
@@ -1968,7 +1986,7 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
         await withQueued($, boardView(
           snap.projects,
           await read($, here),
-          await read($, mine),
+          await mineOf($),
           await viewTime($),
           await read($, today),
           await read($, doneSeen),
@@ -2129,8 +2147,8 @@ const replaceNoted = async ($: EngineInterface, path: string, before: string, af
 
 // This session's block, written over whatever is there now, and kept when another session
 // writes its own block in between.
-const writeMine = async ($: EngineInterface): Promise<void> => {
-  const mirror = await read($, mine)
+const writeMine = async ($: EngineInterface, own: Conversation): Promise<void> => {
+  const mirror = await mineOf($, own)
   if (mirror === null || mirror.isRun === true) return
   const s = await wordsOf($)
   const path = await progressPath($)
@@ -2161,8 +2179,8 @@ const writeMine = async ($: EngineInterface): Promise<void> => {
 // the shortened block is written. A set remembers what this session saved; the month's journal
 // answers for an earlier session or a restart (the same line minus its minute stamp).
 const journaledCuts = new Set<string>()
-const saveCutTextNow = async ($: EngineInterface): Promise<void> => {
-  const mirror = await read($, mine)
+const saveCutTextNow = async ($: EngineInterface, own: Conversation): Promise<void> => {
+  const mirror = await mineOf($, own)
   if (mirror === null || mirror.isRun === true || mirror.tasks.length === 0) return
   const s = await wordsOf($)
   const fresh = cutEntries(mirror, s).filter(entry => !journaledCuts.has(JSON.stringify(entry)))
@@ -2178,18 +2196,18 @@ const saveCutTextNow = async ($: EngineInterface): Promise<void> => {
 
 // One at a time, so two writes in a row cannot both find a line missing and save it twice.
 let cutSaves: Promise<unknown> = Promise.resolve()
-const saveCutText = ($: EngineInterface): Promise<void> => {
-  const run = cutSaves.then(() => saveCutTextNow($))
+const saveCutText = ($: EngineInterface, own: Conversation): Promise<void> => {
+  const run = cutSaves.then(() => saveCutTextNow($, own))
   cutSaves = run.catch(() => undefined)
   return run
 }
 
 // The full words are handed to the journal before the shortened block is written. journal() keeps
 // lines it could not save pending for a retry, and a failing check here never stops the block write.
-const queueWrite = ($: EngineInterface): Promise<void> => saveCutText($).catch(() => undefined).then(() => enqueue(() => writeMine($))).catch(() => undefined)
+const queueWrite = ($: EngineInterface, own: Conversation): Promise<void> => saveCutText($, own).catch(() => undefined).then(() => enqueue(() => writeMine($, own))).catch(() => undefined)
 
 const notify = async ($: EngineInterface, text: string, project: string): Promise<void> => {
-  if (!(await read($, isNotifyOn))) return
+  if (!(await isNotifying($))) return
   await $.ui.notify(text, { title: (await wordsOf($)).notifyTitle(project) }).catch(() => undefined)
 }
 
@@ -2383,17 +2401,22 @@ const readTheme = async ($: EngineInterface): Promise<void> => {
 }
 
 const withJobs = (own: Conversation, mirror: ProgressMirror): ProgressMirror => own.background === undefined ? mirror : withBackgroundJobs(mirror, own.background)
+const mineOf = ($: EngineInterface, own = conversation): Promise<ProgressMirror | null> =>
+  own.rowName === '' ? read($, mine) : read($, memberOf(mineAfter, { requestId: own.rowName }))
+const updateMine = ($: EngineInterface, own: Conversation, change: (held: ProgressMirror | null) => ProgressMirror | null): Promise<ProgressMirror | null> =>
+  own.rowName === '' ? update($, mine, change) : update($, memberOf(mineAfter, { requestId: own.rowName }), change)
 const readMine = async ($: EngineInterface, own: Conversation): Promise<ProgressMirror | null> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($, own)
   return mirror === null ? null : withJobs(own, mirror)
 }
 
 const updateMirror = async (
   $: EngineInterface,
+  own: Conversation,
   change: (mirror: ProgressMirror) => ProgressMirror,
 ): Promise<{ current: ProgressMirror | null; next: ProgressMirror | null }> => {
   let current = null as ProgressMirror | null
-  const next = await update($, mine, value => {
+  const next = await updateMine($, own, value => {
     current = value
     return value === null ? null : change(value)
   })
@@ -2410,7 +2433,7 @@ const saveMine = async (
   quiet = false,
 ): Promise<void> => {
   let order = 0
-  const { current, next } = await updateMirror($, stored => {
+  const { current, next } = await updateMirror($, own, stored => {
     order = own.saves += 1
     const one = withJobs(own, stored)
     const changed = change(one)
@@ -2580,7 +2603,7 @@ const pluginGoneBlocks = async ($: EngineInterface, projects: readonly ProgressP
 // older version gets the fields it lacks from a fresh one.
 const loadMine = async ($: EngineInterface, own: Conversation, cwd: string): Promise<void> => {
   const sessionId = await $.session.id()
-  const held = await read($, mine)
+  const held = await mineOf($, own)
   if (held !== null && held.sessionId === sessionId) {
     own.hasApprovalStep ||= held.tasks.some(one => one.id === 'approval')
     // Only the jobs: the state of a session that ended would keep the next start out.
@@ -2598,9 +2621,24 @@ const loadMine = async ($: EngineInterface, own: Conversation, cwd: string): Pro
   // outlives the process that wrote it (#1092).
   const identity = await agentIdentity($)
   own.background = noJobs()
-  await update($, mine, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity))
+  await updateMine($, own, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity))
   // Reloads happen between turns: a retained approval is closure work left by the old host.
   own.hasApprovalStep = stored?.tasks.some(one => one.id === 'approval') === true
+}
+
+// The first turn of a conversation that a /clear began makes its row: a new one, since nothing of it is stored yet. Claude's
+// first request waits for this, so a project or folder that takes longer than PLACE_MS leaves the row to the next turn. So
+// does a turn whose conversation is over by then.
+const beginRow = async ($: EngineInterface, own: Conversation): Promise<void> => {
+  const sessionId = await $.session.id()
+  if (sessionId === own.after || (await mineOf($, own)) !== null) return
+  let place = null as [string, string, number] | null
+  const looked = Promise.all([projectName($), $.session.cwd().catch(() => ''), $.clock.now()]).then(found => { place = found })
+  await isDoneWithin($, looked, PLACE_MS)
+  if (place === null) return
+  const [project, cwd, at] = place
+  const fresh = withRunMark(emptyMirror(sessionId, project, at, cwd), isRunSession)
+  await updateMine($, own, held => held ?? (own === conversation ? fresh : null))
 }
 
 const completedMirror = async ($: EngineInterface, key: string, raw: ProgressMirror | undefined): Promise<{ mirror: ProgressMirror | undefined; barrier: number }> => {
@@ -2650,21 +2688,21 @@ const refreshPr = async ($: EngineInterface, own: Conversation): Promise<void> =
     if (ran === null) return
     if (ran.exitCode !== 0 && /gh auth login/.test(ran.stderr)) hasGh = false
     const pr: ProgressPr | null = ran.exitCode === 0 ? prFromGh(ran.stdout) : null
-    const mirror = await read($, mine)
+    const mirror = await mineOf($, own)
     if (mirror === null) return
     const before = mirror.pr ?? null
     if (JSON.stringify(before) === JSON.stringify(pr)) return
     await saveMine($, own, one => ({ ...one, pr }))
     const finished = ciFinished(before, pr, await wordsOf($))
     if (finished !== null) await notify($, finished, mirror.project)
-    if (mirror.tasks.length > 0) await queueWrite($)
+    if (mirror.tasks.length > 0) await queueWrite($, own)
   } finally {
     isCheckingPr = false
   }
 }
 
 const nameTask = async ($: EngineInterface, own: Conversation): Promise<void> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($, own)
   if (mirror === null || mirror.isTitleFinal || mirror.tasks.length === 0 || mirror.source === 'turns') return
   await saveMine($, own, one => ({ ...one, isTitleFinal: true, title: one.title || fallbackTitle(one), namedSteps: one.tasks.length }))
   const steps = mirror.tasks.map(task => `- ${task.subject}`).join('\n')
@@ -2678,13 +2716,13 @@ const nameTask = async ($: EngineInterface, own: Conversation): Promise<void> =>
   if (named === null) return
   const { title, context } = named
   await saveMine($, own, one => ({ ...one, title: title || one.title, context: context || one.context }))
-  await queueWrite($)
+  await queueWrite($, own)
 }
 
 // The list grew well past what the title and background were written for: the model looks
 // again, and keeps both when the goal is the same.
 const refreshName = async ($: EngineInterface, own: Conversation): Promise<void> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($, own)
   if (mirror === null || !needsRefresh(mirror)) return
   await saveMine($, own, one => ({ ...one, namedSteps: one.tasks.length }), true)
   const s = await wordsOf($)
@@ -2699,7 +2737,7 @@ const refreshName = async ($: EngineInterface, own: Conversation): Promise<void>
   if (named === null) return
   const { title, context } = named
   await saveMine($, own, one => ({ ...one, title: title || one.title, context: context || one.context }), true)
-  await queueWrite($)
+  await queueWrite($, own)
 }
 
 // A turn summed up into a session's steps: what it finished, what comes next and what it
@@ -2784,7 +2822,7 @@ const digestTurn = async ($: EngineInterface, own: Conversation, prompt: string,
     if (own.summarySave === save) own.summarySave = null
   }
   if (round !== own.summaryRound) return
-  if (isEnded) await queueWrite($)
+  if (isEnded) await queueWrite($, own)
   else await settle($, own)
 }
 
@@ -3406,7 +3444,7 @@ const drainInbox = async ($: EngineInterface): Promise<void> => {
         .filter(entry => entry.kind === 'file' && isInboxFile(entry.name))
         .map(entry => entry.name)
       const now = await $.clock.now()
-      const stamp = `${(await read($, mine))?.sessionId.slice(0, 8) ?? '-'}:${now}`
+      const stamp = `${(await mineOf($))?.sessionId.slice(0, 8) ?? '-'}:${now}`
       await $.store.set('inboxDone', keepInboxDone(Object.fromEntries(names.map(name => [name, stamp])), now))
       hasInboxRecord = true
       return
@@ -3429,7 +3467,7 @@ const drainInbox = async ($: EngineInterface): Promise<void> => {
     })
     const done = hasRecord ? (stored as Record<string, string>) : {}
     at = await $.clock.now()
-    const session = (await read($, mine))?.sessionId.slice(0, 8) ?? '-'
+    const session = (await mineOf($))?.sessionId.slice(0, 8) ?? '-'
     const notes = await enqueue(async () => {
       const failed = await readInboxRecord($, 'inboxFailed')
       if (isListed) {
@@ -3752,7 +3790,7 @@ const drainInbox = async ($: EngineInterface): Promise<void> => {
 const recordInbox = async ($: EngineInterface, settled: readonly string[], failed: Readonly<Record<string, string>>, at: number): Promise<void> => {
   if (settled.length === 0 && Object.keys(failed).length === 0) return
   await enqueue(async () => {
-    const stamp = `${(await read($, mine))?.sessionId.slice(0, 8) ?? '-'}:${at}`
+    const stamp = `${(await mineOf($))?.sessionId.slice(0, 8) ?? '-'}:${at}`
     // Read both maps before replacing either. A read error must not become an
     // empty map, and cleanup must wait for the required records to read back.
     const before = settled.length > 0 ? await readInboxRecord($, 'inboxDone') : {}
@@ -3779,7 +3817,7 @@ const writeInboxRecord = async ($: EngineInterface, key: string, value: Record<s
 
 // A compaction's summary made into one line for whoever takes over, kept in the block.
 const writeHandoff = async ($: EngineInterface, own: Conversation, summary: string): Promise<void> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($, own)
   if (mirror === null || mirror.tasks.length === 0 || summary.trim() === '') return
   const s = await wordsOf($)
   const asked = await complete($, {
@@ -3791,7 +3829,7 @@ const writeHandoff = async ($: EngineInterface, own: Conversation, summary: stri
   const line = asked?.isAnswered === true ? cleanHandoff(asked.text) : ''
   if (line === '') return
   await saveMine($, own, one => ({ ...one, handoff: line }), true)
-  await queueWrite($)
+  await queueWrite($, own)
 }
 
 // Old work moves to that month's archive file, so the file stays about what is open: done
@@ -3801,7 +3839,7 @@ const writeHandoff = async ($: EngineInterface, own: Conversation, summary: stri
 // `isNow`: the person asked (`/progress tidy`, the archive button), so finished work goes now.
 const archiveOld = async ($: EngineInterface, isNow = false, isCleanUp = false): Promise<number> => {
   const path = await progressPath($)
-  const mirror = await read($, mine)
+  const mirror = await mineOf($)
   const keep = mirror === null ? undefined : shortId(mirror.sessionId)
   const at = await $.clock.now()
   const s = await wordsOf($)
@@ -4136,7 +4174,7 @@ const remindNow = async ($: EngineInterface): Promise<void> => {
   const view = boardView(
     snap.projects,
     await read($, here),
-    await read($, mine),
+    await mineOf($),
     await viewTime($),
     await read($, today),
     await read($, doneSeen),
@@ -4170,13 +4208,13 @@ const remindNow = async ($: EngineInterface): Promise<void> => {
 
 // For a session's first turn: work in this project that other sessions left or hold (hooks/others.ts).
 const othersNoteFor = async ($: EngineInterface): Promise<string | null> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($)
 
   return othersNote((await read($, snapshot)).projects, await read($, here), mirror === null ? '' : { ...mirror, agent: mirror.agent || 'claude' }, await $.clock.now(), await wordsOf($))
 }
 
-const sessionPushNoteFor = async ($: EngineInterface): Promise<string | null> => {
-  const mirror = await read($, mine)
+const sessionPushNoteFor = async ($: EngineInterface, own: Conversation): Promise<string | null> => {
+  const mirror = await mineOf($, own)
   if (mirror === null || mirror.sessionId === '') return null
   const seen = pushedBySession.get(mirror.sessionId) ?? new Set<string>()
   const steps = mirror.tasks.map(one => `- [${one.waiting !== null ? '>' : one.blocked !== null ? '!' : one.status === 'completed' ? 'x' : ' '}] ${[one.subject, one.why ?? '', one.blocked ?? ''].filter(Boolean).join(' — ')}`)
@@ -4606,7 +4644,7 @@ const askAside = async ($: EngineInterface, question: string): Promise<void> => 
 const quickAdd = async ($: EngineInterface, input: string): Promise<string> => {
   const s = await wordsOf($)
   const repo = await $.session.repo().catch(() => null)
-  const fallback = repo === null ? s.defaultProject : ((await read($, mine))?.project ?? s.defaultProject)
+  const fallback = repo === null ? s.defaultProject : ((await mineOf($))?.project ?? s.defaultProject)
   const entry = parseQuickAdd(input, fallback, s)
   if (entry === null) return s.quickEmpty
   const wrote = await enqueue(async () => {
@@ -4635,7 +4673,7 @@ const buildReport = async ($: EngineInterface, days: number): Promise<string> =>
   const parts = (await Promise.all(months.map(one => partsOf($, one)))).flat()
   const texts = await Promise.all(parts.map(one => readText($, one).catch(() => '')))
 
-  return progressReport(texts.flatMap(parseJournal), (await read($, snapshot)).projects, await read($, mine), at, days, await wordsOf($))
+  return progressReport(texts.flatMap(parseJournal), (await read($, snapshot)).projects, await mineOf($), at, days, await wordsOf($))
 }
 
 // Shows `text` under the pane's box, copied to the clipboard when the surface allows.
@@ -4655,6 +4693,7 @@ const settleLang = async ($: EngineInterface, options: PluginOptions, preference
   const stored = preference === undefined ? await $.store.get('lang') : preference
   const locale = (options as { locale?: unknown }).locale ?? (typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().locale : undefined)
   const chosen = resolveLang(options.language, stored, settings.language, await $.env.get('LANG'), locale)
+  langInUse = chosen
   await update($, lang, () => chosen)
 }
 
@@ -4666,9 +4705,10 @@ const saveSetting = <T,>(job: () => Promise<T>): Promise<T> => {
 }
 
 const setNotify = ($: EngineInterface, requested?: boolean): Promise<boolean> => saveSetting(async () => {
-  const isOn = requested ?? !(await read($, isNotifyOn))
+  const isOn = requested ?? !(await isNotifying($))
   if (isOn) await $.store.delete('notifyOff')
   else await $.store.set('notifyOff', true)
+  isNotifyOff = !isOn
   await update($, isNotifyOn, () => isOn)
   return isOn
 })
@@ -4685,7 +4725,7 @@ const settle = async ($: EngineInterface, own: Conversation, isWriteBlocking = t
       ...(isReplied ? { replied: at } : {}),
     }
   })
-  const writing = queueWrite($)
+  const writing = queueWrite($, own)
   if (isWriteBlocking) await writing
 }
 
@@ -4711,7 +4751,7 @@ const submitOwn = ($: EngineInterface, text: string): Promise<PromptSubmitResult
 
 // Keep the question intact in the file until Claude reports again.
 const replyHere = async ($: EngineInterface, own: Conversation, at: number): Promise<void> => {
-  const mirror = await read($, mine)
+  const mirror = await mineOf($, own)
   if (mirror === null || noteChatReply(mirror, at) === mirror) return
   await saveMine($, own, one => noteChatReply(one, at), true)
   await settle($, own, false)
@@ -4722,7 +4762,7 @@ const replyHere = async ($: EngineInterface, own: Conversation, at: number): Pro
 const publishChatSettlement = async ($: EngineInterface, own: Conversation, mirror: ProgressMirror | null): Promise<void> => {
   if (mirror?.replied === undefined) return
   await saveMine($, own, settleChatReply, true)
-  await queueWrite($)
+  await queueWrite($, own)
 }
 
 // POSIX only: a folder that only this account can reach, and in it, when named, a plain file of its own.
@@ -4806,9 +4846,11 @@ const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unkno
     isInteractiveSession = true
     ensureReceiver($)
   }
-  if ((await read($, mine))?.isRun !== true) return
-  await update($, mine, one => one === null ? null : withRunMark(one, false))
-  await queueWrite($)
+  // The surface is the process's, so this is about whichever conversation goes on now.
+  const own = conversation
+  if ((await mineOf($, own))?.isRun !== true) return
+  await updateMirror($, own, one => withRunMark(one, false))
+  await queueWrite($, own)
 }
 
 // What the app and Claude Code put in this process's environment (`isCodeTabEnv`, `isShellChildEnv`); a read that fails
@@ -4880,8 +4922,12 @@ export const register: Register = (on, options) => {
     sendingOwn.clear()
     await detectHere($)
     await loadMine($, own, e.cwd)
-    await update($, isNotifyOn, () => true)
-    if ((await $.store.get('notifyOff')) === true) await update($, isNotifyOn, () => false)
+    // In line with the presses: one that comes while this reads the setting is not undone by it.
+    await saveSetting(async () => {
+      await update($, isNotifyOn, () => true)
+      isNotifyOff = (await $.store.get('notifyOff')) === true
+      if (isNotifyOff) await update($, isNotifyOn, () => false)
+    })
     await readTheme($)
     const journalKeys = new Set([...(await $.store.keys().catch(() => [])), ...pendingJournals.keys()])
     for (const key of journalKeys) {
@@ -4941,7 +4987,7 @@ export const register: Register = (on, options) => {
     // Checks still running are looked at again until they finish.
     $.clock.every(PR_MS, () => {
       const own = conversation
-      read($, mine)
+      mineOf($, own)
         .then(mirror => (mirror?.pr?.ci === 'pending' ? refreshPr($, own) : undefined))
         .catch(() => undefined)
     })
@@ -5168,6 +5214,7 @@ export const register: Register = (on, options) => {
     if (isNotification !== false) changeJobs($, own, jobs => finishBackgroundJob(jobs, e.text, isNotification === true, false, own.endedJobs))
     await summarySaved($, own)
     if (!isInteractiveSession) await checkDesktopSurface($)
+    if (own.after !== '') await beginRow($, own).catch(() => undefined)
     let mirror = await readMine($, own)
     // A session finds its process at each turn: a record that was not there at load, or a newer one for
     // this session (a resume leaves the old process's record beside the new one's), replaces what the
@@ -5191,7 +5238,7 @@ export const register: Register = (on, options) => {
     }
     if (mirror !== null && (mirror.tasks.length > 0 || mirror.source === 'turns')) {
       await settle($, own, false)
-    } else if (mirror !== null && (await $.store.get(`hinted:${mirror.sessionId}`)) === undefined) {
+    } else if (mirror !== null && own.after === '' && (await $.store.get(`hinted:${mirror.sessionId}`)) === undefined) {
       await $.store.set(`hinted:${mirror.sessionId}`, await $.clock.now())
       const note = await othersNoteFor($)
       if (note !== null) {
@@ -5203,7 +5250,7 @@ export const register: Register = (on, options) => {
       }
     }
     if (mirror !== null) {
-      const pushNote = await sessionPushNoteFor($)
+      const pushNote = await sessionPushNoteFor($, own)
       if (pushNote !== null) {
         const message = { type: 'user' as const, isMeta: true, content: [{ type: 'text' as const, text: pushNote }] }
         await $.session.append({ message }).catch(() => undefined)
@@ -5374,7 +5421,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined || ran.deny !== undefined || ran.isError === true) return ran
     try {
       const id = ran.result.task.id
-      const mirror = await read($, mine)
+      const mirror = await mineOf($, own)
       await publishChatSettlement($, own, mirror)
       const highest = Math.max(0, ...(mirror?.tasks ?? []).map(task => Number(task.id) || 0))
       if (Number(id) > highest + 1) await resync($, own)
@@ -5383,7 +5430,7 @@ export const register: Register = (on, options) => {
       await settle($, own)
       // Named now rather than at the end of the turn, so the journal and the pane carry the
       // real name from the first finished step.
-      if ((await read($, mine))?.isTitleFinal === false) {
+      if ((await mineOf($, own))?.isTitleFinal === false) {
         $.clock.after(1, () => {
           nameTask($, own).catch(() => undefined)
         })
@@ -5400,7 +5447,7 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     if (e.agentId !== undefined || ran.deny !== undefined || ran.isError === true) return ran
     try {
-      const mirror = await read($, mine)
+      const mirror = await mineOf($, own)
       await publishChatSettlement($, own, mirror)
       if (mirror !== null && !mirror.tasks.some(task => task.id === e.taskId)) await resync($, own)
       const at = await $.clock.now()
@@ -5418,7 +5465,7 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     if (e.agentId !== undefined || ran.deny !== undefined || ran.isError === true) return ran
     try {
-      await publishChatSettlement($, own, await read($, mine))
+      await publishChatSettlement($, own, await mineOf($, own))
       const at = await $.clock.now()
       await saveMine($, own, one => applyTodoWrite(one, e.todos, at))
       await settle($, own)
@@ -5433,7 +5480,7 @@ export const register: Register = (on, options) => {
   // gets a short note of where things stand, so the next step is not lost.
   on('session.compact', async ($, e, next) => {
     const own = conversation
-    const mirror = await read($, mine)
+    const mirror = await mineOf($, own)
     const note = mirror === null || e.agentId !== undefined ? null : resumeNote(mirror, await wordsOf($))
     if (note === null) return next(e)
     const keep = (await wordsOf($)).compactKeep
@@ -5450,6 +5497,10 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     const own = conversation
+    // After a /clear or a resume the process goes on under another id, with no session.start. What begins from here on is that
+    // conversation's.
+    const isGoingOn = e.reason === 'clear' || e.reason === 'resume'
+    if (isGoingOn) conversation = newConversation(e.reason === 'clear' ? e.sessionId : '')
     await summarySaved($, own, SUMMARY_END_MS)
     const hadJobs = (own.background?.backgroundJobs ?? 0) > 0
     own.background = noJobs()
@@ -5460,17 +5511,15 @@ export const register: Register = (on, options) => {
     own.openStarts.clear()
     await dropApproval($, own)
     await journal($)
-    const mirror = await read($, mine)
+    const mirror = await mineOf($, own)
     // The mirror can still name a job whose end could not be saved, and the board one that ended after the last turn.
     if (mirror !== null && (mirror.tasks.length > 0 || hadJobs || (mirror.backgroundJobs ?? 0) > 0 || mirror.source === 'turns')) {
       const at = await $.clock.now()
       await saveMine($, own, one => ({ ...one, state: endedState(one), isTurnRunning: false, updated: at }))
-      await queueWrite($)
+      await queueWrite($, own)
     }
-    // After a /clear or a resume the process goes on under another id, with no session.start: the
-    // timer goes on and registers that id. Last, and bounded: this hook's time is short, and a
+    // The timer goes on for the next conversation and registers its id. Last, and bounded: this hook's time is short, and a
     // session that could not say goodbye is gone from the board when its lease ends.
-    const isGoingOn = e.reason === 'clear' || e.reason === 'resume'
     if (!isGoingOn) {
       receiverTimer?.cancel()
       receiverTimer = null
@@ -5488,7 +5537,7 @@ export const register: Register = (on, options) => {
     const hasList = e.tools.includes('TaskCreate') || e.tools.includes('TodoWrite')
     if (!hasList || composed.sections.some(section => section.id === RULE_ID)) return composed
 
-    const rule = RULES[langOf(await read($, lang)) ?? 'zh-TW']
+    const rule = RULES[await currentLang($)]
 
     return { sections: [...composed.sections, { id: RULE_ID, text: rule, scope: 'session' as const }] }
   })
@@ -5523,7 +5572,7 @@ export const register: Register = (on, options) => {
       const currentAt = (await read($, now)) || (await $.clock.now())
       const seen = await read($, firstSeen)
       const turns = await pendingTurns($)
-      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), turns, cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s, turns)
+      const built = await withQueued($, boardView(latest.projects, await read($, here), await mineOf($), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), turns, cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s, turns)
       return { ...built, ...warningOf(latest, s, seen, currentAt), ...(await read($, isSharedLockBlocked) ? { isSharedLockBlocked: true } : {}) }
     }
     const view = await paneView()
@@ -5562,7 +5611,7 @@ export const register: Register = (on, options) => {
       bodyColumns: e.props.bodyColumns,
       hasTaskTools: await read($, hasTaskTools),
       hasPendingQuestionsProblem: await read($, hasPendingQuestionsProblem),
-      isNotifyOn: await read($, isNotifyOn),
+      isNotifyOn: await isNotifying($),
       isLegendOpen: await read($, isLegendOpen),
       hasQuestionsProblem: await read($, hasQuestionsProblem),
       palette,
@@ -5717,7 +5766,7 @@ export const register: Register = (on, options) => {
         // until delivery succeeds, then recheck its producer revision and full source.
         const id = item.key.replace(/^mine::/, '')
         const send = async (): Promise<PressOutcome> => {
-          const before = await read($, mine)
+          const before = await mineOf($, own)
           const task = before?.tasks.find(one => one.id === id)
           if (before === null || task === undefined || task.subject !== item.text || (task.why ?? '') !== item.note) return failure(s.boardLineChanged)
           const source = JSON.stringify({ session: before.sessionId, project: before.project, title: before.title, context: before.context, task })
@@ -5731,7 +5780,7 @@ export const register: Register = (on, options) => {
           if (!(await isSameAsk(before))) return failure(s.boardLineChanged)
           const entered = await submitOwn($, s.answerText(item.text, text)).catch(() => ({ drop: s.pressSessionGone }))
           if (entered.drop !== undefined) return failure(s.pressSessionGone)
-          const latest = await read($, mine)
+          const latest = await mineOf($, own)
           if (latest === null || !matches(latest) || !(await isSameAsk(latest))) return failure(s.boardLineChanged)
           await saveMine($, own, one => matches(one) ? markAnswered(one, [id]) : one, true)
           await settle($, own)
@@ -5759,7 +5808,7 @@ export const register: Register = (on, options) => {
           const at = await $.clock.now()
           const frozen = cutOffScopes(projects, cutOffSpans(source, progressChangedAt !== null && at - progressChangedAt >= CUT_SETTLE_MS))
           const gone = await pluginGoneBlocks($, projects)
-          const view = boardView(projects, [], await read($, mine), at, 0, {}, s, await read($, hiddenAsks), {}, await read($, questionLedger), await questionProofsFor($, path), await pendingTurns($), frozen, gone)
+          const view = boardView(projects, [], await mineOf($), at, 0, {}, s, await read($, hiddenAsks), {}, await read($, questionLedger), await questionProofsFor($, path), await pendingTurns($), frozen, gone)
           // A question kept only for review (#155) is closed only while that same copy is still kept: a
           // live card that carries its id is its session's, and is never resolved from here.
           const items = isReviewOnly(item)
