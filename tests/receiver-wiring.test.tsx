@@ -140,14 +140,18 @@ const SECOND = 'd4e5f6'
 const ANSWER = `Agent Board message\nStart your reply with the line ACK ${SECOND}, then carry on.\n<<<AB-${SECOND}\nBlue\nAB-${SECOND}>>>`
 type Engine = Parameters<Parameters<typeof test>[1]>[0]
 type On = Parameters<Parameters<typeof test>[1]>[1]
-const askedOnTheBoard = async ($: Engine, on: On, second: (question: string) => Record<string, unknown>, before?: (world: World, clock: ReturnType<typeof engineBeneath>) => Promise<void>) => {
-  const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Ran the check\nNEXT: -\nASK: -' }
+const askedOnTheBoard = async ($: Engine, on: On, second: (question: string) => Record<string, unknown>, before?: (world: World, clock: ReturnType<typeof engineBeneath>) => Promise<void>, hasDoneList = false) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: hasDoneList, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Ran the check\nNEXT: -\nASK: -' }
   const clock = engineBeneath(on, world)
   outside(on, world)
   on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
   const { sent, submitted, queue } = hub(on, world)
   await start($, 'pick a colour')
   await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'a', new_string: 'b' })
+  if (hasDoneList) {
+    await $.tool.call({ tool: 'TaskCreate', subject: 'Mix the base', description: '' })
+    await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  }
   await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(2100)
   await $.turn.start({ text: PROMPT, turnId: 'd1' })
@@ -174,6 +178,13 @@ test('a board answer Claude acknowledges settles the question it answers, as a t
   expect(board).not.toContain('- [?] Blue or green?')
   expect(board).toContain('- [x] Blue or green?')
   for (const leak of ['Blue it is', SECOND, 'ACK']) expect(board).not.toContain(leak)
+})
+
+test('the next closing question after an answer from the board shows in its own words when the Task list is done (#2922)', async ($, on) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)(), undefined, true)
+  await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is. How large should it be?`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect((world.files.get(FILE) ?? '').split('\n').filter(line => /^- \[.\]/.test(line))).toEqual(['- [x] Mix the base', '- [?] How large should it be?'])
 })
 
 // #2302: the board's message store says which question an answer was sent for, and the pane reads it every 5 s. Claude

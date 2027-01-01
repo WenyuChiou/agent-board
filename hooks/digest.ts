@@ -494,9 +494,10 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
   // binding is read from the shown line, and every stamp compares that line's list with the
   // question's own, refusing the row when they differ, so no surface offers the answered
   // question's buttons for it, now or after any later update or reload (#1500, #2105).
+  // The step that a closing question has to itself has no note: its words are the question's (#2922).
   // A question with no list of its own on a step with none leaves no binding. A step
   // answered in its own window keeps none.
-  const renewed = renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ...(target.id === 'auto-question' ? {} : { carried: true }), ask: null, options: [], command: null, link: null }, mirror.questionSequence)
+  const renewed = renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ...(target.id === 'auto-question' ? { subject: question } : { carried: true }), ask: null, options: [], command: null, link: null }, mirror.questionSequence)
   const stamped = renewed.native !== undefined ? renewed : stampGuessed(renewed)
 
   return {
