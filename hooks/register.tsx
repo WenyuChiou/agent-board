@@ -353,11 +353,15 @@ let isReminding = false
 // which no session.start is raised. Hooks, timers and presses take `conversation` first, before they wait for anything, and pass
 // it on, so that what comes late for one that was left stays out of the next one (#2911). Only `submitOwn` and the receiver's
 // `isBusy` read it at the moment they run: both are about the session as it is then.
-const newConversation = (after = '') => ({
-  // The session id that a /clear left behind. '' for a conversation that Claude Code started or went back to.
+const newConversation = (after = '', isResumed = false) => ({
+  // The session id that a /clear or a /resume left behind. '' for a conversation that Claude Code started.
   after,
-  // The name `$.state` holds its row under after a /clear: its own, since one conversation can be cleared more than once.
+  // What a /resume goes back to can have its row in the store.
+  isResumed,
+  // The name `$.state` holds its row under after a /clear or a /resume: its own, since one conversation can be left more than once.
   rowName: after === '' ? '' : Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join(''),
+  // After a /resume the prompts of the person, until the next turn starts: when each was typed, and whether it is through.
+  typed: [] as { at: number; isIn: boolean }[],
   isTurnRunning: false,
   // When its last turn here ended; 0 before the first one, and Infinity until the clock has said it.
   turnEnd: 0,
@@ -2619,20 +2623,11 @@ const pluginGoneBlocks = async ($: EngineInterface, projects: readonly ProgressP
   return goneBlocks(projects, probe, hostHash)
 }
 
-// The mirror outlives a reload in $.state and a restart in $.store. A mirror stored by an
-// older version gets the fields it lacks from a fresh one.
-const loadMine = async ($: EngineInterface, own: Conversation, cwd: string): Promise<void> => {
-  const sessionId = await $.session.id()
-  const held = await mineOf($, own)
-  if (held !== null && held.sessionId === sessionId) {
-    own.hasApprovalStep ||= held.tasks.some(one => one.id === 'approval')
-    // Only the jobs: the state of a session that ended would keep the next start out.
-    own.background ??= withBackgroundJobs(noJobs(), held)
-    return
-  }
+// A conversation's row as the store has it, or a new one. A mirror stored by an older version gets the fields it lacks from a
+// fresh one.
+const storedRow = async ($: EngineInterface, sessionId: string, cwd: string): Promise<ProgressMirror> => {
   const key = `mirror:${sessionId}`
-  const raw = await $.store.get(key) as ProgressMirror | undefined
-  const stored = (await completedMirror($, key, raw)).mirror
+  const stored = (await completedMirror($, key, await $.store.get(key) as ProgressMirror | undefined)).mirror
   const fresh = emptyMirror(sessionId, await projectName($), await $.clock.now(), cwd)
   // Background processes belong to the old host, even when the conversation resumes.
   // A print-mode session (`claude -p`) is a run an agent started for itself, not a conversation a person
@@ -2640,27 +2635,51 @@ const loadMine = async ($: EngineInterface, own: Conversation, cwd: string): Pro
   // A resumed session is stamped with this process's identity, so the old pid never
   // outlives the process that wrote it (#1092).
   const identity = await agentIdentity($)
+  return withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity)
+}
+const hasApproval = (mirror: ProgressMirror): boolean => mirror.tasks.some(one => one.id === 'approval')
+
+// The mirror outlives a reload in $.state and a restart in $.store.
+const loadMine = async ($: EngineInterface, own: Conversation, cwd: string): Promise<void> => {
+  const sessionId = await $.session.id()
+  const held = await mineOf($, own)
+  if (held !== null && held.sessionId === sessionId) {
+    own.hasApprovalStep ||= hasApproval(held)
+    // Only the jobs: the state of a session that ended would keep the next start out.
+    own.background ??= withBackgroundJobs(noJobs(), held)
+    return
+  }
+  const row = await storedRow($, sessionId, cwd)
   own.background = noJobs()
-  await updateMine($, own, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity))
+  await updateMine($, own, () => row)
   // Reloads happen between turns: a retained approval is closure work left by the old host.
-  own.hasApprovalStep = stored?.tasks.some(one => one.id === 'approval') === true
+  own.hasApprovalStep = hasApproval(row)
 }
 
-// The first turn of a conversation that a /clear began makes its row: a new one, since nothing of it is stored yet. Claude's
-// first request waits for this, so a project or folder that takes longer than PLACE_MS leaves the row to the next turn. So
-// does a turn whose conversation is over by then.
+// Claude Code raises no session.start for a conversation that a /clear began or a /resume went back to, so its first turn makes
+// its row: a new one after a /clear, since nothing of it is stored yet, the stored one after a /resume. Claude's first request
+// waits for this, so a look that takes longer than PLACE_MS leaves the row to the next turn. So does a turn whose conversation is
+// over by then, and one that starts before Claude Code goes by the new id. A /resume of the very conversation it leaves looks like
+// that for good, and its block stays ended.
 const beginRow = async ($: EngineInterface, own: Conversation): Promise<void> => {
   const sessionId = await $.session.id()
   if (sessionId === own.after || (await mineOf($, own)) !== null) return
-  let place = null as [string, string, number] | null
-  const looked = Promise.all([projectName($), $.session.cwd().catch(() => ''), $.clock.now()]).then(found => { place = found })
+  let row = null as ProgressMirror | null
+  const folder = (): Promise<string> => $.session.cwd().catch(() => '')
+  const looked = own.isResumed
+    ? folder().then(async cwd => { row = await storedRow($, sessionId, cwd) })
+    : Promise.all([projectName($), folder(), $.clock.now()]).then(([project, cwd, at]) => { row = withRunMark(emptyMirror(sessionId, project, at, cwd), isRunSession) })
   await isDoneWithin($, looked, PLACE_MS)
-  if (place === null) return
-  const [project, cwd, at] = place
-  const fresh = withRunMark(emptyMirror(sessionId, project, at, cwd), isRunSession)
-  await updateMine($, own, held => held ?? (own === conversation ? fresh : null))
+  const found = row
+  if (found === null) return
+  const held = await updateMine($, own, held => held ?? (own === conversation ? found : null))
   // Left while the row was being written: nobody would end it.
-  if (own !== conversation) await updateMine($, own, () => null)
+  if (own !== conversation) {
+    await updateMine($, own, () => null)
+    return
+  }
+  // The step of an approval that an earlier start of Claude Code left open.
+  own.hasApprovalStep ||= held !== null && hasApproval(held)
 }
 
 const completedMirror = async ($: EngineInterface, key: string, raw: ProgressMirror | undefined): Promise<{ mirror: ProgressMirror | undefined; barrier: number }> => {
@@ -5194,6 +5213,8 @@ export const register: Register = (on, options) => {
     if (e.turnId === undefined) {
       own.nextTurnNotification = e.origin.kind === 'task-notification'
     }
+    const typed = at === undefined || !own.isResumed ? null : { at, isIn: false }
+    if (typed !== null) own.typed.push(typed)
     const entered = await next(e)
     if (entered.drop !== undefined) {
       own.nextTurnNotification = undefined
@@ -5202,6 +5223,8 @@ export const register: Register = (on, options) => {
     else if (at !== undefined) {
       // One that waited for its turn to end has begun a turn of its own meanwhile, and is what that turn is about.
       if (e.turnId !== undefined && e.turnId === own.mainTurn) own.hasLaterReply = true
+      // The first one after a /resume comes before the row: its turn notes the reply then.
+      if (typed !== null) typed.isIn = true
       await replyHere($, own, at)
     }
     else if (e.turnId !== undefined && e.origin.kind === 'task-notification')
@@ -5236,7 +5259,12 @@ export const register: Register = (on, options) => {
     if (isNotification !== false) changeJobs($, own, jobs => finishBackgroundJob(jobs, e.text, isNotification === true, false, own.endedJobs))
     await summarySaved($, own)
     if (!isInteractiveSession) await checkDesktopSurface($)
-    if (own.after !== '') await beginRow($, own).catch(() => undefined)
+    if (own.rowName !== '') await beginRow($, own).catch(() => undefined)
+    if (own.isResumed) {
+      const typed = own.typed.splice(0).filter(one => one.isIn).at(-1)
+      if (typed !== undefined) await replyHere($, own, typed.at)
+      if (own.hasApprovalStep) await dropApproval($, own)
+    }
     let mirror = await readMine($, own)
     // A session finds its process at each turn: a record that was not there at load, or a newer one for
     // this session (a resume leaves the old process's record beside the new one's), replaces what the
@@ -5260,7 +5288,7 @@ export const register: Register = (on, options) => {
     }
     if (mirror !== null && (mirror.tasks.length > 0 || mirror.source === 'turns')) {
       await settle($, own, false)
-    } else if (mirror !== null && own.after === '' && (await $.store.get(`hinted:${mirror.sessionId}`)) === undefined) {
+    } else if (mirror !== null && own.rowName === '' && (await $.store.get(`hinted:${mirror.sessionId}`)) === undefined) {
       await $.store.set(`hinted:${mirror.sessionId}`, await $.clock.now())
       const note = await othersNoteFor($)
       if (note !== null) {
@@ -5521,10 +5549,10 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     const own = conversation
-    // After a /clear or a resume the process goes on under another id, with no session.start. What begins from here on is that
+    // After a /clear or a resume the process goes on, as a rule under another id, with no session.start. What begins from here on is that
     // conversation's.
     const isGoingOn = e.reason === 'clear' || e.reason === 'resume'
-    if (isGoingOn) conversation = newConversation(e.reason === 'clear' ? e.sessionId : '')
+    if (isGoingOn) conversation = newConversation(e.sessionId, e.reason === 'resume')
     await summarySaved($, own, SUMMARY_END_MS)
     const hadJobs = (own.background?.backgroundJobs ?? 0) > 0
     own.background = noJobs()
