@@ -2798,12 +2798,9 @@ const PAGE_SCRIPT = String.raw`
     var one = key && pg.sources[key];
     return !!(one && one.receipt && one.receipt.id === id);
   }
-  // A try that the board refused leaves its line too once its message has arrived after all, by another try of the same send:
-  // Send again would be a second message then (#2501).
   function clearEnqueueResult(key, receipt) {
     var result = key && results[key];
-    var isTaken = !!receipt && receipt.isFailed !== true && (receipt.status === 'accepted' || receipt.status === 'acknowledged');
-    if (!result || !receipt || result.messageId !== receipt.id && !(isTaken && result.failedId === receipt.id)) return;
+    if (!result || !receipt || result.messageId !== receipt.id) return;
     clearResultSlot(key);
   }
   // A queued background turn: a Codex desktop app conversation waits for the app to be quit; any other starts at once (#557).
@@ -3025,16 +3022,17 @@ const PAGE_SCRIPT = String.raw`
       return sent && sent.id === id && !(task && task.isAsking && task.question !== sent.asked) ? sent : null;
     }
     if (!last()) return null;
-    var node = button(w('serveRetry'), function () { if (last()) last().again(true); else node.hidden = true; });
+    var node = button(w('serveRetry'), function () { if (last()) last().again(id); else node.hidden = true; });
     return node;
   }
-  // What a message goes by: the card as it was drawn at the first press, or, when it is sent again, as it is drawn now. The task may
-  // have gone on since, and the board refuses a press on a line it no longer has (#2501). A message that may have arrived keeps its
-  // id, so the board stores it once. A reply that the board runs itself has no such id, and goes by its first press alone. So do
-  // words for a question that offers other answers by now: the board refuses those.
-  function sendWay(key, first, isAgain) {
-    var now = isAgain && first.send !== 'send' && pg.sources[key];
-    return now && now.send === first.send && JSON.stringify(now.answers) === JSON.stringify(first.answers) ? now : first;
+  // What a message that is sent again goes by. Once its own receipt says that it failed, that is the card as it is drawn now: the
+  // task may have gone on since, and the board refuses a press on a line it no longer has (#2501). Until then it is the card of the
+  // first press, and so it is for a reply that the board runs itself and for a question that asks for something else by now: the
+  // board's refusal is right for those.
+  function sendWay(key, first, failedId, ask) {
+    var now = failedId && first.send !== 'send' && isReceiptShown(key, failedId) && pg.sources[key];
+    function asked(one) { return JSON.stringify([one.project, one.text, one.note, one.kind, one.answers, one.native]); }
+    return now && now.receipt.isFailed === true && now.send === first.send && (!ask || asked(now) === asked(ask)) ? now : first;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
@@ -3126,9 +3124,9 @@ const PAGE_SCRIPT = String.raw`
         var size = replyText(text).length;
         if (size > MAX_REPLY) { say(w('replyTooLong', size, MAX_REPLY), 'alert', key); return; }
         // The same text goes again through the same path; the box keeps it until it was sent.
-        var run = function (isAgain) {
+        var run = function (failedId) {
           var pressedAt = ++typedCount;
-          var way = sendWay(key, { send: mode, delivery: delivery, fp: fp, line: line, answers: extras && extras.answers }, isAgain);
+          var way = sendWay(key, { send: mode, delivery: delivery, fp: fp, line: line }, failedId, extras && extras.ask);
           var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, way.delivery, session, asked, way.fp, go, way.line, false, run) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go, undefined, undefined, run);
           return sent.then(function (ok) {
             if (ok) {
@@ -4162,7 +4160,7 @@ const PAGE_SCRIPT = String.raw`
         line: ask.line,
         ends: ask.receipt && ask.receipt.ends,
         held: ask.held,
-        answers: ask.answers,
+        ask: ask,
         onCancel: function () { setMode(key, 'ask'); },
         onDone: function (value) { setMode(key, postMode, value); cardState[key].isOwn = true; },
       }), false);
@@ -4257,8 +4255,8 @@ const PAGE_SCRIPT = String.raw`
   function pressAnswer(ask, key, answer, node) {
     var mode = ask.send;
     if (mode !== 'connected' && mode !== 'mailbox' && mode !== 'send') { copy(answer, key, function () { setMode(key, 'copied', answer); }); return; }
-    var run = function (isAgain) {
-      var way = sendWay(key, ask, isAgain);
+    var run = function (failedId) {
+      var way = sendWay(key, ask, failedId, ask);
       var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, way.delivery, ask.session, ask.text, way.fp, node || el('button'), way.line, true, run) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node, undefined, undefined, run);
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
