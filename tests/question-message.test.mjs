@@ -12,7 +12,8 @@ registerHooks({ resolve(specifier, context, next) {
 
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
-const { cardSendKey, sendKey, serveModel, servePage } = await import('../hooks/serve.ts')
+const { cardSendKey, sendKey, serveAction, serveModel, servePage } = await import('../hooks/serve.ts')
+const { boardItems } = await import('../hooks/board.ts')
 const { MAILBOX_LEASE_MS, SURFACE_IDS, claimMessages, dismissMessage, messageReceipt, pruneMessages, queueMessage } = await import('../hooks/messaging.ts')
 const { enrollMailbox, takeMailboxMessage } = await import('../hooks/hook-messages.ts')
 const { EN } = await import('../hooks/strings-en.ts')
@@ -148,9 +149,9 @@ test('#1579 a message whose POST replies never arrive still offers its answers a
 // #2265 (owner, 2026-12-05: "a stuck card can be sent to the stuck agent's own session"): a task with a blocked step
 // stands under Needs you instead of in its list, so its card takes the next instruction as the task's row does.
 const STUCK = '- [!] Install the tool — no access'
-const taskFile = (steps, state = 'waiting', agent = 'claude', resume = `${agent}-session`) => `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${resume} state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic install\n${steps}\n<!-- /auto session=abcdef01 -->\n`
-const taskModel = (steps, { messages = [], connections = [connection], mailboxes, isLan = false, allowsResume = false, state, agent, resume, sending = [] } = {}) =>
-  serveModel(buildView(parseProgress(taskFile(steps, state, agent, resume)), [], null, now, 0, {}, EN), [], EN, new Set(sending), isLan, { connections, messages, mailboxes }, allowsResume, group)
+const taskFile = (steps, state = 'waiting', agent = 'claude', resume = `${agent}-session`, title = 'Synthetic install') => `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${resume} state=${state} updated=${new Date(now).toISOString()} -->\n### ${title}\n${steps}\n<!-- /auto session=abcdef01 -->\n`
+const taskModel = (steps, { messages = [], connections = [connection], mailboxes, isLan = false, allowsResume = false, state, agent, resume, title, sending = [] } = {}) =>
+  serveModel(buildView(parseProgress(taskFile(steps, state, agent, resume, title)), [], null, now, 0, {}, EN), [], EN, new Set(sending), isLan, { connections, messages, mailboxes }, allowsResume, group)
 const answering = answer => async () => ({ ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer })
 const openStuck = async (model, answer = { ok: true }) => {
   const page = await pageDom(servePage(EN, 'synthetic'), model, answering(answer))
@@ -253,7 +254,7 @@ test('a stuck card of a session the board cannot write to now offers Copy and no
 const messageStore = (target = connection) => {
   let store = { messages: [] }, at = now
   const step = change => { store = change(store, ++at); return store.messages }
-  const receipt = (id, status, nonce) => (state, time) => messageReceipt(state, target, { id, nonce, status, ...(status === 'acknowledged' ? { reply: `ACK ${nonce}` } : {}) }, time)
+  const receipt = (id, status, nonce, error) => (state, time) => messageReceipt(state, target, { id, nonce, status, ...(status === 'acknowledged' ? { reply: `ACK ${nonce}` } : {}), ...(error === undefined ? {} : { error }) }, time)
   const claim = nonce => step((state, time) => claimMessages(state, target, time, nonce).state)
   const send = (id, text, answers) => step((state, time) => queueMessage(state, { id, target: target.id, turn: target.turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', target, time).state)
   return {
@@ -262,6 +263,8 @@ const messageStore = (target = connection) => {
     // What the board answers a press with once it has stored its message.
     answer: ({ id, text }) => ({ ok: true, note: EN.statusQueued(EN.statusWhenNow), receipt: send(id, text).at(-1) }),
     take: (id, text) => { send(id, text); claim('abcdef'); step(receipt(id, 'accepted', 'abcdef')); return step(receipt(id, 'acknowledged', 'abcdef')) },
+    // Claude took it, and its turn ended without the board's ACK.
+    leave: (id, text) => { send(id, text); claim('abcdef'); step(receipt(id, 'accepted', 'abcdef')); return step(receipt(id, 'uncertain', 'abcdef', 'ACK_MISSING')) },
     refuse: (id, text, answers) => { send(id, text, answers); claim('fedcba'); return step(receipt(id, 'rejected', 'fedcba')) },
   }
 }
@@ -449,6 +452,116 @@ test('words whose sending fails late are given back, never those sent since (#22
     assert.ok(late.card().readText.includes(EN.boardLineChanged), late.card().readText)
     assert.deepEqual(late.offers(), [0, 1], String(isOpening))
     assert.deepEqual(await copied(late), ['First words'])
+  }
+})
+
+// What the board does with a press of the page, asked of the line as the board has it at that moment.
+const onBoard = (body, steps, { state, agent, resume, title, connections = [connection], allowsResume = false } = {}) =>
+  serveAction(boardItems(buildView(parseProgress(taskFile(steps, state, agent, resume, title)), [], null, now, 0, {}, EN), []), body, EN, false, connections, true, allowsResume)
+
+test('Send again under a refused message goes by the line as the card draws it now (#2501)', async () => {
+  for (const [steps, state, moved] of [[STUCK, 'waiting', `- [x] Find the tool\n${STUCK}`], ['- [~] Install the tool', 'working', '- [x] Install the tool\n- [~] Run the tool']]) {
+    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(steps, { state }), answering({ ok: true }))
+    page.buttons(page.cards()[0])[0].click()
+    const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+    // The session refuses it, and the task goes on before the person presses Send again.
+    await page.redraw(taskModel(moved, { state, messages: store.refuse(id, 'Use the mirror') }))
+    assert.equal(onBoard(page.requests[0].body, moved, { state }).type, 'refuse')
+    labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+    await page.flush()
+    const { body } = page.requests.at(-1)
+    assert.deepEqual([page.requests.length, body.text, body.session, body.asked], [2, 'Use the mirror', 'claude-session', ''], steps)
+    assert.deepEqual([onBoard(body, moved, { state })].map(one => [one.type, one.text]), [['message', 'Use the mirror']], steps)
+  }
+})
+
+test('Send again under a refused message goes to the connection the card has now (#2501)', async () => {
+  // The session registered again, under another id.
+  const again = { ...connection, id: 'c3' }, store = messageStore(), page = await openStuck(taskModel(STUCK))
+  const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+  await page.redraw(taskModel(STUCK, { messages: store.refuse(id, 'Use the mirror'), connections: [again] }))
+  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+  await page.flush()
+  assert.deepEqual(page.requests.map(one => [one.body.text, one.body.connection]), [['Use the mirror', 'c1'], ['Use the mirror', 'c3']])
+  assert.deepEqual(page.requests.map(one => onBoard(one.body, STUCK, { connections: [again] }).type), ['refuse', 'message'])
+})
+
+test('Send again goes by the first press unless the session refused the message (#2501, guard)', async () => {
+  const moved = `- [x] Find the tool\n${STUCK}`
+  const press = async (page, messages) => {
+    await page.redraw(taskModel(moved, { messages }))
+    const before = page.requests.length
+    labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+    await page.flush()
+    assert.equal(page.requests.length, before + 1)
+    assert.equal(onBoard(page.requests.at(-1).body, moved).type, 'refuse')
+  }
+  // The board refused the words, so the message has no receipt.
+  const refused = await openStuck(taskModel(STUCK), { ok: false, note: 'Synthetic refusal' })
+  await sendWords(refused, refused.cards()[0], 'Use the mirror')
+  await press(refused, [])
+  // Claude took them, and its turn ended without an ACK.
+  const left = await openStuck(taskModel(STUCK))
+  await press(left, messageStore().leave(await sendWords(left, left.cards()[0], 'Use the mirror'), 'Use the mirror'))
+  // No answer in two seconds, so the page tried twice. One try went in and was answered; the refusal of the other comes later.
+  const store = messageStore(), tries = [later(), later(), later()]
+  const page = await pageDom(servePage(EN, 'synthetic'), taskModel(STUCK), () => tries[page.requests.length - 1].held)
+  const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+  await page.runTimers('retrySend')
+  assert.deepEqual(page.requests.map(one => one.body.id), [id, id])
+  const messages = store.take(id, 'Use the mirror')
+  await page.redraw(taskModel(moved, { messages }))
+  assert.ok(page.cards()[0].readText.includes(EN.statusRead('')), page.cards()[0].readText)
+  tries[0].answer({ ok: false, note: 'Synthetic refusal' })
+  await page.flush()
+  await press(page, messages)
+})
+
+test('Send again of an answer to a question goes by the first press, whatever the question is by now (#2501, guard)', async () => {
+  const asks = '- [?] Should I proceed?', native = `${asks}\n<!-- native=claude options=["Wait","Cancel"] -->`, again = { ...connection, id: 'c3' }
+  const cases = [
+    [asks, 'Deploy to production', [connection]], [asks, undefined, [again]], [native, undefined, [again]],
+    [`${asks}\n<!-- options=["Wait","Cancel"] -->`, undefined, [connection]],
+  ]
+  for (const [now, title, connections] of cases) for (const isPicked of [true, false]) {
+    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(asks), answering({ ok: true })), card = () => page.cards()[0]
+    if (isPicked) { labelled(page, card(), EN.yesAnswer)[0].click(); labelled(page, card(), '↑')[0].click(); await page.flush() }
+    else { labelled(page, card(), EN.pgWriteOwn)[0].click(); await sendWords(page, card(), 'Only the first one') }
+    const { id, text } = page.requests[0].body
+    await page.redraw(taskModel(now, { title, connections, messages: store.refuse(id, text) }))
+    labelled(page, card(), EN.serveRetry)[0].click()
+    await page.flush()
+    const [first, second, ...more] = page.requests.map(one => one.body)
+    assert.deepEqual(more, [])
+    assert.deepEqual([second.text, second.fp, second.connection, second.asked], [text, first.fp, first.connection, first.asked])
+    assert.equal(onBoard(second, now, { title, connections }).type, 'refuse', `${now} ${title} ${isPicked}`)
+  }
+})
+
+test('Send again does not send old words to another task of the session (#2501, guard)', async () => {
+  const store = messageStore(), page = await openStuck(taskModel(STUCK, { title: 'Deploy to staging' })), title = 'Deploy to production'
+  const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+  await page.redraw(taskModel(STUCK, { title, messages: store.refuse(id, 'Use the mirror') }))
+  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+  await page.flush()
+  assert.deepEqual(page.requests.map(one => [one.body.text, onBoard(one.body, STUCK, { title }).type]), Array(2).fill(['Use the mirror', 'refuse']))
+})
+
+test('Send again never turns a message into a reply that the board runs, nor the other way round (#2501, guard)', async () => {
+  const id = '0f3b1c2d-1111-4222-8333-444455556666'
+  const codex = { id: 'c2', agent: 'codex', session: id, surface: SURFACE_IDS.codexDaemon, turn: 'session', scope: 'session', expires: now + 120_000 }
+  const drawn = isOpen => taskModel(isOpen ? STUCK : '- [~] Install the tool', { agent: 'codex', resume: `${id} dir=C%3A%5Csynthetic`, state: isOpen ? 'waiting' : 'ended', connections: isOpen ? [codex] : [], allowsResume: true })
+  for (const isOpening of [true, false]) {
+    const page = await pageDom(servePage(EN, 'synthetic'), drawn(!isOpening), answering({ ok: false, note: 'Synthetic refusal' }))
+    const card = () => page.cards()[0], openRow = isOpen => { if (!isOpen) page.buttons(card())[0].click() }
+    openRow(!isOpening)
+    await sendWords(page, card(), 'First words', 'Codex')
+    await page.redraw(drawn(isOpening))
+    openRow(isOpening)
+    labelled(page, card(), EN.serveRetry)[0].click()
+    await page.flush()
+    const types = page.requests.map(one => one.body.type)
+    assert.deepEqual(types, isOpening ? ['send', 'send'] : ['message', 'message'])
   }
 })
 
