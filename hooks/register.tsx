@@ -231,13 +231,13 @@ const messageOf = (error: unknown): string => (error instanceof Error ? error.me
 // `$.state` starts empty after a /clear. The language and whether notifications are off hold for the process, so the next
 // conversation takes them from here.
 let langInUse = ''
-let isNotifyOff = false
+let isNotifyOff: boolean | null = null
 // Both are still read: what is drawn from them is drawn again when they change.
 const currentLang = async ($: EngineInterface): Promise<Lang> => {
   const held = await read($, lang)
   return langOf(langInUse || held) ?? 'zh-TW'
 }
-const isNotifying = async ($: EngineInterface): Promise<boolean> => (await read($, isNotifyOn)) && !isNotifyOff
+const isNotifying = async ($: EngineInterface): Promise<boolean> => (await read($, isNotifyOn)) && isNotifyOff !== true
 const wordsOf = async ($: EngineInterface): Promise<Strings> => STRINGS[await currentLang($)]
 
 // The step for an approval that has waited long enough, only in a session that keeps a Task list (the
@@ -2639,6 +2639,8 @@ const beginRow = async ($: EngineInterface, own: Conversation): Promise<void> =>
   const [project, cwd, at] = place
   const fresh = withRunMark(emptyMirror(sessionId, project, at, cwd), isRunSession)
   await updateMine($, own, held => held ?? (own === conversation ? fresh : null))
+  // Left while the row was being written: nobody would end it.
+  if (own !== conversation) await updateMine($, own, () => null)
 }
 
 const completedMirror = async ($: EngineInterface, key: string, raw: ProgressMirror | undefined): Promise<{ mirror: ProgressMirror | undefined; barrier: number }> => {
@@ -4922,12 +4924,12 @@ export const register: Register = (on, options) => {
     sendingOwn.clear()
     await detectHere($)
     await loadMine($, own, e.cwd)
-    // In line with the presses: one that comes while this reads the setting is not undone by it.
-    await saveSetting(async () => {
-      await update($, isNotifyOn, () => true)
-      isNotifyOff = (await $.store.get('notifyOff')) === true
-      if (isNotifyOff) await update($, isNotifyOn, () => false)
-    })
+    isNotifyOff = null
+    await update($, isNotifyOn, () => true)
+    const isOff = (await $.store.get('notifyOff')) === true
+    // A press that came while this was read stands.
+    isNotifyOff ??= isOff
+    if (isNotifyOff) await update($, isNotifyOn, () => isNotifyOff !== true)
     await readTheme($)
     const journalKeys = new Set([...(await $.store.keys().catch(() => [])), ...pendingJournals.keys()])
     for (const key of journalKeys) {

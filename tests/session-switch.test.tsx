@@ -217,10 +217,11 @@ test('notifications turned on while the plugin still reads that they are off are
   const read = holding(host, 'notifyOff')
   const started = begin($)
   await read.reached
-  const pressed = $.command.run({ command: 'progress', args: 'notify on' } as never)
-  await settled(host)
+  // The press has its answer before that read has come back.
+  const answer = await $.command.run({ command: 'progress', args: 'notify on' } as never) as { text?: string }
+  expect(answer.text).toBe(EN.notifyOn)
   read.release()
-  await Promise.all([started, pressed])
+  await started
   await host.to(CLEARED)
   await turn($, 't1', 'Write the guide')
   await task($, 'Draft the guide')
@@ -692,6 +693,26 @@ test('a turn start that is still on its way at the next /clear leaves no row beh
   expect(blockOf(world, LATER)).toContain('Count the first chapter')
   expect(storedRows(world)).toEqual([`mirror:${LATER}`])
   expect((world.store?.[`mirror:${LATER}`] as { firstPrompt?: string } | undefined)?.firstPrompt).toBe('Count the pages')
+})
+
+test('a row that is still being written at the next /clear does not stay (#2911)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await host.to(CLEARED)
+  const { reached, release } = holding(host, 'state.set:mineAfter')
+  const left = turn($, 't1', 'Write the guide')
+  await reached
+  await over($, 't1', 'Written.')
+  await host.to(LATER)
+  await turn($, 't2', 'Count the pages')
+  await task($, 'Count the first chapter')
+  release()
+  await left
+  await settled(host)
+  expect(blockOf(world, LATER)).toContain('Count the first chapter')
+  expect(blockOf(world, CLEARED)).toBe('')
+  expect(storedRows(world)).toEqual([`mirror:${LATER}`])
 })
 
 test('the turns after the first one find the row there and do not begin it anew (#2911)', async ($, on) => {
