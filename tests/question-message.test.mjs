@@ -492,8 +492,8 @@ test('Send again of a refused answer goes by the question card as it is drawn no
 })
 
 test('Send again goes to the connection the card has now, as the same message while its fate is open (#2501)', async () => {
-  // The session registered again: under another id and another turn.
-  const again = { ...connection, id: 'c3', turn: 'session-2' }
+  // The session registered again, under another id.
+  const again = { ...connection, id: 'c3' }
   for (const isAnswered of [true, false]) {
     const page = await pageDom(servePage(EN, 'synthetic'), taskModel(STUCK), async () => { if (isAnswered) return answering({ ok: false, note: 'Synthetic refusal' })(); throw new Error('synthetic: no answer') })
     const id = await sendWords(page, page.cards()[0], 'Use the mirror')
@@ -503,8 +503,37 @@ test('Send again goes to the connection the card has now, as the same message wh
     labelled(page, page.cards()[0], EN.serveRetry)[0].click()
     await page.flush()
     const { body } = page.requests.at(-1)
-    assert.deepEqual([page.requests.length, body.id, body.connection, body.turn], [before + 1, id, 'c3', 'session-2'], String(isAnswered))
+    assert.deepEqual([page.requests.length, body.id, body.connection], [before + 1, id, 'c3'], String(isAnswered))
     assert.equal(onBoard(body, STUCK, { connections: [again] }).type, 'message')
+  }
+})
+
+test('a send that one try got through offers no Send again once its message has arrived, though the board refused another try (#2501)', async () => {
+  const store = messageStore(), tries = [later(), later()]
+  const page = await pageDom(servePage(EN, 'synthetic'), taskModel(STUCK), () => tries[page.requests.length - 1].held)
+  const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+  // No answer in two seconds: the page tries once more. The first try is refused, and the other one goes in.
+  await page.runTimers('retrySend')
+  assert.deepEqual(page.requests.map(one => one.body.id), [id, id])
+  tries[0].answer({ ok: false, note: 'Synthetic refusal' })
+  await page.flush()
+  assert.equal(labelled(page, page.cards()[0], EN.serveRetry).length, 1)
+  await page.redraw(taskModel(`- [x] Find the tool\n${STUCK}`, { messages: store.take(id, 'Use the mirror') }))
+  assert.ok(page.cards()[0].readText.includes(EN.statusRead('')), page.cards()[0].readText)
+  assert.deepEqual([page.cards()[0].readText.includes('Synthetic refusal'), labelled(page, page.cards()[0], EN.serveRetry).length], [false, 0])
+})
+
+test('Send again does not send an answer to a question whose choices have changed since (#2501, guard)', async () => {
+  const asks = choices => `- [?] Which database?\n<!-- options=${JSON.stringify(choices)} -->`, now = asks(['MySQL', 'SQLite'])
+  for (const isPicked of [true, false]) {
+    const page = await pageDom(servePage(EN, 'synthetic'), taskModel(asks(['Postgres', 'SQLite'])), answering({ ok: false, note: 'Synthetic refusal' })), card = () => page.cards()[0]
+    if (isPicked) { labelled(page, card(), 'Postgres')[0].click(); labelled(page, card(), '↑')[0].click(); await page.flush() }
+    else { labelled(page, card(), EN.pgWriteOwn)[0].click(); await sendWords(page, card(), 'The first one') }
+    await page.redraw(taskModel(now))
+    assert.ok(labelled(page, card(), 'MySQL').length > 0, card().readText)
+    labelled(page, card(), EN.serveRetry)[0].click()
+    await page.flush()
+    assert.deepEqual(page.requests.map(one => [one.body.text, onBoard(one.body, now).type]), Array(2).fill([isPicked ? 'Postgres' : 'The first one', 'refuse']))
   }
 })
 
