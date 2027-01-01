@@ -117,7 +117,7 @@ type World = {
   stats?: string[]
   reads?: string[]
   written?: string[]
-  beforeRead?: (path: string) => void
+  beforeRead?: (path: string) => void | Promise<void>
   afterRead?: (path: string) => void
   mtimes?: Record<string, number>
   // Paths that exist but refuse to be read (too big, locked).
@@ -586,7 +586,8 @@ const engineBeneath = (rawOn: On, world: World): MockClock => {
   on('fs.read', async ($, e) => {
     const path = posix(e.path)
     world.reads?.push(path)
-    world.beforeRead?.(path)
+    const held = world.beforeRead?.(path)
+    if (held !== undefined) await held
     const hold = world.holdJournalRead
     if (path.includes('-journal-') && hold !== undefined) {
       world.holdJournalRead = undefined
