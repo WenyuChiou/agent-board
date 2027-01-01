@@ -1,6 +1,8 @@
-import { EN, FILE, SESSION, buildView, engineBeneath, expect, parseProgress, test, type Engine, type On, type World } from './pane-helpers'
+import { EN, FILE, SESSION, buildView, engineBeneath, expect, parseProgress, test, type Engine, type On, type ProgressMirror, type World } from './pane-helpers'
+import { confirmKey, confirmTask } from '../hooks/blocks'
 import { boardText } from '../hooks/board'
 import { emptyQuestions, parseQuestions } from '../hooks/questions'
+import { blockKey } from '../hooks/session-liveness'
 
 // Claude Code goes on in the same process after /clear, under another session id and with no session.start, and a value that
 // a plugin holds in `$.state` stays with the conversation it left: the next one starts with nothing (#2911).
@@ -759,4 +761,184 @@ test('a conversation gone back to with /resume keeps the row it has, and a /clea
   await settled(host)
   expect(blockOf(world, SESSION)).toContain('Read the palette')
   expect(blockOf(world, SESSION)).not.toContain('Count the last chapter')
+})
+
+// What Done on the page, or in the terminal board, writes: the block and its marks, and nothing that the plugin stores.
+const pressDone = (world: World, id: string, at: number, isGone = false): void => {
+  const session = id.slice(0, 8)
+  const project = parseProgress(boardOf(world)).find(one => one.tasks.some(row => row.auto?.session === session))
+  const row = project?.tasks.find(one => one.auto?.session === session)
+  if (project === undefined || row === undefined) throw new Error('no such task on the board')
+  const ref = { project: project.name, title: row.title, line: row.line, session, expected: confirmKey(project.name, row, 1) }
+  const done = confirmTask(boardOf(world), ref, at, EN, {}, undefined, isGone && row.auto !== null ? new Set([blockKey(row.auto)]) : new Set())
+  if (done === null) throw new Error('the board refuses this Done')
+  writeBoard(world, done.text)
+}
+const writeBoard = (world: World, text: string): void => {
+  world.files.set(FILE, text)
+  world.mtime += 1
+}
+// Claude Code starts again on the same conversation: what the plugin held for it is gone, what it stored is not.
+const startAgain = async ($: Engine, host: Host): Promise<void> => {
+  host.goesBy(SESSION)
+  await begin($)
+}
+const closeIt = async ($: Engine, host: Host): Promise<void> => {
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: SESSION } as never)
+  await settled(host)
+}
+// A conversation with one task in progress and one still to do, its turn over.
+const halfDone = async ($: Engine, host: Host): Promise<void> => {
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await task($, 'Mix the colors')
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' })
+  await over($, 't1', 'Read half of it.')
+  await settled(host)
+}
+const marksOf = (world: World, id = SESSION): string[] => [/state=\w+/.exec(blockOf(world, id))?.[0] ?? '', ...[...blockOf(world, id).matchAll(/^- (\[.\] .*)$/gm)].map(one => one[1] ?? '')]
+const DONE = ['state=done', '[x] Read the palette', '[x] Mix the colors']
+const PRESSED_AT = Date.parse('2026-10-16T12:30:00Z')
+
+test('a task that the page marked done stays done when its conversation is opened and closed without a turn (#2918)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  await closeIt($, host)
+  pressDone(world, SESSION, PRESSED_AT)
+  const pressed = blockOf(world, SESSION)
+  for (let times = 0; times < 2; times += 1) {
+    await startAgain($, host)
+    await closeIt($, host)
+    expect(marksOf(world)).toEqual(DONE)
+    expect(blockOf(world, SESSION)).toBe(pressed)
+  }
+})
+
+test('a task that the page marked done after half a day without a word stays done when its window is closed (#2918)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  const asItWas = blockOf(world, SESSION)
+  pressDone(world, SESSION, Date.parse('2026-10-17T01:00:00Z'))
+  await closeIt($, host)
+  expect(asItWas).toContain('state=waiting')
+  expect(marksOf(world)).toEqual(DONE)
+})
+
+test('a task with an open question that the page marked done stays done at the next /clear, and the question stays away (#2918)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await over($, 't1', 'Should I use blue or green?')
+  await closeIt($, host)
+  expect(blockOf(world, SESSION)).toMatch(/^- \[\?\] .*Should I use blue or green\?/m)
+  pressDone(world, SESSION, PRESSED_AT, true)
+  await startAgain($, host)
+  await host.to(CLEARED)
+  await settled(host)
+  expect(blockOf(world, SESSION)).toContain('state=done')
+  expect(blockOf(world, SESSION)).not.toMatch(/^- \[[ ~?>!]\]/m)
+})
+
+test('a task that the page marked done is as Claude has it once its conversation goes on (#2918, guard)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  await closeIt($, host)
+  pressDone(world, SESSION, PRESSED_AT)
+  await startAgain($, host)
+  await turn($, 't2', 'Go on')
+  await settled(host)
+  expect(marksOf(world)).toEqual(['state=working', '[~] Read the palette', '[ ] Mix the colors'])
+  await over($, 't2', 'Read some more.')
+  await closeIt($, host)
+  expect(marksOf(world)).toEqual(['state=ended', '[~] Read the palette', '[ ] Mix the colors'])
+})
+
+test('a step that someone opened again in the file after a Done is written as the list has it (#2918, guard)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  await closeIt($, host)
+  pressDone(world, SESSION, PRESSED_AT)
+  writeBoard(world, boardOf(world).replace('- [x] Mix the colors', '- [ ] Mix the colors'))
+  await startAgain($, host)
+  await closeIt($, host)
+  expect(marksOf(world)).toEqual(['state=ended', '[~] Read the palette', '[ ] Mix the colors'])
+})
+
+test('a Done on the block of another conversation that shares the short id closes nothing (#2918, guard)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  await closeIt($, host)
+  pressDone(world, SESSION, PRESSED_AT)
+  // An old block that names its conversation by the eight characters alone.
+  writeBoard(world, boardOf(world).replace(` resume=${SESSION}`, ''))
+  await startAgain($, host)
+  await closeIt($, host)
+  expect(marksOf(world)).toEqual(['state=ended', '[~] Read the palette', '[ ] Mix the colors'])
+})
+
+test('a block that reads done without a mark of a press is written as the list has it (#2918, guard)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  await closeIt($, host)
+  pressDone(world, SESSION, PRESSED_AT)
+  writeBoard(world, boardOf(world).replace(' reported=', ' x-reported='))
+  await startAgain($, host)
+  await closeIt($, host)
+  expect(marksOf(world)).toEqual(['state=ended', '[~] Read the palette', '[ ] Mix the colors'])
+})
+
+// A conversation that ended on a question and was marked done, whose list then changed in the store alone: Claude Code was cut off
+// after it stored the change and before it wrote the block. What the block says after the next start and end.
+const storedAfterDone = async ($: Engine, on: On, change: (task: ProgressMirror['tasks'][number]) => object): Promise<string> => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await begin($)
+  await turn($, 't1', 'Check the palette')
+  await task($, 'Read the palette')
+  await over($, 't1', 'Should I use the new one?')
+  await closeIt($, host)
+  pressDone(world, SESSION, PRESSED_AT, true)
+  const stored = world.store?.[`mirror:${SESSION}`] as ProgressMirror
+  Object.assign(world.store ?? {}, { [`mirror:${SESSION}`]: { ...stored, tasks: stored.tasks.map(one => ({ ...one, ...change(one) })) } })
+  await startAgain($, host)
+  await closeIt($, host)
+  return blockOf(world, SESSION)
+}
+
+test('a question asked again in the same words that was stored after a Done is on the board at the next end (#2918, guard)', async ($, on) => {
+  const block = await storedAfterDone($, on, one => ({ questionRevision: String(Number(one.questionRevision) + 1) }))
+  expect(block).toMatch(/^- \[\?\] .*Should I use the new one\?/m)
+})
+
+test('choices that were stored for a question after a Done are on the board at the next end, with the question (#2918, guard)', async ($, on) => {
+  const block = await storedAfterDone($, on, () => ({ options: ['Blue', 'Green'] }))
+  expect(block).toMatch(/^- \[\?\] .*Should I use the new one\?/m)
+  expect(block).toContain('<!-- options=["Blue","Green"] -->')
+})
+
+test('a question that a turn ends on after a Done pressed while it ran is on the board, also once the conversation is closed (#2918, guard)', async ($, on) => {
+  const world = worldOf()
+  const host = hostOf($, on, world)
+  await halfDone($, host)
+  await turn($, 't2', 'Go on')
+  await settled(host)
+  // The process looks gone to the board, which takes the press for that reason alone.
+  pressDone(world, SESSION, Date.parse('2026-10-16T12:00:01Z'), true)
+  expect(marksOf(world)).toEqual(DONE)
+  await host.clock.advance(5000)
+  await over($, 't2', 'Should I use blue or green?')
+  await settled(host)
+  expect(blockOf(world, SESSION)).toContain('state=waiting')
+  expect(blockOf(world, SESSION)).toMatch(/^- \[\?\] .*Should I use blue or green\?/m)
+  await closeIt($, host)
+  expect(blockOf(world, SESSION)).toMatch(/^- \[\?\] .*Should I use blue or green\?/m)
 })
