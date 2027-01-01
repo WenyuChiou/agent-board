@@ -1,4 +1,4 @@
-import { EN, FILE, LIVE_SCRIPT, SESSION, buildView, engineBeneath, expect, installedBoard, parseProgress, serveModel, start, test, TIDY, type Engine, type On, type ProgressMirror, type World } from './pane-helpers'
+import { EN, FILE, LIVE_SCRIPT, PANE, PROPS, SESSION, buildView, engineBeneath, expect, installedBoard, parseProgress, serveModel, start, test, TIDY, type Engine, type On, type ProgressMirror, type World } from './pane-helpers'
 import { boardText } from '../hooks/board'
 import { emptyQuestions, observeQuestions, parseQuestions, questionsJson } from '../hooks/questions'
 import { closeApproval, markApproval } from '../hooks/digest'
@@ -1161,4 +1161,93 @@ test('a session that only asked the board gets no card (#884)', async ($, on) =>
   await clock.advance(1000)
   expect(world.jsonCalls).toHaveLength(1)
   expect(world.files.get(FILE) ?? '').not.toContain('auto session=')
+})
+
+// A closing question that comes when every step of the Task list is done stands on a step of its own (#2922).
+const doneList = async ($: Engine, on: On, question = 'Which color comes first?', isDone = true): Promise<{ world: World; clock: ReturnType<typeof engineBeneath>; lines: () => string[]; turn: (id: string, text: string, answer: string, work?: () => Promise<unknown>) => Promise<void> }> => {
+  const world: World = { ...worldOf(), hasTasks: true }
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: 'Gloss' }) as never)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  await start($, 'Mix the base')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Mix the base', description: '' })
+  if (isDone) await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
+  await $.turn.complete({ answer: `Mixed. ${question}`, durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  const turn = async (turnId: string, text: string, answer: string, work = async (): Promise<unknown> => undefined): Promise<void> => {
+    await clock.advance(1000)
+    await $.prompt.submit({ text, origin: { kind: 'composer' }, turnId, wait: false } as never)
+    await $.turn.start({ text, turnId })
+    await work()
+    await $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+    await clock.advance(10)
+  }
+  const lines = (): string[] => (world.files.get(FILE) ?? '').split('\n').filter(line => /^- \[.\]/.test(line))
+  expect(lines()).toEqual(isDone ? ['- [x] Mix the base', `- [?] ${question}`] : [`- [?] Mix the base — ${question}`])
+  return { world, clock, lines, turn }
+}
+const openQuestions = (world: World): string[] =>
+  buildView(parseProgress(world.files.get(FILE) ?? ''), [], null, Date.parse('2026-10-16T12:10:00Z'), 0, {}, EN, [], {}, parseQuestions(world.files.get(FILE.replace('.md', '-questions.json')) ?? '') ?? emptyQuestions()).waiting.map(one => one.text)
+
+test('a second closing question after a done Task list shows in its own words (#2922)', async ($, on) => {
+  const { world, lines, turn } = await doneList($, on)
+  await turn('t2', 'Blue', 'Noted. How large should it be?')
+  expect(lines()).toEqual(['- [x] Mix the base', '- [?] How large should it be?'])
+  expect(openQuestions(world)).toEqual(['How large should it be?'])
+  await turn('t3', 'Small', 'Noted. Who signs it?')
+  expect(lines()).toEqual(['- [x] Mix the base', '- [?] Who signs it?'])
+  expect(openQuestions(world)).toEqual(['Who signs it?'])
+})
+
+test('a second closing question after an answer in the pane shows in its own words, with no buttons of the first (#2922)', async ($, on) => {
+  const { world, clock, lines } = await doneList($, on, 'Blue or green?')
+  const inPane = async (press?: string): Promise<string[]> => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+    try {
+      if (press !== undefined) await ui.press({ key: press })
+      return (await ui.findAll({ type: 'Button' })).map(one => String(one.key ?? '')).filter(key => /::(Blue|green)$/.test(key))
+    } finally { await ui.unmount() }
+  }
+  expect(await inPane()).toEqual(['mine::auto-question::Blue', 'mine::auto-question::green'])
+  await inPane('mine::auto-question::Blue')
+  await $.turn.start({ text: EN.answerText('Blue or green?', 'Blue'), turnId: 't2' })
+  await $.turn.complete({ answer: 'Noted. How large should it be?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await clock.advance(10)
+  expect(lines()).toEqual(['- [x] Mix the base', '- [?] How large should it be?'])
+  expect(await inPane()).toEqual([])
+  expect(openQuestions(world)).toEqual(['How large should it be?'])
+})
+
+test('a closing question after a done Task list keeps its own words beside a new step that is blocked (#2922)', async ($, on) => {
+  const { world, lines, turn } = await doneList($, on)
+  await turn('t2', 'Blue', 'I lack the key. Shall I go on without it?', async () => {
+    await $.tool.call({ tool: 'TaskCreate', subject: 'Paint it blue', description: '' })
+    await $.tool.call({ tool: 'TaskUpdate', taskId: '2', metadata: { blocked: 'The key is missing' } })
+  })
+  expect(lines()).toEqual(['- [x] Mix the base', '- [?] Shall I go on without it?', '- [!] Paint it blue — The key is missing'])
+  expect(openQuestions(world)).toEqual(['Shall I go on without it?'])
+})
+
+test('a closing question on a step that Claude works on leaves the answered one where it was (#2922, guard)', async ($, on) => {
+  const { lines, turn } = await doneList($, on)
+  await turn('t2', 'Blue', 'Started. Shall I go on?', async () => {
+    await $.tool.call({ tool: 'TaskCreate', subject: 'Paint it blue', description: '' })
+    await $.tool.call({ tool: 'TaskUpdate', taskId: '2', status: 'in_progress' })
+  })
+  expect(lines()).toEqual(['- [x] Mix the base', `- [ ] Which color comes first? — ${EN.answeredNote}`, '- [?] Paint it blue — Shall I go on?'])
+})
+
+test('the same closing question asked again after a done Task list stands once on the card (#2922, guard)', async ($, on) => {
+  const { world, lines, turn } = await doneList($, on)
+  await turn('t2', 'Which ones are there?', 'Blue and green. Which color comes first?')
+  expect(lines()).toEqual(['- [x] Mix the base', '- [?] Which color comes first?'])
+  expect(openQuestions(world)).toEqual(['Which color comes first?'])
+})
+
+test('a closing question on an open step of Claude’s own list leaves that step to Claude once it is answered (#2922, guard)', async ($, on) => {
+  const { lines, turn } = await doneList($, on, 'Shall I go on?', false)
+  await turn('t2', 'Yes', 'Going on.')
+  expect(lines()).toEqual([`- [ ] Mix the base — ${EN.answeredNote}`])
+  await turn('t3', 'How far are you?', 'Nearly there. Which color comes first?')
+  expect(lines()).toEqual(['- [?] Mix the base — Which color comes first?'])
 })
