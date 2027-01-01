@@ -336,8 +336,9 @@ let countedDay = ''
 // Set once the questions and due dates already on file at the start are counted as told.
 let isReminderSeeded = false
 let isReminding = false
-// What is kept for one conversation. This process has one open at a time: every hook, timer and press takes `conversation`
-// first, before it waits for anything, and keeps to that one until it is done.
+// What is kept for one conversation: one object for each load of the plugin. Hooks, timers and presses take `conversation`
+// first, before they wait for anything, and pass it on. Only `submitOwn` and the receiver's `isBusy` read it at the moment they
+// run: both are about the session as it is then.
 const newConversation = () => ({
   isTurnRunning: false,
   // Calls whose check says that a person has to approve them, under their tool_use_id. In auto mode a classifier answers that and
