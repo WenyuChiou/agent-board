@@ -78,6 +78,11 @@ const childEnvironment = (env: NodeJS.ProcessEnv, codexHome: string | undefined)
 const programFor = (executable: string, args: readonly string[]): Program =>
   /\.m?js$/i.test(executable) ? { command: process.execPath, args: [executable, ...args], isShell: false } : { command: executable, args: [...args], isShell: false }
 
+// Codex updates its list of plugins with git while it starts, and that git keeps Codex's output open for seconds after a run that
+// failed at once (#2501; 4 to 5 seconds, Codex 0.177.3 on a busy Windows computer). Only a closed output says that all of the run
+// is over.
+const FAILED_OUTPUT_MS = 30_000
+
 export type CodexAppSession = { id: string; dir: string }
 
 // A Codex terminal thread the daemon receiver has, or may have: it is attached to it, the daemon lists it, or the daemon
@@ -194,7 +199,7 @@ export const startCodexAppReceiver = ({
           try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
           // A turn that began while the board took that receipt, or a conversation it let go of meanwhile, gets nothing.
           if (!isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
-          const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, env: childEnvironment(env, codexHome) })
+          const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, failedOutputMs: FAILED_OUTPUT_MS, env: childEnvironment(env, codexHome) })
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
           // Nothing was sent: back to the queue as `held`. The board keeps the time of the first refusal, so an app left open

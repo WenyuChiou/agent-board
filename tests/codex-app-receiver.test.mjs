@@ -99,7 +99,7 @@ const receiver = (over = {}) => {
     ...(over.surface === undefined ? {} : { surface: over.surface }),
     isTaken: over.isTaken ?? (() => false),
     now: () => clock,
-    run: async (program, options) => { runs.push({ program, options }); return results[Math.min(runs.length - 1, results.length - 1)] },
+    run: async (program, options) => { runs.push({ program, options }); return over.run === undefined ? results[Math.min(runs.length - 1, results.length - 1)] : await over.run(program, options) },
     giveBackWaitMs: 0, onError: over.onError, ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
     env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, ...codexHomes('synthetic-home') },
   })
@@ -459,7 +459,7 @@ test('a run that may have reached the model and gives no ACK is uncertain, never
 
 // What the board keeps of a run that ended with this result, as its receipt says it, and whether the next answer may go.
 const afterRun = async (surface, result) => {
-  const { app, client } = receiver({ results: [result], surface })
+  const { app, client } = receiver({ results: [result], surface, ...(typeof result === 'function' ? { run: result } : {}) })
   await app.tick()
   const error = await deliverWith(client.attached.get(THREAD), callbacks()).then(() => '', problem => problem.message)
   app.kill()
@@ -479,6 +479,13 @@ test('a background run that ended with a failure holds back no later answer, and
     const failed = { ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }
     assert.deepEqual(await afterRun(surface, failed), { error: 'TURN_NOT_COMPLETED', next: 'second', line: 'Unsure · its turn stopped · check its window' }, surface)
   }
+})
+
+test('a failed background run is over once a program that Codex started lets go of its output, seconds later (#2501)', async () => {
+  // Codex starts git for its list of plugins, and that git can outlast a run that failed at once.
+  const late = { command: process.execPath, isShell: false, args: ['-e', `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3500)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref(); process.stderr.write('Error: model request failed'); process.exitCode = 1`] }
+  const ended = await afterRun(SURFACE_IDS.codexApp, (program, options) => runBackgroundProcess(late, options))
+  assert.deepEqual(ended, { error: 'TURN_NOT_COMPLETED', next: 'second', line: 'Unsure · its turn stopped · check its window' })
 })
 
 test('a run that may still go on holds the next answer back, as before: no exit code, or its output still open (#2501)', async () => {
