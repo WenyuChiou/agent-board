@@ -112,7 +112,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, endBackgroundJob, finishBackgroundJob, isPersonsAnswer, isReplyNoted, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
+import { BOX_TOOL, answerTurns, applyDigest, applyLateDigest, boxDigest, boxQuestion, clearBackgroundJobs, cleanHandoff, endBackgroundJob, finishBackgroundJob, isPersonsAnswer, isReplyNoted, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withBackgroundJobs, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSameBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -385,6 +385,11 @@ const newConversation = (after = '', isResumed = false) => ({
   nextTurnNotification: undefined as boolean | undefined,
   hasTurnBackgroundLaunch: false,
   observedTurnTools: [] as string[],
+  // What this turn asks in the desktop app's own question box, as the last call that filled the box has it (#2506).
+  turnAsk: null as string | null,
+  // How many turns ended on a question of that box. In a session without a Task list, a summary of a turn that ended before the
+  // newest of them, or that asked it, adds what the turn did and leaves the question alone.
+  boxAsks: 0,
   // What the end of a turn that read the board goes by (#884): that it did, whether a question of its own was answered in
   // Claude's dialog, whether the person wrote again while it ran, and which turn it is.
   hasReadBoard: false,
@@ -2836,11 +2841,11 @@ const summarySaved = async ($: EngineInterface, own: Conversation, ms = SUMMARY_
 const endedState = (mirror: ProgressMirror): 'done' | 'ended' => isAllDone(mirror) ? 'done' : 'ended'
 
 // A turn of this session, which keeps no Task list. One that is summed up only after the session has ended is put on its
-// card too, without opening it; a summary that adds no step leaves such a card as it is.
-const digestTurn = async ($: EngineInterface, own: Conversation, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean): Promise<void> => {
+// card too, without opening it; a summary that adds no step leaves such a card as it is. `boxAsks`: `own.boxAsks` as the turn found it.
+const digestTurn = async ($: EngineInterface, own: Conversation, prompt: string, answer: string, hasRunningTurnBackgroundJob: boolean, boxAsks: number): Promise<void> => {
   const mirror = await readMine($, own)
   if (mirror === null || (mirror.source === 'tasks' && mirror.tasks.length > 0)) return
-  const summed = await summarize($, mirror, prompt, answer)
+  const summed = await summarize($, mirror, prompt, answer, 'sum', own.boxAsks !== boxAsks)
   if (summed === null) return
   await summarySaved($, own)
   const round = own.summaryRound
@@ -2850,7 +2855,7 @@ const digestTurn = async ($: EngineInterface, own: Conversation, prompt: string,
     // The state alone does not say so: it can still be the one from before the end, or done in a session that goes on.
     isEnded = own.isSessionOver || current.state === 'ended'
     if (round !== own.summaryRound || (current.source === 'tasks' && current.tasks.length > 0)) return current
-    const folded = current.replied === undefined
+    const folded = current.replied === undefined && own.boxAsks === boxAsks
       ? applyDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
       : applyLateDigest(current, summed.digest, summed.now, summed.s, hasRunningTurnBackgroundJob)
     if (!isEnded) return folded
@@ -5242,6 +5247,7 @@ export const register: Register = (on, options) => {
     await dropApproval($, own)
     own.hasTurnBackgroundLaunch = false
     own.observedTurnTools = []
+    own.turnAsk = null
     own.hasReadBoard = false
     own.hasTurnDialog = false
     own.hasLaterReply = false
@@ -5340,10 +5346,21 @@ export const register: Register = (on, options) => {
     changeJobs($, own, jobs => (jobs.backgroundReleases?.length ?? 0) > 0 || (jobs.backgroundReleaseCount ?? 0) > 0 ? { ...jobs, backgroundReleases: [], backgroundReleaseCount: 0 } : jobs)
     // A board message's ACK stays off the board, but a question its reply ends on waits on the
     // person like any turn's, so answering from the board can go on past one round (#1050).
-    const question = e.isAborted || isBoardOnly ? null : lastQuestion(isDelivery ? e.answer.replace(/^\s*ACK \S+[ \t]*/, '') : e.answer)
+    const box = e.isAborted || isBoardOnly ? null : own.turnAsk
+    const question = e.isAborted || isBoardOnly ? null : box ?? lastQuestion(isDelivery ? e.answer.replace(/^\s*ACK \S+[ \t]*/, '') : e.answer)
+    // No Task list: the turn becomes steps.
+    const isSummedUp = mirror !== null && !e.isAborted && !isDelivery && !isBoardOnly && (mirror.tasks.length === 0 || mirror.source === 'turns')
+    // There the box's question is a step at once; no summary has to find it.
+    const boxAsks = own.boxAsks
+    if (box !== null && (isSummedUp || (mirror?.tasks.length ?? 0) > 0)) own.boxAsks += 1
+    const cardAsk = isSummedUp ? box : null
+    const askOnCard = async (asked: string): Promise<void> => {
+      const [words, now] = await Promise.all([wordsOf($), $.clock.now()])
+      await saveMine($, own, one => applyDigest(one, boxDigest(asked), now, words, hasRunningTurnBackgroundJob))
+    }
     if (mirror !== null && mirror.tasks.length > 0) {
       const branch = await branchName($)
-      const hasReport = !isDelivery && !e.isAborted && e.answer.trim() !== ''
+      const hasReport = !isDelivery && !e.isAborted && (box !== null || e.answer.trim() !== '')
       // A board answer Claude acknowledged settles the one question it answers, as the person's own reply does (#2015),
       // here and now: before the follow-up question below is recorded, and never at a later poll.
       const answers = isDelivery && !e.isAborted ? ended?.answers ?? null : null
@@ -5351,6 +5368,7 @@ export const register: Register = (on, options) => {
       await saveMine($, own, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
       if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, own, one => markAsked(one, question, hasRunningTurnBackgroundJob))
+      if (cardAsk !== null) await askOnCard(cardAsk)
       await settle($, own)
       if (!mirror.isTitleFinal) {
         $.clock.after(1, () => {
@@ -5362,15 +5380,17 @@ export const register: Register = (on, options) => {
         })
       }
     }
-    if (mirror !== null && mirror.tasks.length === 0 && mirror.source === 'turns') await settle($, own)
-    // No Task list: a turn that changed something, or any turn once the session is tracked,
-    // is summed up into steps.
-    if (mirror !== null && !e.isAborted && !isDelivery && !isBoardOnly && (mirror.tasks.length === 0 || mirror.source === 'turns')) {
+    if (mirror !== null && mirror.tasks.length === 0 && (mirror.source === 'turns' || cardAsk !== null)) {
+      if (cardAsk !== null) await askOnCard(cardAsk)
+      await settle($, own)
+    }
+    // A turn that changed something, or any turn once the session is tracked, is summed up.
+    if (mirror !== null && isSummedUp) {
       const hasWork = mirror.source === 'turns' || own.hasTurnBackgroundLaunch || isWork(own.observedTurnTools) || own.observedTurnTools.length >= 2 || isWork(turnTools(await $.session.messages().catch(() => [])))
       if (hasWork) {
         const prompt = own.turnPrompt
         $.clock.after(1, () => {
-          digestTurn($, own, prompt, e.answer, hasRunningTurnBackgroundJob).catch(() => undefined)
+          digestTurn($, own, prompt, e.answer, hasRunningTurnBackgroundJob, boxAsks).catch(() => undefined)
         })
       }
     }
@@ -5413,6 +5433,7 @@ export const register: Register = (on, options) => {
     }
     if (e.agentId !== undefined) return next(e)
     const session = own.endedSessions
+    const turn = own.mainTurn
     const ran = await next(e)
     if (e.tool_use_id) own.checkedCalls.delete(e.tool_use_id)
     // Answered, declined or failed: the dialog this call waited on is over.
@@ -5420,6 +5441,8 @@ export const register: Register = (on, options) => {
     if (ran.deny !== undefined || ran.isError === true) return ran
     if (e.tool === 'AskUserQuestion') own.hasTurnDialog = true
     else if (e.tool !== 'TaskList') own.observedTurnTools.push(e.tool)
+    // A call of a turn that was stopped can end in the next one.
+    if (e.tool === BOX_TOOL && own.mainTurn === turn) own.turnAsk = boxQuestion(e)
     if (e.tool === 'Agent' || !('run_in_background' in e) || e.run_in_background !== true) return ran
     jobStarted($, own, e.tool_use_id, session)
     return ran
