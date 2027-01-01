@@ -331,6 +331,8 @@ declare module 'claude-code' {
       snapshot: ProgressSnapshot
       here: string[]
       mine: ProgressMirror | null
+      // The same for a conversation that a /clear began, under the id of the one it left (#2911).
+      mineAfter: StateFamily<ProgressMirror | null>
       now: number
       hasTaskTools: boolean
       expanded: string
