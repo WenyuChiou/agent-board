@@ -136,3 +136,189 @@ test('a -p run whose surface list never says desktop writes no block, at the tur
   expect(isRun(world)).toBe(true)
   expect(world.files.get(FILE) ?? '').toBe('')
 })
+
+// The Code tab's question box, which Claude fills with the app's own tool as a turn ends. The reply after it does not repeat
+// the question (#2506).
+const CODE_TAB_BOX = 'mcp__ccd_turn__wrap_up'
+const BLUE_OR_GREEN = [{ label: 'Blue' }, { label: 'Green' }]
+
+const boxTool = (on: On, result: object = { result: 'The box shows your question.' }): void => {
+  on('tool.call', { tool: CODE_TAB_BOX }, () => result as never)
+  on('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false } }) as never)
+}
+const fillBox = ($: Engine, input: object): Promise<unknown> => $.tool.call({ tool: CODE_TAB_BOX, recap: 'SYNTHETIC-RECAP', ...input } as never)
+const workTurn = async ($: Engine, turnId: string, boxes: readonly object[], answer: string, isAborted = false): Promise<void> => {
+  await $.turn.start({ text: 'Check the palette', turnId })
+  await $.tool.call({ tool: 'Bash', command: 'ls palette' } as never)
+  for (const input of boxes) await fillBox($, input)
+  await $.turn.complete({ answer, durationMs: 1, isAborted, turnId, reason: 'answer' } as never)
+}
+const boardOf = (world: World): string => world.files.get(FILE) ?? ''
+const asksOf = (world: World): string[] => boardOf(world).split('\n').filter(line => /^- \[\?\]/.test(line))
+// The next summary waits until it is let go, and then says this.
+const heldSummary = (world: World, text: string): { reached: Promise<void>; release: () => void } => {
+  let release = (): void => undefined
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise<void>(letGo => { release = letGo }) }
+  })
+  return { reached, release: () => { world.reply = () => text; release() } }
+}
+// A card without a Task list names its question and has it as the note, too.
+const asked = (question: string): string[] => [`- [?] ${question} — ${question}`]
+
+// A Code tab session that ran a turn with these calls of the box.
+const afterBoxes = async ($: Engine, on: On, boxes: readonly object[], answer = 'Checked the palette.', over: { result?: object; isAborted?: boolean } = {}): Promise<World> => {
+  const world = worldOf(['desktop'])
+  const clock = engineBeneath(on, world)
+  boxTool(on, over.result)
+  await begin($, 'desktop')
+  await workTurn($, 't1', boxes, answer, over.isAborted)
+  await clock.advance(10)
+  return world
+}
+
+test('a question that a Code tab session asks in the app’s question box is on the board, though the turn did nothing else (#2506)', async ($, on) => {
+  const world = worldOf(['desktop'])
+  const clock = engineBeneath(on, world)
+  boxTool(on)
+  await begin($, 'desktop')
+  await $.turn.start({ text: 'Ask me which color comes first, and wait', turnId: 't1' })
+  await fillBox($, { ask: 'Which color comes first?', actions: BLUE_OR_GREEN })
+  await $.turn.complete({ answer: 'I wait for your pick.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+  // The words on the buttons stay in the app.
+  expect(boardOf(world)).not.toContain('Green')
+  expect(boardOf(world)).toContain('state=waiting')
+})
+
+test('the question in the app’s question box stands for the turn, not another one that the reply ends on (#2506)', async ($, on) => {
+  const world = await afterBoxes($, on, [{ ask: 'Which color comes first?', actions: BLUE_OR_GREEN }], 'Checked the palette. Did the old one look better?')
+  expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+  expect(boardOf(world)).not.toContain('old one')
+})
+
+test('a step of a Task list waits on the person with the question of the app’s question box (#2506)', async ($, on) => {
+  const world = { ...worldOf(['desktop']), hasTasks: true }
+  const clock = engineBeneath(on, world)
+  boxTool(on)
+  await begin($, 'desktop')
+  await $.turn.start({ text: 'Check the palette', turnId: 't1' })
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Read the palette', description: '' })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'in_progress' })
+  await fillBox($, { ask: 'Which color comes first?', actions: BLUE_OR_GREEN })
+  await $.turn.complete({ answer: 'Read it.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual(['- [?] Read the palette — Which color comes first?'])
+})
+
+test('a Code tab session that looked like a run until its turn was over shows the question of its question box at the next poll (#2506)', async ($, on) => {
+  const world = worldOf([])
+  const clock = engineBeneath(on, world)
+  boxTool(on)
+  await begin($, null)
+  await workTurn($, 't1', [{ ask: 'Which color comes first?', actions: BLUE_OR_GREEN }], 'Checked the palette.')
+  await clock.advance(10)
+  expect(boardOf(world)).toBe('')
+  world.surfaces = ['desktop']
+  await clock.advance(2100)
+  expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+})
+
+test('the last call that fills the question box counts, and its question goes once the person has answered (#2506)', async ($, on) => {
+  const world = worldOf(['desktop'])
+  const clock = engineBeneath(on, world)
+  boxTool(on)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  await begin($, 'desktop')
+  await workTurn($, 't1', [{ ask: 'Should I mix it?' }, { ask: 'Which color comes first?', actions: BLUE_OR_GREEN }], 'Checked the palette.')
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+  await clock.advance(1000)
+  await $.prompt.submit({ text: 'Blue', origin: { kind: 'sdk' }, turnId: 't2', wait: false } as never)
+  await workTurn($, 't2', [{}], 'Mixed the blue one.')
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual([])
+})
+
+test('a question of the question box stays when the summary of an earlier turn, or of its own, comes late (#2506)', async ($, on) => {
+  const world = worldOf(['desktop'])
+  const clock = engineBeneath(on, world)
+  boxTool(on)
+  await begin($, 'desktop')
+  const first = heldSummary(world, 'TITLE: Palette\nCONTEXT: -\nDONE: Listed the palette\nNEXT: Pick a base\nASK: Is the list complete?')
+  await workTurn($, 't1', [], 'Listed the palette.')
+  await clock.advance(10)
+  await first.reached
+  const second = heldSummary(world, 'TITLE: Palette\nCONTEXT: -\nDONE: Checked the palette\nNEXT: -\nASK: Should I wait?')
+  await workTurn($, 't2', [{ ask: 'Which color comes first?', actions: BLUE_OR_GREEN }], 'Checked the palette.')
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+  await second.reached
+  for (const late of [first, second]) {
+    late.release()
+    await clock.advance(10)
+    expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+  }
+  expect(boardOf(world)).toContain('- [x] Listed the palette')
+  expect(boardOf(world)).toContain('- [x] Checked the palette')
+})
+
+test('a follow-up question in the question box stays when the turn ends without a reply (#2506)', async ($, on) => {
+  const world = worldOf(['desktop'])
+  const clock = engineBeneath(on, world)
+  boxTool(on)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  await begin($, 'desktop')
+  await workTurn($, 't1', [{ ask: 'Should I mix it?' }], 'Checked the palette.')
+  await clock.advance(1000)
+  await $.prompt.submit({ text: 'Yes', origin: { kind: 'sdk' }, turnId: 't2', wait: false } as never)
+  await workTurn($, 't2', [{ ask: 'Which color comes first?', actions: BLUE_OR_GREEN }], '')
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual(asked('Which color comes first?'))
+  expect(boardOf(world)).not.toContain('replied=')
+})
+
+test('a question box that the app refused leaves the question that the reply ends on (#2506, guard)', async ($, on) => {
+  const world = await afterBoxes($, on, [{ ask: 'Which color comes first?' }], 'Checked the palette. Blue or green?', { result: { result: 'No such box.', isError: true } })
+  expect(asksOf(world)).toEqual(asked('Blue or green?'))
+})
+
+test('a question box of a turn that was broken off asks nothing (#2506, guard)', async ($, on) => {
+  const world = await afterBoxes($, on, [{ ask: 'Which color comes first?' }], '', { isAborted: true })
+  expect(boardOf(world)).not.toContain('Which color')
+})
+
+test('a question box without a question, or with a broken one, leaves the reply’s question, also after one that had a question (#2506, guard)', async ($, on) => {
+  const world = await afterBoxes($, on, [{ ask: 'Which color comes first?' }, { ask: 7, actions: 'x' }, { ask: '  ', actions: [null, { label: 3 }] }, {}], 'Checked the palette. Blue or green?')
+  expect(asksOf(world)).toEqual(asked('Blue or green?'))
+  expect(boardOf(world) + JSON.stringify(world.store)).not.toContain('SYNTHETIC-RECAP')
+})
+
+test('a question box that a subagent fills asks nothing of the session (#2506, guard)', async ($, on) => {
+  const world = await afterBoxes($, on, [{ ask: 'Which color comes first?', agentId: 'a1' }], 'Checked the palette. Blue or green?')
+  expect(asksOf(world)).toEqual(asked('Blue or green?'))
+})
+
+test('a question box of a turn that was stopped, which ends in the next turn, asks nothing there (#2506, guard)', async ($, on) => {
+  const world = worldOf(['desktop'])
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false } }) as never)
+  let finish = (): void => undefined
+  const shown = new Promise<void>(resolve => { finish = resolve })
+  on('tool.call', { tool: CODE_TAB_BOX }, async () => {
+    await shown
+    return { result: 'The box shows your question.' } as never
+  })
+  await begin($, 'desktop')
+  await $.turn.start({ text: 'Check the palette', turnId: 't1' })
+  const late = fillBox($, { ask: 'Which color comes first?' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't1', reason: 'aborted' } as never)
+  await $.turn.start({ text: 'Mix it', turnId: 't2' })
+  await $.tool.call({ tool: 'Bash', command: 'ls palette' } as never)
+  finish()
+  await late
+  await $.turn.complete({ answer: 'Mixed. Blue or green?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await clock.advance(10)
+  expect(asksOf(world)).toEqual(asked('Blue or green?'))
+})
