@@ -254,7 +254,7 @@ test('a stuck card of a session the board cannot write to now offers Copy and no
 const messageStore = (target = connection) => {
   let store = { messages: [] }, at = now
   const step = change => { store = change(store, ++at); return store.messages }
-  const receipt = (id, status, nonce) => (state, time) => messageReceipt(state, target, { id, nonce, status, ...(status === 'acknowledged' ? { reply: `ACK ${nonce}` } : {}) }, time)
+  const receipt = (id, status, nonce, error) => (state, time) => messageReceipt(state, target, { id, nonce, status, ...(status === 'acknowledged' ? { reply: `ACK ${nonce}` } : {}), ...(error === undefined ? {} : { error }) }, time)
   const claim = nonce => step((state, time) => claimMessages(state, target, time, nonce).state)
   const send = (id, text, answers) => step((state, time) => queueMessage(state, { id, target: target.id, turn: target.turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', target, time).state)
   return {
@@ -263,6 +263,8 @@ const messageStore = (target = connection) => {
     // What the board answers a press with once it has stored its message.
     answer: ({ id, text }) => ({ ok: true, note: EN.statusQueued(EN.statusWhenNow), receipt: send(id, text).at(-1) }),
     take: (id, text) => { send(id, text); claim('abcdef'); step(receipt(id, 'accepted', 'abcdef')); return step(receipt(id, 'acknowledged', 'abcdef')) },
+    // Claude took it, and its turn ended without the board's ACK.
+    leave: (id, text) => { send(id, text); claim('abcdef'); step(receipt(id, 'accepted', 'abcdef')); return step(receipt(id, 'uncertain', 'abcdef', 'ACK_MISSING')) },
     refuse: (id, text, answers) => { send(id, text, answers); claim('fedcba'); return step(receipt(id, 'rejected', 'fedcba')) },
   }
 }
@@ -473,44 +475,38 @@ test('Send again under a refused message goes by the line as the card draws it n
   }
 })
 
-test('Send again of a refused answer goes by the question card as it is drawn now (#2501)', async () => {
-  const steps = '- [?] Port 3000 or 8080?', title = 'Synthetic ports', store = messageStore()
-  const page = await pageDom(servePage(EN, 'synthetic'), taskModel(steps), answering({ ok: true }))
-  labelled(page, page.cards()[0], '8080')[0].click()
-  labelled(page, page.cards()[0], '↑')[0].click()
-  await page.flush()
-  const [{ body: { id } }] = page.requests
-  // The session refuses it, and the task gets another name while it still asks.
-  await page.redraw(taskModel(steps, { title, messages: store.refuse(id, '8080') }))
-  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
-  await page.flush()
-  const { body } = page.requests.at(-1)
-  assert.deepEqual([page.requests.length, body.text, body.asked], [2, '8080', 'Port 3000 or 8080?'])
-  assert.deepEqual(page.requests.map(one => onBoard(one.body, steps, { title }).type), ['refuse', 'message'])
-})
-
 test('Send again under a refused message goes to the connection the card has now (#2501)', async () => {
   // The session registered again, under another id.
-  const again = { ...connection, id: 'c3' }, store = messageStore()
-  const page = await openStuck(taskModel(STUCK)), id = await sendWords(page, page.cards()[0], 'Use the mirror')
-  await page.redraw(taskModel(STUCK, { messages: store.refuse(id, 'Use the mirror'), connections: [again] }))
-  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
-  await page.flush()
-  assert.deepEqual(page.requests.map(one => one.body.connection), ['c1', 'c3'])
-  assert.deepEqual(page.requests.map(one => onBoard(one.body, STUCK, { connections: [again] }).type), ['refuse', 'message'])
+  const again = { ...connection, id: 'c3' }, question = '- [?] Port 3000 or 8080?'
+  for (const steps of [STUCK, question]) {
+    const store = messageStore(), page = await openStuck(taskModel(steps)), card = () => page.cards()[0]
+    if (steps === STUCK) await sendWords(page, card(), '8080')
+    else { labelled(page, card(), '8080')[0].click(); labelled(page, card(), '↑')[0].click(); await page.flush() }
+    await page.redraw(taskModel(steps, { messages: store.refuse(page.requests[0].body.id, '8080'), connections: [again] }))
+    labelled(page, card(), EN.serveRetry)[0].click()
+    await page.flush()
+    assert.deepEqual(page.requests.map(one => [one.body.text, one.body.connection]), [['8080', 'c1'], ['8080', 'c3']], steps)
+    assert.deepEqual(page.requests.map(one => onBoard(one.body, steps, { connections: [again] }).type), ['refuse', 'message'], steps)
+  }
 })
 
-test('Send again goes by the first press until the message has a receipt that says it failed (#2501, guard)', async () => {
-  const moved = `- [x] Find the tool\n${STUCK}`, press = async (page, messages) => {
+test('Send again goes by the first press unless the session refused the message (#2501, guard)', async () => {
+  const moved = `- [x] Find the tool\n${STUCK}`
+  const press = async (page, messages) => {
     await page.redraw(taskModel(moved, { messages }))
+    const before = page.requests.length
     labelled(page, page.cards()[0], EN.serveRetry)[0].click()
     await page.flush()
+    assert.equal(page.requests.length, before + 1)
     assert.equal(onBoard(page.requests.at(-1).body, moved).type, 'refuse')
   }
   // The board refused the words, so the message has no receipt.
   const refused = await openStuck(taskModel(STUCK), { ok: false, note: 'Synthetic refusal' })
   await sendWords(refused, refused.cards()[0], 'Use the mirror')
   await press(refused, [])
+  // Claude took them, and its turn ended without an ACK.
+  const left = await openStuck(taskModel(STUCK))
+  await press(left, messageStore().leave(await sendWords(left, left.cards()[0], 'Use the mirror'), 'Use the mirror'))
   // No answer in two seconds, so the page tried twice. One try went in and was answered; the refusal of the other comes later.
   const store = messageStore(), tries = [later(), later(), later()]
   const page = await pageDom(servePage(EN, 'synthetic'), taskModel(STUCK), () => tries[page.requests.length - 1].held)
@@ -523,20 +519,25 @@ test('Send again goes by the first press until the message has a receipt that sa
   tries[0].answer({ ok: false, note: 'Synthetic refusal' })
   await page.flush()
   await press(page, messages)
-  assert.equal(page.requests.length, 3)
 })
 
-test('Send again does not send old words to a question that asks for something else by now (#2501, guard)', async () => {
+test('Send again does not send old words to another question or to another task of the session (#2501, guard)', async () => {
   const choices = (...names) => `- [?] Should I proceed?\n<!-- options=${JSON.stringify(names)} -->`
-  for (const [first, now] of [[choices('Postgres', 'SQLite'), choices('MySQL', 'SQLite')], [choices(), '- [?] Should I proceed?\n<!-- native=claude options=["Wait","Cancel"] -->']]) {
-    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(first), answering({ ok: true })), card = () => page.cards()[0]
+  const cases = [
+    [choices('Postgres', 'SQLite'), choices('MySQL', 'SQLite')],
+    [choices(), '- [?] Should I proceed?\n<!-- native=claude options=["Wait","Cancel"] -->'],
+    ['- [?] Should I proceed?', '- [?] Should I proceed?', 'Deploy to staging', 'Deploy to production'],
+    [STUCK, STUCK, 'Deploy to staging', 'Deploy to production'],
+  ]
+  for (const [first, now, title, other = title] of cases) {
+    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(first, { title }), answering({ ok: true })), card = () => page.cards()[0]
     const own = labelled(page, card(), EN.pgWriteOwn)[0]
     if (own) own.click()
     const id = await sendWords(page, card(), 'The first one')
-    await page.redraw(taskModel(now, { messages: store.refuse(id, 'The first one') }))
+    await page.redraw(taskModel(now, { title: other, messages: store.refuse(id, 'The first one') }))
     labelled(page, card(), EN.serveRetry)[0].click()
     await page.flush()
-    assert.deepEqual(page.requests.map(one => [one.body.text, onBoard(one.body, now).type]), Array(2).fill(['The first one', 'refuse']), now)
+    assert.deepEqual(page.requests.map(one => [one.body.text, onBoard(one.body, now, { title: other }).type]), Array(2).fill(['The first one', 'refuse']), `${now} ${other}`)
   }
 })
 
