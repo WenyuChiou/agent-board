@@ -3025,14 +3025,14 @@ const PAGE_SCRIPT = String.raw`
     var node = button(w('serveRetry'), function () { if (last()) last().again(id); else node.hidden = true; });
     return node;
   }
-  // What a message that is sent again goes by. Its task may have taken another step since, and the board refuses a press on a line
-  // it no longer has (#2501). Once the message's own receipt says that the session refused it, it goes by the card as it is drawn
-  // now, if that is the same question or a task of the same name. In every other case it goes by the first press: the words may
-  // have arrived, or were meant for something else.
+  // What a message that is sent again goes by. Words typed for a task may be refused and the task take another step since, and the
+  // board refuses a press on a line it no longer has (#2501). So once their own receipt says that they were refused, they go by the
+  // task's card as it is drawn now, if it has the same name and asks nothing. In every other case they go by the first press: the
+  // words may have arrived, or were meant for something else.
   function sendWay(key, first, failedId, row) {
-    var now = failedId && isReceiptShown(key, failedId) && pg.sources[key];
-    if (!now || now.receipt.status !== 'rejected' || now.receipt.hasAccepted || now.send !== first.send) return first;
-    return now.fp === first.fp || row && now.title === row.title && now.project === row.project ? now : first;
+    var now = row && !row.isAsking && failedId && isReceiptShown(key, failedId) && pg.sources[key];
+    return now && !now.isAsking && now.receipt.status === 'rejected' && !now.receipt.hasAccepted && now.send === first.send
+      && now.title === row.title && now.project === row.project ? now : first;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
@@ -4254,9 +4254,8 @@ const PAGE_SCRIPT = String.raw`
   function pressAnswer(ask, key, answer, node) {
     var mode = ask.send;
     if (mode !== 'connected' && mode !== 'mailbox' && mode !== 'send') { copy(answer, key, function () { setMode(key, 'copied', answer); }); return; }
-    var run = function (failedId) {
-      var way = sendWay(key, ask, failedId);
-      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, way.delivery, ask.session, ask.text, way.fp, node || el('button'), way.line, true, run) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node, undefined, undefined, run);
+    var run = function () {
+      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line, true, run) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node, undefined, undefined, run);
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     return run();

@@ -477,17 +477,13 @@ test('Send again under a refused message goes by the line as the card draws it n
 
 test('Send again under a refused message goes to the connection the card has now (#2501)', async () => {
   // The session registered again, under another id.
-  const again = { ...connection, id: 'c3' }, question = '- [?] Port 3000 or 8080?'
-  for (const steps of [STUCK, question]) {
-    const store = messageStore(), page = await openStuck(taskModel(steps)), card = () => page.cards()[0]
-    if (steps === STUCK) await sendWords(page, card(), '8080')
-    else { labelled(page, card(), '8080')[0].click(); labelled(page, card(), '↑')[0].click(); await page.flush() }
-    await page.redraw(taskModel(steps, { messages: store.refuse(page.requests[0].body.id, '8080'), connections: [again] }))
-    labelled(page, card(), EN.serveRetry)[0].click()
-    await page.flush()
-    assert.deepEqual(page.requests.map(one => [one.body.text, one.body.connection]), [['8080', 'c1'], ['8080', 'c3']], steps)
-    assert.deepEqual(page.requests.map(one => onBoard(one.body, steps, { connections: [again] }).type), ['refuse', 'message'], steps)
-  }
+  const again = { ...connection, id: 'c3' }, store = messageStore(), page = await openStuck(taskModel(STUCK))
+  const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+  await page.redraw(taskModel(STUCK, { messages: store.refuse(id, 'Use the mirror'), connections: [again] }))
+  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+  await page.flush()
+  assert.deepEqual(page.requests.map(one => [one.body.text, one.body.connection]), [['Use the mirror', 'c1'], ['Use the mirror', 'c3']])
+  assert.deepEqual(page.requests.map(one => onBoard(one.body, STUCK, { connections: [again] }).type), ['refuse', 'message'])
 })
 
 test('Send again goes by the first press unless the session refused the message (#2501, guard)', async () => {
@@ -521,24 +517,34 @@ test('Send again goes by the first press unless the session refused the message 
   await press(page, messages)
 })
 
-test('Send again does not send old words to another question or to another task of the session (#2501, guard)', async () => {
-  const choices = (...names) => `- [?] Should I proceed?\n<!-- options=${JSON.stringify(names)} -->`
+test('Send again of an answer to a question goes by the first press, whatever the question is by now (#2501, guard)', async () => {
+  const asks = '- [?] Should I proceed?', native = `${asks}\n<!-- native=claude options=["Wait","Cancel"] -->`, again = { ...connection, id: 'c3' }
   const cases = [
-    [choices('Postgres', 'SQLite'), choices('MySQL', 'SQLite')],
-    [choices(), '- [?] Should I proceed?\n<!-- native=claude options=["Wait","Cancel"] -->'],
-    ['- [?] Should I proceed?', '- [?] Should I proceed?', 'Deploy to staging', 'Deploy to production'],
-    [STUCK, STUCK, 'Deploy to staging', 'Deploy to production'],
+    [asks, 'Deploy to production', [connection]], [asks, undefined, [again]], [native, undefined, [again]],
+    [`${asks}\n<!-- options=["Wait","Cancel"] -->`, undefined, [connection]],
   ]
-  for (const [first, now, title, other = title] of cases) {
-    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(first, { title }), answering({ ok: true })), card = () => page.cards()[0]
-    const own = labelled(page, card(), EN.pgWriteOwn)[0]
-    if (own) own.click()
-    const id = await sendWords(page, card(), 'The first one')
-    await page.redraw(taskModel(now, { title: other, messages: store.refuse(id, 'The first one') }))
+  for (const [now, title, connections] of cases) for (const isPicked of [true, false]) {
+    const store = messageStore(), page = await pageDom(servePage(EN, 'synthetic'), taskModel(asks), answering({ ok: true })), card = () => page.cards()[0]
+    if (isPicked) { labelled(page, card(), EN.yesAnswer)[0].click(); labelled(page, card(), '↑')[0].click(); await page.flush() }
+    else { labelled(page, card(), EN.pgWriteOwn)[0].click(); await sendWords(page, card(), 'Only the first one') }
+    const { id, text } = page.requests[0].body
+    await page.redraw(taskModel(now, { title, connections, messages: store.refuse(id, text) }))
     labelled(page, card(), EN.serveRetry)[0].click()
     await page.flush()
-    assert.deepEqual(page.requests.map(one => [one.body.text, onBoard(one.body, now, { title: other }).type]), Array(2).fill(['The first one', 'refuse']), `${now} ${other}`)
+    const [first, second, ...more] = page.requests.map(one => one.body)
+    assert.deepEqual(more, [])
+    assert.deepEqual([second.text, second.fp, second.connection, second.asked], [text, first.fp, first.connection, first.asked])
+    assert.equal(onBoard(second, now, { title, connections }).type, 'refuse', `${now} ${title} ${isPicked}`)
   }
+})
+
+test('Send again does not send old words to another task of the session (#2501, guard)', async () => {
+  const store = messageStore(), page = await openStuck(taskModel(STUCK, { title: 'Deploy to staging' })), title = 'Deploy to production'
+  const id = await sendWords(page, page.cards()[0], 'Use the mirror')
+  await page.redraw(taskModel(STUCK, { title, messages: store.refuse(id, 'Use the mirror') }))
+  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+  await page.flush()
+  assert.deepEqual(page.requests.map(one => [one.body.text, onBoard(one.body, STUCK, { title }).type]), Array(2).fill(['Use the mirror', 'refuse']))
 })
 
 test('Send again never turns a message into a reply that the board runs, nor the other way round (#2501, guard)', async () => {
