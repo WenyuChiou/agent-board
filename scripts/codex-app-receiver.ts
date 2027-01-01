@@ -209,7 +209,9 @@ export const startCodexAppReceiver = ({
           // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
-          if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
+          // Codex ended with a failure and its output is closed: its turn is over, so the board lets the next answer go (#2501).
+          // With no exit code, or with its output still open, something of it may still run, and that answer waits.
+          if (result.exitCode !== 0) throw new Error(result.exitCode !== null && result.isOutputOpen === false ? 'TURN_NOT_COMPLETED' : 'EXIT_FAILED')
           const parsed = parseRunOutput(result, message.nonce ?? '')
           if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
           return parsed.receiptReply

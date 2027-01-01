@@ -380,6 +380,8 @@ export type ServeRow = {
   pr: string
   prNumber?: number
   steps: ServeStep[]
+  // Changes with any step of the task, also with one that the card folds away: what Send again knows a task by (#2501).
+  mark?: string
   next: string | null
   // The words of the Done button for `next`, clipped; `next` itself is what a press must send back.
   nextLabel?: string
@@ -915,6 +917,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         pr: row.pr,
         ...(row.prNumber === undefined ? {} : { prNumber: row.prNumber }),
         steps: row.steps.map(step => ({ text: step.text, note: step.note, status: step.status, isCurrent: step.isCurrent, ...lined(step.note ? `${step.text} — ${step.note}` : step.text), ...(step.line === null ? {} : { fileLine: step.line }) })),
+        ...(isLan || connection === undefined || row.written === undefined ? {} : { mark: sha256(row.written).slice(0, 16) }),
         next: row.next?.step ?? null,
         ...(nextLabel === undefined ? {} : { nextLabel }),
         ...(row.next === null ? {} : { nextFileLine: row.next.line }),
@@ -3027,12 +3030,13 @@ const PAGE_SCRIPT = String.raw`
   }
   // What a message that is sent again goes by. Words typed for a task may be refused and the task take another step since, and the
   // board refuses a press on a line it no longer has (#2501). So once their own receipt says that they were refused, they go by the
-  // task's card as it is drawn now, if it has the same name and asks nothing. In every other case they go by the first press: the
-  // words may have arrived, or were meant for something else.
+  // task's card as it is drawn now, if it has the same name and asks nothing. So do words whose background run of Codex ended with a
+  // failure, which changes the task's state, if its steps are the same to the letter: a session can begin other work under an old
+  // name. In every other case they go by the first press: the words may have arrived, or were meant for something else.
   function sendWay(key, first, failedId, row) {
     var now = row && !row.isAsking && failedId && isReceiptShown(key, failedId) && pg.sources[key];
-    return now && !now.isAsking && now.receipt.status === 'rejected' && !now.receipt.hasAccepted && now.send === first.send
-      && now.title === row.title && now.project === row.project ? now : first;
+    return now && !now.isAsking && (now.receipt.status === 'rejected' || now.receipt.error === 'TURN_NOT_COMPLETED' && !!row.mark && now.mark === row.mark)
+      && !now.receipt.hasAccepted && now.send === first.send && now.title === row.title && now.project === row.project ? now : first;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {

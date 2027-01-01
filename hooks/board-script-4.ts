@@ -1868,7 +1868,7 @@ export const LINES = [
 "          if (result.timedOut)",
 "            throw new Error(\"EXIT_TIMEOUT\");",
 "          if (result.exitCode !== 0)",
-"            throw new Error(\"EXIT_FAILED\");",
+"            throw new Error(result.exitCode !== null && result.isOutputOpen === false ? \"TURN_NOT_COMPLETED\" : \"EXIT_FAILED\");",
 "          const parsed = parseRunOutput(result, message.nonce ?? \"\");",
 "          if (!message.nonce || parsed.receiptReply === null)",
 "            throw new Error(\"ACK_REQUIRED\");",
