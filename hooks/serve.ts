@@ -3022,8 +3022,15 @@ const PAGE_SCRIPT = String.raw`
       return sent && sent.id === id && !(task && task.isAsking && task.question !== sent.asked) ? sent : null;
     }
     if (!last()) return null;
-    var node = button(w('serveRetry'), function () { if (last()) last().again(); else node.hidden = true; });
+    var node = button(w('serveRetry'), function () { if (last()) last().again(true); else node.hidden = true; });
     return node;
+  }
+  // What a message goes by: the card as it was drawn at the first press, or, when it is sent again, as it is drawn now. The task may
+  // have gone on since, and the board refuses a press on a line it no longer has (#2501). A message that may have arrived keeps its
+  // id, so the board stores it once. A reply that the board runs itself has no such id, and goes by its first press alone.
+  function sendWay(key, first, isAgain) {
+    var now = isAgain && first.send !== 'send' && pg.sources[key];
+    return now && now.send === first.send ? now : first;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
@@ -3115,9 +3122,10 @@ const PAGE_SCRIPT = String.raw`
         var size = replyText(text).length;
         if (size > MAX_REPLY) { say(w('replyTooLong', size, MAX_REPLY), 'alert', key); return; }
         // The same text goes again through the same path; the box keeps it until it was sent.
-        var run = function () {
+        var run = function (isAgain) {
           var pressedAt = ++typedCount;
-          var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line, false, run) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go, undefined, undefined, run);
+          var way = sendWay(key, { send: mode, delivery: delivery, fp: fp, line: line }, isAgain);
+          var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, way.delivery, session, asked, way.fp, go, way.line, false, run) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go, undefined, undefined, run);
           return sent.then(function (ok) {
             if (ok) {
               var heldAt = draftNow(draftKey);
@@ -4244,8 +4252,9 @@ const PAGE_SCRIPT = String.raw`
   function pressAnswer(ask, key, answer, node) {
     var mode = ask.send;
     if (mode !== 'connected' && mode !== 'mailbox' && mode !== 'send') { copy(answer, key, function () { setMode(key, 'copied', answer); }); return; }
-    var run = function () {
-      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line, true, run) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node, undefined, undefined, run);
+    var run = function (isAgain) {
+      var way = sendWay(key, ask, isAgain);
+      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, way.delivery, ask.session, ask.text, way.fp, node || el('button'), way.line, true, run) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node, undefined, undefined, run);
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     return run();
