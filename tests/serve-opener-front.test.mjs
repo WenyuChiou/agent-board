@@ -126,6 +126,7 @@ const pageOn = async (address, id) => {
     return { status: res.status, etag: res.headers.get('etag'), body }
   }
   // Like the real page, it asks again after each answer, and keeps the marks it was handed.
+  // It measures with performance.now(): a test that runs beside it moves Date.now.
   const hold = async isVisible => {
     const first = await ask(isVisible)
     assert.equal(first.status, 200, 'the page has the board')
@@ -138,7 +139,7 @@ const pageOn = async (address, id) => {
     const loop = (async () => {
       while (!isStopped) {
         abort = new AbortController()
-        sentAt = Date.now()
+        sentAt = performance.now()
         isWaiting = true
         try {
           const res = await fetch(new URL('/api/board', origin), { headers: { ...headers(isVisible), 'if-none-match': etag, 'x-board-wait': '1' }, signal: abort.signal })
@@ -155,7 +156,7 @@ const pageOn = async (address, id) => {
       }
     })()
     // Ready once a request has waited on the board a moment: a run made now finds the page asking.
-    for (let tries = 0; tries < 200 && !(isWaiting && Date.now() - sentAt >= 300); tries++) await pause(25)
+    for (let tries = 0; tries < 200 && !(isWaiting && performance.now() - sentAt >= 300); tries++) await pause(25)
     assert.ok(isWaiting, 'the page waits on the board')
     return { fronts, stop: async () => { isStopped = true; abort?.abort(); await loop } }
   }
@@ -475,7 +476,7 @@ test('a run brings forward its own board\'s window, not another board\'s', async
   }
 })
 
-test('a second run during a launch starts no second window', async () => {
+test('a second run during a launch starts no second window', async t => {
   // In the board: while a launch is under way, the command's request starts no second launcher.
   const root = mkdtempSync(join(tmpdir(), 'board-launch-under-way-'))
   const progress = join(root, 'progress.md')
@@ -496,7 +497,7 @@ test('a second run during a launch starts no second window', async () => {
         view: () => buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
         pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
         paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0,
-        openRedeemMs: 20, openingMs: 150,
+        openRedeemMs: 20, openingMs: 60_000,
         // The browser stand-in: each launcher's result is the next the test gives, and the window
         // never loads its link.
         open: url => { opened.push(url); return new Promise(done => answers.push(done)) },
@@ -527,8 +528,15 @@ test('a second run during a launch starts no second window', async () => {
     const after = await call('/api/open', ask)
     assert.equal(after.body.isOpen, true)
     assert.equal(opened.length, 1, 'no second launcher while the first window may still load')
-    // Once the opening time has passed with no window, a new request launches again.
-    await pause(300)
+    // The test moves the board's clock. With a short opening time, a computer that stood still for a moment let the launch end
+    // before the request above (#2718). At 45 s, past the board's own 30 s, the time given here still holds.
+    const clockNow = Date.now
+    let ahead = 45_000
+    const clock = t.mock.method(Date, 'now', () => clockNow() + ahead)
+    assert.equal((await call('/api/open', ask)).body.isOpen, true)
+    assert.equal(opened.length, 1, 'no second launcher before the opening time is over')
+    // Once it has passed with no window, a new request launches again.
+    ahead = 60_001
     const later = call('/api/open', ask)
     for (let tries = 0; opened.length === 1 && tries < 100; tries++) await pause(20)
     assert.equal(opened.length, 2, 'a launch that brought no window in its opening time no longer stops one')
@@ -540,6 +548,7 @@ test('a second run during a launch starts no second window', async () => {
     assert.equal(opened.length, 3, 'a launcher that said no is no launch under way')
     answers[2]('started')
     await retry
+    clock.mock.restore()
   } finally {
     if (call !== null) {
       await call('/api/close', {}).catch(() => undefined)
