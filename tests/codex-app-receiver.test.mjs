@@ -798,6 +798,17 @@ const fakeChild = (pid, onKill = () => undefined) => Object.assign(new EventEmit
   kill: onKill,
 })
 
+test('a run that fails just before its time limit still counts as one that ran out of time, unless its output may take longer to close (#2501, guard)', async () => {
+  const run = async options => {
+    const child = fakeChild(undefined)
+    setImmediate(() => child.emit('exit', 1))
+    const result = await runBackgroundProcess({ command: EXE, isShell: false, args: [] }, { maxWaitMs: 100, killWaitMs: 50, spawnProcess: () => child, ...options })
+    return { timedOut: result.timedOut, exitCode: result.exitCode, isOutputOpen: result.isOutputOpen }
+  }
+  assert.deepEqual(await run({}), { timedOut: true, exitCode: null, isOutputOpen: false })
+  assert.deepEqual(await run({ failedOutputMs: 300 }), { timedOut: false, exitCode: 1, isOutputOpen: true })
+})
+
 test('a background run that errors after it started stays started and uncertain, never refused as SPAWN_FAILED (#1773)', async () => {
   const syntheticProgram = { command: EXE, isShell: false, args: ['exec', 'resume', THREAD, '-'] }
 

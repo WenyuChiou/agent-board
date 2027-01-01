@@ -248,16 +248,16 @@ export const runBackgroundProcess = (
     }
     child.on('close', settle)
     // A child started by the agent (e.g. an MCP server) can hold stdio open after the agent exits.
-    // `failedOutputMs` gives the output of a run that failed longer to close. That run is over, so its time limit ends here: by
-    // then its process number may be another program's.
     child.on('exit', code => {
       if (isDone) return
-      const isFailed = !isTimedOut && code !== null && code !== 0
-      if (isFailed && timer !== undefined) clearTimeout(timer)
+      // With `failedOutputMs` the output of a run that failed has longer to close. The time limit of such a run ends here: its
+      // program is gone, and the process number may be another program's by then.
+      const wait = isTimedOut || code === null || code === 0 ? undefined : options.failedOutputMs
+      if (wait !== undefined && timer !== undefined) clearTimeout(timer)
       outputTimer = setTimeout(() => {
         isOutputOpen = true
         settle(code)
-      }, isFailed ? options.failedOutputMs ?? OUTPUT_WAIT : OUTPUT_WAIT)
+      }, wait ?? OUTPUT_WAIT)
     })
     child.stdin?.on('error', () => undefined)
     child.stdin?.end(options.stdin ?? '')
