@@ -315,10 +315,10 @@ test('codex-cli-resume: a run that may have reached the model without an ACK is 
   for (const [result, code] of [
     [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
     [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n', stdoutHead: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'TURN_NOT_COMPLETED'],
     [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
     [{ ...writerHeld, isOutputOpen: true }, 'EXIT_FAILED'],
-    [{ ...writerHeld, isStderrCut: true }, 'EXIT_FAILED'],
+    [{ ...writerHeld, isStderrCut: true }, 'TURN_NOT_COMPLETED'],
   ]) {
     const r = receiver({ results: [result] })
     const one = await attachedOne(r)

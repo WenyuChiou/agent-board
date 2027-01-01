@@ -23,8 +23,9 @@ registerHooks({
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
-const { SURFACE_IDS, isRoute, routeLine, sendDecision } = await import('../hooks/messaging.ts')
+const { SURFACE_IDS, claimMessages, isRoute, messageReceipt, queueMessage, routeLine, sendDecision } = await import('../hooks/messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+const { messageStatus } = await import('../hooks/message-status.ts')
 const { routeText } = await import('../hooks/serve.ts')
 const { checkLiveResumeRecord, disallowedPermissionFlag, runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { CODEX_APP_ORIGINATOR, isWriterHeld, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
@@ -98,7 +99,7 @@ const receiver = (over = {}) => {
     ...(over.surface === undefined ? {} : { surface: over.surface }),
     isTaken: over.isTaken ?? (() => false),
     now: () => clock,
-    run: async (program, options) => { runs.push({ program, options }); return results[Math.min(runs.length - 1, results.length - 1)] },
+    run: async (program, options) => { runs.push({ program, options }); return over.run === undefined ? results[Math.min(runs.length - 1, results.length - 1)] : await over.run(program, options) },
     giveBackWaitMs: 0, onError: over.onError, ...(over.codexHome === undefined ? {} : { codexHome: over.codexHome }),
     env: { PATH: 'synthetic', AGENT_BOARD_TOKEN_SYNTHETIC: 'x', CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_APP_ORIGINATOR, ...codexHomes('synthetic-home') },
   })
@@ -444,7 +445,7 @@ test('a store that stays busy is asked for a give-back five times at most, and a
 test('a run that may have reached the model and gives no ACK is uncertain, never given back or tried again', async () => {
   for (const [result, code] of [
     [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
-    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'EXIT_FAILED'],
+    [{ ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }, 'TURN_NOT_COMPLETED'],
     [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
   ]) {
     const { app, client } = receiver({ results: [result] })
@@ -453,6 +454,44 @@ test('a run that may have reached the model and gives no ACK is uncertain, never
     await assert.rejects(deliverWith(client.attached.get(THREAD), cb), new RegExp(code))
     assert.deepEqual(cb.said, ['starting', 'begin'], code)
     app.kill()
+  }
+})
+
+// What the board keeps of a run that ended with this result, as its receipt says it, and whether the next answer may go.
+const afterRun = async (surface, result) => {
+  const { app, client } = receiver({ results: [result], surface, ...(typeof result === 'function' ? { run: result } : {}) })
+  await app.tick()
+  const error = await deliverWith(client.attached.get(THREAD), callbacks()).then(() => '', problem => problem.message)
+  app.kill()
+  const now = Date.now()
+  const binding = { id: 'c-app', agent: 'codex', session: THREAD, surface, turn: 'session', scope: 'session', expires: now + 60_000 }
+  const words = (id, text) => ({ id, target: binding.id, turn: binding.turn, text })
+  const queued = queueMessage({ messages: [], mailboxes: [] }, words('first', 'Blue.'), 'board', binding, now).state
+  const claimed = claimMessages(queued, binding, now, NONCE).state
+  const ended = messageReceipt(claimed, binding, { id: 'first', nonce: claimed.messages[0].nonce, status: 'uncertain', reply: '', error }, now)
+  let next = ''
+  try { next = claimMessages(queueMessage(ended, words('second', 'Green.'), 'board', binding, now).state, binding, now, 'CD34EF').messages[0]?.id ?? 'kept back' } catch (problem) { next = problem.message }
+  return { error, next, line: messageStatus(ended.messages[0], now, EN)?.line }
+}
+
+test('a background run that ended with a failure holds back no later answer, and its own line says the turn stopped (#2501)', async () => {
+  for (const surface of [SURFACE_IDS.codexApp, SURFACE_IDS.codexCli]) {
+    const failed = { ...answered, exitCode: 1, stdout: '', stdoutHead: '', stderr: 'Error: model request failed' }
+    assert.deepEqual(await afterRun(surface, failed), { error: 'TURN_NOT_COMPLETED', next: 'second', line: 'Unsure · its turn stopped · check its window' }, surface)
+  }
+})
+
+test('a failed background run is over once a program that Codex started lets go of its output, seconds later (#2501)', async () => {
+  // Codex starts git for its list of plugins, and that git can outlast a run that failed at once.
+  const late = { command: process.execPath, isShell: false, args: ['-e', `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3500)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref(); process.stderr.write('Error: model request failed'); process.exitCode = 1`] }
+  const ended = await afterRun(SURFACE_IDS.codexApp, (program, options) => runBackgroundProcess(late, options))
+  assert.deepEqual(ended, { error: 'TURN_NOT_COMPLETED', next: 'second', line: 'Unsure · its turn stopped · check its window' })
+})
+
+test('a run that may still go on holds the next answer back, as before: no exit code, or its output still open (#2501)', async () => {
+  for (const over of [{ exitCode: null }, { exitCode: 1, isOutputOpen: true }]) {
+    const { error, next } = await afterRun(SURFACE_IDS.codexApp, { ...answered, ...over, stdout: '', stdoutHead: '' })
+    assert.deepEqual([error, next], ['EXIT_FAILED', 'PAIR_BUSY'], JSON.stringify(over))
   }
 })
 
@@ -757,6 +796,17 @@ const fakeChild = (pid, onKill = () => undefined) => Object.assign(new EventEmit
   stderr: new EventEmitter(),
   stdin: Object.assign(new EventEmitter(), { end() {} }),
   kill: onKill,
+})
+
+test('a run that fails just before its time limit still counts as one that ran out of time, unless its output may take longer to close (#2501, guard)', async () => {
+  const run = async options => {
+    const child = fakeChild(undefined)
+    setImmediate(() => child.emit('exit', 1))
+    const result = await runBackgroundProcess({ command: EXE, isShell: false, args: [] }, { maxWaitMs: 100, killWaitMs: 50, spawnProcess: () => child, ...options })
+    return { timedOut: result.timedOut, exitCode: result.exitCode, isOutputOpen: result.isOutputOpen }
+  }
+  assert.deepEqual(await run({}), { timedOut: true, exitCode: null, isOutputOpen: false })
+  assert.deepEqual(await run({ failedOutputMs: 300 }), { timedOut: false, exitCode: 1, isOutputOpen: true })
 })
 
 test('a background run that errors after it started stays started and uncertain, never refused as SPAWN_FAILED (#1773)', async () => {

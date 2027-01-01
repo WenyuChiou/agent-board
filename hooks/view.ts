@@ -212,6 +212,8 @@ export type TaskRow = {
   steps: ViewStep[]
   // Source positions before display folding, including a next step outside the shown list.
   stepLines?: readonly number[]
+  // Every step of an agent's task as the file has it, also those the card folds away.
+  written?: string
   // Ticking is available even when an untitled task has no Confirm done action.
   stepTask?: ConfirmRef
   // One cell per step, unfolded, for the progress bar (#1085).
@@ -1566,6 +1568,7 @@ export const buildView = (
         rowState: derivedRowState,
         steps: rowSteps(shown, s, isRepliedTask),
         ...(isManual || isDoneRow ? { ...(isManual ? { stepLines: task.steps.map(step => step.line) } : {}), stepTask: { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: expectedKey() } } : {}),
+        ...(task.auto === null || task.steps.length === 0 ? {} : { written: task.steps.map(step => step.raw).join('\n') }),
         cells: rowCells(shown, isRepliedTask),
         left: task.steps.filter(step => step.status !== 'done' && step.status !== 'cancelled').map(step => step.text),
         questions: isInactive ? allUnresolved : [],

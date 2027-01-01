@@ -743,7 +743,7 @@ test('codex-cli-ended: Codex\'s own archived refusal sent nothing and is not ret
   await withWorld(async world => {
     const r = receiver(world, { results: [archivedRefusal], surface: SURFACE_IDS.codexApp, sessions: () => [{ id: THREAD, dir: world.dir }], stateOf: () => 'idle' })
     await r.app.tick()
-    await assert.rejects(deliverWith(r.client.attached.get(THREAD), callbacks()), /EXIT_FAILED/)
+    await assert.rejects(deliverWith(r.client.attached.get(THREAD), callbacks()), /TURN_NOT_COMPLETED/)
     r.app.kill()
   })
 })
@@ -1036,11 +1036,11 @@ test('codex-cli-ended: a run that may have reached the model without an ACK is u
   for (const [result, code] of [
     [{ ...answered, stdout: 'Blue it is.\n', stdoutHead: 'Blue it is.\n' }, 'ACK_REQUIRED'],
     [{ ...answered, stdout: 'ACK FFFFFF\nBlue.\n', stdoutHead: 'ACK FFFFFF\nBlue.\n' }, 'ACK_REQUIRED'],
-    [failed('Error: model request failed'), 'EXIT_FAILED'],
+    [failed('Error: model request failed'), 'TURN_NOT_COMPLETED'],
     [{ ...answered, exitCode: null, timedOut: true, stdout: '', stdoutHead: '' }, 'EXIT_TIMEOUT'],
-    [{ ...archivedRefusal, stderr: `${archivedLine(THREAD)}\nError: something else\n` }, 'EXIT_FAILED'],
+    [{ ...archivedRefusal, stderr: `${archivedLine(THREAD)}\nError: something else\n` }, 'TURN_NOT_COMPLETED'],
     [{ ...archivedRefusal, isOutputOpen: true }, 'EXIT_FAILED'],
-    [{ ...writerHeld, isStderrCut: true }, 'EXIT_FAILED'],
+    [{ ...writerHeld, isStderrCut: true }, 'TURN_NOT_COMPLETED'],
   ]) await withWorld(async world => {
     candidate(world)
     const r = receiver(world, { results: [result] })

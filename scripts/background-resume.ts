@@ -19,6 +19,8 @@ import { agentLabel } from '../hooks/strings'
 export const MAX_RESUME_WAIT = 10 * 60 * 1000
 // After a turn that took too long is killed, how long to wait for it to exit.
 export const KILL_RESUME_WAIT = 15 * 1000
+// After a turn's program has ended, how long to wait for its output to close.
+const OUTPUT_WAIT = 2000
 
 const isWindows = process.platform === 'win32'
 
@@ -174,7 +176,7 @@ export type ProcessResult = {
 
 export const runBackgroundProcess = (
   program: Program,
-  options: { cwd?: string | null; stdin?: string | null; maxWaitMs?: number; killWaitMs?: number; env?: NodeJS.ProcessEnv; spawnProcess?: typeof spawn } = {},
+  options: { cwd?: string | null; stdin?: string | null; maxWaitMs?: number; killWaitMs?: number; failedOutputMs?: number; env?: NodeJS.ProcessEnv; spawnProcess?: typeof spawn } = {},
 ): Promise<ProcessResult> =>
   new Promise(resolve => {
     const maxWaitMs = options.maxWaitMs ?? MAX_RESUME_WAIT
@@ -187,6 +189,7 @@ export const runBackgroundProcess = (
     let isStderrCut = false
     let isOutputOpen = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    let outputTimer: ReturnType<typeof setTimeout> | undefined
     let isTimedOut = false
     let isDone = false
     let isStarted = false
@@ -194,6 +197,7 @@ export const runBackgroundProcess = (
       if (isDone) return
       isDone = true
       if (timer !== undefined) clearTimeout(timer)
+      if (outputTimer !== undefined) clearTimeout(outputTimer)
       resolve({ ...partial, stdout: out, stdoutHead: head, stderr: err, hasStdout, isStderrCut, isOutputOpen })
     }
     // The current folder is never searched for a program a shell or script starts by name.
@@ -245,10 +249,15 @@ export const runBackgroundProcess = (
     child.on('close', settle)
     // A child started by the agent (e.g. an MCP server) can hold stdio open after the agent exits.
     child.on('exit', code => {
-      setTimeout(() => {
-        if (!isDone) isOutputOpen = true
+      if (isDone) return
+      // With `failedOutputMs` the output of a run that failed has longer to close. The time limit of such a run ends here: its
+      // program is gone, and the process number may be another program's by then.
+      const wait = isTimedOut || code === null || code === 0 ? undefined : options.failedOutputMs
+      if (wait !== undefined && timer !== undefined) clearTimeout(timer)
+      outputTimer = setTimeout(() => {
+        isOutputOpen = true
         settle(code)
-      }, 2000)
+      }, wait ?? OUTPUT_WAIT)
     })
     child.stdin?.on('error', () => undefined)
     child.stdin?.end(options.stdin ?? '')
