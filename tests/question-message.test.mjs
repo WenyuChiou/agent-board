@@ -562,24 +562,28 @@ test('after a background run of Codex that failed, Send again brings the words t
   const id = '0f3b1c2d-1111-4222-8333-444455556666', nonce = 'abcdef'
   const closed = { id: 'c4', agent: 'codex', session: id, surface: SURFACE_IDS.codexCli, turn: 'session', scope: 'session', expires: now + 120_000 }
   const as = (state, messages = []) => ({ agent: 'codex', resume: `${id} dir=C%3A%5Csynthetic`, state, connections: [closed], messages })
-  const steps = STUCK
-  const page = await pageDom(servePage(EN, 'synthetic'), taskModel(steps, as('ended')), answering({ ok: true }))
-  page.buttons(page.cards()[0])[0].click()
-  const first = await sendWords(page, page.cards()[0], 'Use the mirror', 'Codex')
-  // The run fails, and its hooks leave the row waiting.
-  const sent = queueMessage({ messages: [] }, { id: first, target: closed.id, turn: closed.turn, text: 'Use the mirror' }, 'board', closed, now).state
-  const failed = messageReceipt(claimMessages(sent, closed, now + 1, nonce).state, closed, { id: first, nonce, status: 'uncertain', error: 'TURN_NOT_COMPLETED' }, now + 2)
-  await page.redraw(taskModel(steps, as('waiting', failed.messages)))
-  assert.ok(page.cards()[0].readText.includes(EN.statusUnsure(EN.statusWhyTurnStopped)), page.cards()[0].readText)
-  labelled(page, page.cards()[0], EN.serveRetry)[0].click()
-  await page.flush()
-  const { body } = page.requests.at(-1)
-  assert.deepEqual([page.requests.length, body.text, body.session, body.id === first], [2, 'Use the mirror', id, false])
-  assert.equal(onBoard(page.requests[0].body, steps, as('waiting')).type, 'refuse')
-  assert.equal(onBoard(body, steps, as('waiting')).type, 'message')
-  // The failed one holds nothing back.
-  const next = queueMessage(failed, { id: body.id, target: closed.id, turn: closed.turn, text: body.text }, 'board', closed, now + 5)
-  assert.equal(next.message.status, 'queued')
+  const long = Array.from({ length: 6 }, (_, at) => `- [x] Check ${at + 1} of staging`).join('\n') + `\n${STUCK}`
+  for (const steps of [STUCK, long]) {
+    const page = await pageDom(servePage(EN, 'synthetic'), taskModel(steps, as('ended')), answering({ ok: true }))
+    page.buttons(page.cards()[0])[0].click()
+    const first = await sendWords(page, page.cards()[0], 'Use the mirror', 'Codex')
+    // The run fails, and its hooks leave the row waiting.
+    const sent = queueMessage({ messages: [] }, { id: first, target: closed.id, turn: closed.turn, text: 'Use the mirror' }, 'board', closed, now).state
+    const failed = messageReceipt(claimMessages(sent, closed, now + 1, nonce).state, closed, { id: first, nonce, status: 'uncertain', error: 'TURN_NOT_COMPLETED' }, now + 2)
+    await page.redraw(taskModel(steps, as('waiting', failed.messages)))
+    assert.ok(page.cards()[0].readText.includes(EN.statusUnsure(EN.statusWhyTurnStopped)), page.cards()[0].readText)
+    labelled(page, page.cards()[0], EN.serveRetry)[0].click()
+    await page.flush()
+    const { body } = page.requests.at(-1)
+    assert.deepEqual([page.requests.length, body.text, body.session, body.id === first], [2, 'Use the mirror', id, false])
+    assert.equal(onBoard(page.requests[0].body, steps, as('waiting')).type, 'refuse')
+    assert.equal(onBoard(body, steps, as('waiting')).type, 'message')
+    // A step that the card folds away can still change while the press is on its way.
+    if (steps === long) assert.equal(onBoard(body, steps.replace('Check 2 of staging', 'Check 2 of production'), as('waiting')).type, 'refuse')
+    // The failed one holds nothing back.
+    const next = queueMessage(failed, { id: body.id, target: closed.id, turn: closed.turn, text: body.text }, 'board', closed, now + 5)
+    assert.equal(next.message.status, 'queued')
+  }
 })
 
 test('Send again never turns a message into a reply that the board runs, nor the other way round (#2501, guard)', async () => {

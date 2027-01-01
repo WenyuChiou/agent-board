@@ -917,7 +917,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         pr: row.pr,
         ...(row.prNumber === undefined ? {} : { prNumber: row.prNumber }),
         steps: row.steps.map(step => ({ text: step.text, note: step.note, status: step.status, isCurrent: step.isCurrent, ...lined(step.note ? `${step.text} — ${step.note}` : step.text), ...(step.line === null ? {} : { fileLine: step.line }) })),
-        ...(isLan || connection === undefined || row.written === undefined ? {} : { mark: sha256(row.written).slice(0, 16) }),
+        ...(isLan || connection === undefined || row.written === undefined ? {} : { mark: markOf(row) }),
         next: row.next?.step ?? null,
         ...(nextLabel === undefined ? {} : { nextLabel }),
         ...(row.next === null ? {} : { nextFileLine: row.next.line }),
@@ -1371,6 +1371,8 @@ export const tooLongNote = (text: string, s: Strings): string =>
 const findItem = (items: readonly BoardItem[], key: string, isLan: boolean): BoardItem | undefined =>
   items.find(one => one.key === key) ?? (isLan ? items.find(one => lanWords(one.key, true) === key) : undefined)
 
+const markOf = (row: TaskRow): string => sha256(row.written ?? '').slice(0, 16)
+
 export const serveAction = (items: readonly BoardItem[], request: ServeRequest, s: Strings = ZH_TW, isLan = false, connections: readonly Connection[] = [], isMessaging = false, allowResume = false, _routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES, hiddenKeys: readonly string[] = []): ServeAction => {
   const action = actionOf(items, request, s, isLan, connections, isMessaging, allowResume, hiddenKeys)
   if (action.type === 'refuse' && action.note === '') return { type: 'refuse', note: s.pressNothing }
@@ -1379,7 +1381,9 @@ export const serveAction = (items: readonly BoardItem[], request: ServeRequest, 
   // take the title, and a step can be reworded: the press goes through only on the block and words the page drew.
   const item = findItem(items, request.key, isLan)
 
-  if (item === undefined || request.fp !== fingerprint(item, items, request.type === 'tick' && (item.type === 'ask' || request.line !== undefined))) return { type: 'refuse', note: s.boardLineChanged }
+  const drawn = item === undefined ? '' : fingerprint(item, items, request.type === 'tick' && (item.type === 'ask' || request.line !== undefined))
+  // Words sent again after a failed run name every step they were meant for, also those the card folds away (#2501).
+  if (item === undefined || request.fp !== drawn && !(item.type === 'row' && request.fp === `${drawn}.${markOf(item.row)}`)) return { type: 'refuse', note: s.boardLineChanged }
   return action.type === 'tick' ? { ...action, ref: guardStep(action.ref, items) } : action
 }
 
@@ -3032,11 +3036,13 @@ const PAGE_SCRIPT = String.raw`
   // board refuses a press on a line it no longer has (#2501). So once their own receipt says that they were refused, they go by the
   // task's card as it is drawn now, if it has the same name and asks nothing. So do words whose background run of Codex ended with a
   // failure, which changes the task's state, if its steps are the same to the letter: a session can begin other work under an old
-  // name. In every other case they go by the first press: the words may have arrived, or were meant for something else.
+  // name. The board looks at those steps once more when the press arrives. In every other case they go by the first press: the words
+  // may have arrived, or were meant for something else.
   function sendWay(key, first, failedId, row) {
     var now = row && !row.isAsking && failedId && isReceiptShown(key, failedId) && pg.sources[key];
-    return now && !now.isAsking && (now.receipt.status === 'rejected' || now.receipt.error === 'TURN_NOT_COMPLETED' && !!row.mark && now.mark === row.mark)
-      && !now.receipt.hasAccepted && now.send === first.send && now.title === row.title && now.project === row.project ? now : first;
+    if (!now || now.isAsking || now.receipt.hasAccepted || now.send !== first.send || now.title !== row.title || now.project !== row.project) return first;
+    if (now.receipt.status === 'rejected') return now;
+    return now.receipt.error === 'TURN_NOT_COMPLETED' && row.mark && now.mark === row.mark ? { send: now.send, delivery: now.delivery, fp: now.fp + '.' + now.mark, line: now.line } : first;
   }
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
