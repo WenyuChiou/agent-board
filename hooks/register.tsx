@@ -32,6 +32,8 @@ import {
   removeAutoBlock,
   setManualStep,
   shortId,
+  linesOf,
+  matchesSpan,
   scanBlocks,
   takeArchivable,
   archivableAsking,
@@ -357,6 +359,8 @@ const newConversation = (after = '') => ({
   // The name `$.state` holds its row under after a /clear: its own, since one conversation can be cleared more than once.
   rowName: after === '' ? '' : Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join(''),
   isTurnRunning: false,
+  // When its last turn here ended; 0 before the first one, and Infinity until the clock has said it.
+  turnEnd: 0,
   // Calls whose check says that a person has to approve them, under their tool_use_id. In auto mode a classifier answers that and
   // nobody is asked, so a call waits here for the permission request that says so (#2505).
   checkedCalls: new Map<string, { tool: string; input: unknown }>(),
@@ -2145,6 +2149,21 @@ const replaceNoted = async ($: EngineInterface, path: string, before: string, af
   }
 }
 
+// Whether a person pressed Done on this block, on the page or in the terminal board, after the last turn of its conversation, and
+// the list has nothing else to say: the same steps, all of them ticked, and the same questions with their choices. A question has
+// a number of its own, which tells it from one asked again in the same words. Those boards cannot reach the list, so a write while
+// no turn runs, such as the one at the end of a conversation, would only take the press back (#2918).
+const isMarkedDone = (before: string, own: Conversation, mirror: ProgressMirror, s: Strings): boolean => {
+  if (own.isTurnRunning || (mirror.backgroundJobs ?? 0) > 0) return false
+  const lines = linesOf(before), span = scanBlocks(lines).find(one => matchesSpan(one, mirror))
+  // `reported` is the mark of a press, and `updated` beside it its time. A short id alone can be another conversation's.
+  if (span?.state !== 'done' || span.reported === undefined || span.updated <= own.turnEnd || span.resume !== mirror.sessionId) return false
+  const stepsOf = (block: readonly string[]): string[] => block.filter(line => /^(?:- \[.\] |<!-- (?:question|native|options)=)/.test(line))
+  const steps = stepsOf(linesOf(upsertAutoBlock('', mirror, s))).map(line => line.replace(/^- \[[ ~?>!]\]/, '- [x]'))
+
+  return steps.join('\n') === stepsOf(lines.slice(span.start, span.end + 1)).join('\n')
+}
+
 // This session's block, written over whatever is there now, and kept when another session
 // writes its own block in between.
 const writeMine = async ($: EngineInterface, own: Conversation): Promise<void> => {
@@ -2166,6 +2185,7 @@ const writeMine = async ($: EngineInterface, own: Conversation): Promise<void> =
       // The board archived this finished block while the session was open (#2548): what is written now is that very block
       // with a newer updated time, so it stays archived. Any changed line is a new block and is written as before.
       if (extractAutoBlock(before, mirror) === null && await isArchivedBlock($, path, mirror, s)) return null
+      if (isMarkedDone(before, own, mirror, s)) return null
       return upsertAutoBlock(before, mirror, s)
     },
     (check, after) => extractAutoBlock(check, mirror) === extractAutoBlock(after, mirror),
@@ -5276,6 +5296,8 @@ export const register: Register = (on, options) => {
     }
     await summarySaved($, own)
     own.isTurnRunning = false
+    own.turnEnd = Infinity
+    $.clock.now().then(at => { own.turnEnd = at }, () => undefined)
     await dropApproval($, own)
     const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
     const isDelivery = ended?.isDelivery === true

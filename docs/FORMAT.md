@@ -273,7 +273,7 @@ Source copies and immutable retired/consumed proof files are retained without ag
 
 ### Archive
 
-**Confirm done** on the pane or interactive board changes every open mark (`[ ]`, `[~]`, `[?]`, `[>]`, `[!]`) to `[x]`, preserving `[-]` and existing `[x]`. It is available for hand-kept tasks and ended/stopped agent blocks, with the same more-than-12-hour stopped rule above. A block also receives `state=done` and the current `updated` time. Each newly completed step is journaled. Changed selections and live blocks are refused, no message is sent, and the normal archive timing below still applies.
+**Confirm done** on the pane or interactive board changes every open mark (`[ ]`, `[~]`, `[?]`, `[>]`, `[!]`) to `[x]`, preserving `[-]` and existing `[x]`. It is available for hand-kept tasks and ended/stopped agent blocks, with the same more-than-12-hour stopped rule above. A block also receives `state=done` and the current `updated` time. The Claude Code plugin leaves a block that was marked done after the last turn of its conversation as it is when that conversation is opened or closed, if its own list has the same steps, questions and choices; the next turn writes the steps as Claude has them (#2918). Each newly completed step is journaled. Changed selections and live blocks are refused, no message is sent, and the normal archive timing below still applies.
 
 When a cached owner exists, its rendered title, steps, statuses, context and binding must match the selected block before confirmation. Newer cache clocks and ambiguous content changes are refused even if the cached owner is ended/done or its clock equals the selected block's clock.
 
