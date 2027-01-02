@@ -17185,14 +17185,44 @@ test('recovery probe cleanup stops a live helper through its watcher launch hand
 
 test('recovery probe matches starts and ends by launch id when a watcher pid is reused and fails if a start never named its helper (#2659)', { timeout: 20000 }, () => fixture(async f => {
   const probe = recoveryProbe(f)
-  // First watcher already mapped pid 424242 to helper 11111; a new watcher reusing pid 424242 maps to helper 22222.
-  const firstId = 'launch-first'
-  const secondId = 'launch-second'
+  // Seed a stale map entry with the real watcher's pid before probe.preload polls probe-helper-map,
+  // so matching by watcher pid instead of launch id would record stale helper pid 11111.
   const mapFile = join(f.home, 'probe-helper-map')
-  f.save(mapFile, `424242 11111 ${firstId}\n424242 22222 ${secondId}\n`)
-  const mapLines = readFileSync(mapFile, 'utf8').split('\n').filter(Boolean)
-  const foundSecond = mapLines.find(one => one.split(' ')[2] === secondId)?.split(' ')[1]
-  assert.equal(foundSecond, '22222', 'lookup by launch id returns the second helper even when watcher pid matches the first line')
+  const watcher = join(f.home, 'probe-watcher.cjs')
+  const seedStale = join(f.home, 'seed-stale-watcher.cjs')
+  f.save(seedStale, `const child = require('node:child_process')
+const fs = require('node:fs')
+const origSpawn = child.spawn
+child.spawn = (executable, args, options) => {
+  const result = origSpawn(executable, args, options)
+  if (Array.isArray(args) && args[0] === ${JSON.stringify(watcher)} && Number.isSafeInteger(result.pid)) {
+    fs.appendFileSync(${JSON.stringify(mapFile)}, result.pid + ' 11111 stale-earlier-launch\\n')
+  }
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const ran = spawnSync(
+    process.execPath,
+    ['-e', "require('node:child_process').spawn(process.execPath, ['-e', '', '--recover-pending'], { stdio: 'ignore', windowsHide: true })"],
+    {
+      env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(seedStale)} --require ${JSON.stringify(probe.preload)}` },
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10000,
+    },
+  )
+  assert.equal(ran.status, 0, ran.stderr)
+  await settleProbe(probe)
+  const starts = probe.starts()
+  const allWatchers = probe.watchers()
+  const watchers = allWatchers.filter(one => one.id !== 'stale-earlier-launch')
+  assert.equal(watchers.length, 1, 'one real watcher recorded: ' + JSON.stringify(allWatchers))
+  assert.ok(allWatchers.findIndex(one => one.id === 'stale-earlier-launch' && one.watcher === watchers[0].watcher) === 0, 'stale line preceded real watcher line: ' + JSON.stringify(allWatchers))
+  assert.equal(starts.length, 1, 'one helper start recorded: ' + JSON.stringify(starts))
+  assert.equal(starts[0].id, watchers[0].id)
+  assert.equal(starts[0].pid, watchers[0].pid)
+  assert.notEqual(starts[0].pid, 11111, 'preload matched launch id instead of reused watcher pid')
 
   // expectHelpersClean matches starts/tries/passes/ends by launch id and rejects a start with no helper pid (`-` / NaN).
   const badProbe = {
