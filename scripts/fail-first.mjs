@@ -72,15 +72,16 @@ export const outcomeOf = (ran, title) => {
   if (ran.error || ran.signal || ran.status === null || ran.status === undefined) return 'stopped'
   const output = `${ran.stdout ?? ''}\n${ran.stderr ?? ''}`
   const [tests, pass, fail, skipped] = ['tests', 'pass', 'fail', 'skipped'].map(name => count(output, name))
-  if (ran.status !== 0 || fail > 0) return 'fail'
   if (title !== undefined) {
     // TAP drops the spaces at the end of a name.
     const named = [...output.matchAll(tapLine)].filter(match => matchesTapName(match[2], title))
-    if (!named.length) return 'missing'
+    if (!named.length) return ran.status !== 0 || fail > 0 ? 'stopped' : 'missing'
     if (named.some(match => match[1] && !match[3])) return 'fail'
+    if (ran.status !== 0 || fail > 0) return 'stopped'
     if (named.some(match => !match[3])) return 'pass'
     return named.some(match => match[3].toUpperCase() === 'TODO') ? 'todo' : 'skipped'
   }
+  if (ran.status !== 0 || fail > 0) return 'fail'
   if (pass > 0) return 'pass'
   if (skipped > 0) return 'skipped'
   return tests === 0 ? 'missing' : 'fail'
