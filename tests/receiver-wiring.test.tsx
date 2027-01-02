@@ -187,6 +187,67 @@ test('the next closing question after an answer from the board shows in its own 
   expect((world.files.get(FILE) ?? '').split('\n').filter(line => /^- \[.\]/.test(line))).toEqual(['- [x] Mix the base', '- [?] How large should it be?'])
 })
 
+test('a question that the app’s question box asks in a turn of a board message stays when the summary of the turn before comes late (#2506)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Opened the file\nNEXT: -\nASK: -' }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  on('tool.call', { tool: 'mcp__ccd_turn__wrap_up' }, () => ({ result: 'The box shows your question.' }))
+  hub(on, world)
+  await start($, 'pick a colour')
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'a', new_string: 'b' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  let release = (): void => undefined
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise<void>(letGo => { release = letGo }) }
+  })
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await clock.advance(2100)
+  await reached
+  await $.turn.start({ text: PROMPT, turnId: 'd1' })
+  await $.tool.call({ tool: 'mcp__ccd_turn__wrap_up', recap: 'SYNTHETIC-RECAP', ask: 'Blue or green?' } as never)
+  await $.turn.complete({ answer: `ACK ${NONCE}\nI looked.`, durationMs: 1, isAborted: false, turnId: 'd1', reason: 'answer' })
+  const lines = (): string[] => (world.files.get(FILE) ?? '').split('\n').filter(line => /^- \[\?\]/.test(line))
+  const asked = lines()
+  expect(asked.length).toBe(1)
+  expect(asked[0]).toContain('Blue or green?')
+  world.reply = () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Ran the check\nNEXT: -\nASK: Which shop?'
+  release()
+  await clock.advance(2100)
+  expect(lines()).toEqual(asked)
+  expect(world.files.get(FILE) ?? '').toContain('- [x] Ran the check')
+})
+
+test('a question box in a turn of a board message leaves the first summary of a session without a card its question (#2506, guard)', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Opened the file\nNEXT: -\nASK: -' }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  on('tool.call', { tool: 'mcp__ccd_turn__wrap_up' }, () => ({ result: 'The box shows your question.' }))
+  hub(on, world)
+  await start($, 'pick a colour')
+  let release = (): void => undefined
+  const reached = new Promise<void>(resolve => {
+    world.holdComplete = { reached: resolve, release: new Promise<void>(letGo => { release = letGo }) }
+  })
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'a', new_string: 'b' })
+  await $.turn.complete({ answer: 'Opened it. Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  await reached
+  await $.turn.start({ text: PROMPT, turnId: 'd1' })
+  await $.tool.call({ tool: 'mcp__ccd_turn__wrap_up', recap: 'SYNTHETIC-RECAP', ask: 'Which shop?' } as never)
+  await $.turn.complete({ answer: `ACK ${NONCE}\nI looked.`, durationMs: 1, isAborted: false, turnId: 'd1', reason: 'answer' })
+  release()
+  await clock.advance(2100)
+  const lines = (world.files.get(FILE) ?? '').split('\n').filter(line => /^- \[.\]/.test(line))
+  expect(lines).toContain('- [x] Opened the file')
+  const asks = lines.filter(line => line.startsWith('- [?]'))
+  expect(asks).toHaveLength(1)
+  expect(asks[0]).toContain('Blue or green?')
+})
+
 // #2302: the board's message store says which question an answer was sent for, and the pane reads it every 5 s. Claude
 // takes the answer within 2 s, so for a while the pane still offered a question that was being worked on.
 const STORE = `/home/me/.cache/agent-board/agent-board-${sha256(FILE).slice(0, 16)}-messages/messages.json`

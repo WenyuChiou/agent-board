@@ -96,6 +96,19 @@ export const parseDigest = (answer: string, reply = ''): Digest | null => {
 export const withReplyQuestion = (digest: Digest, question: string | null): Digest =>
   digest.ask === '' && question !== null ? { ...digest, ask: clip(question, 48), why: question } : digest
 
+// The Claude desktop app's Code tab has a box of its own at the end of a turn: one question with buttons, which Claude fills with
+// this tool. Claude is told not to ask it again in the reply, so the reply alone does not show that the session waits (#2506).
+export const BOX_TOOL = 'mcp__ccd_turn__wrap_up'
+
+// The box's question. Nothing else of the call is read: the rest is the reply's, or the app's own.
+export const boxQuestion = (input: object): string | null => {
+  const { ask } = input as { ask?: unknown }
+  return typeof ask === 'string' ? clip(oneLine(ask.replace(/\s+/g, ' ')), 120) || null : null
+}
+
+// The box's question as the steps of a session without a Task list take it.
+export const boxDigest = (question: string): Digest => ({ title: '', context: '', done: '', next: '', ask: clip(question, 48), why: question })
+
 // The fences the digest prompt quotes a turn in. No quoted text keeps a tag that could close
 // its own fence early or open another.
 const FENCE_TAG = /<\/?\s*(?:reply|request)\b[^>]*>/gi
