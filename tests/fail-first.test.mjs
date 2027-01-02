@@ -60,7 +60,7 @@ test('fail-first reads a run as pass, fail, skipped, todo or missing from its TA
   assert.equal(outcomeOf({ status: 0, stdout: `ok 1 - a todo one # TODO later\n${tap(1, 0, 0, 0)}` }, 'a todo one'), 'todo')
   assert.equal(outcomeOf({ status: 0, stdout: `ok 1 - a todo one # TODO\nok 2 - a todo one\n${tap(2, 1, 0, 0)}` }, 'a todo one'), 'pass')
   assert.equal(outcomeOf({ status: 0, stdout: `ok 1 - a todo one # SKIP\nok 2 - a todo one # TODO\n${tap(2, 0, 0, 1)}` }, 'a todo one'), 'todo')
-  assert.equal(outcomeOf({ status: 1, stdout: `not ok 1 - a todo one # TODO\n${tap(1, 0, 1, 0)}` }, 'a todo one'), 'fail')
+  assert.equal(outcomeOf({ status: 1, stdout: `not ok 1 - a todo one # TODO\n${tap(1, 0, 1, 0)}` }, 'a todo one'), 'stopped')
   // TAP drops the spaces at the end of a name.
   assert.equal(outcomeOf({ status: 0, stdout: `ok 1 - saves the value\n${tap(1, 1, 0, 0)}` }, 'saves the value '), 'pass')
   // A run its time limit stopped is not a failure of the test: it is unknown.
@@ -131,9 +131,9 @@ test('fail-first runs each named new or changed test on the merge base with the 
     'the value is a number': 'passes-on-base',
     'the value is three': 'fails-on-head',
     'a test skipped everywhere': 'skipped',
-    // The file cannot load on the base, where scripts/added.mjs is missing: it fails there. Another file has the title
-    // only in a string, and a run there finds no test by it, so this file has the test.
-    'the added module is there': 'counted',
+    // The file cannot load on the base, where scripts/added.mjs is missing: no result line ran for the title, so base is unknown (#2614).
+    // Another file has the title only in a string, and a run there finds no test by it, so this file has the test.
+    'the added module is there': 'base-unknown',
     // Its own lines did not change, but its file did, so it runs on the base, passes there and counts against the line.
     'an old test passes': 'passes-on-base',
     'an old test changes': 'counted',
@@ -154,9 +154,9 @@ test('fail-first runs each named new or changed test on the merge base with the 
     'a todo that fails': 'todo',
   })
   assert.match(r.git('diff', '--name-status', base, head, '--', 'tests/renamed-from.mjs', 'tests/renamed-to.mjs'), /^R/)
-  assert.equal(result.counted, 3)
+  assert.equal(result.counted, 2)
   assert.equal(result.total, 12)
-  assert.equal(result.line, `Fail-first: 3 of 12 new or changed tests fail on ${base.slice(0, 8)} and pass on ${head.slice(0, 8)}.`)
+  assert.equal(result.line, `Fail-first: 2 of 12 new or changed tests fail on ${base.slice(0, 8)} and pass on ${head.slice(0, 8)}.`)
   // Each test runs here first; every one that passes here then runs on the base, after every run here.
   assert.ok(runs.some(run => run.where === r.cwd && run.title === 'a kept test'))
   const firstBase = runs.findIndex(run => run.where !== r.cwd)
@@ -261,4 +261,34 @@ test('fail-first keeps source spelling for escaped titles, counts unfound names,
   })
   assert.equal(result.counted, 3)
   assert.equal(result.total, 4)
+})
+
+test('fail-first reports a file that fails before printing a named test\'s result line as stopped and does not count it (#2614)', { timeout: 120_000 }, async t => {
+  assert.equal(outcomeOf({ status: 1, stdout: '', stderr: 'Error [ERR_MODULE_NOT_FOUND]: Cannot find module' }, 'named test'), 'stopped')
+  assert.equal(outcomeOf({ status: 1, stdout: 'ok 1 - named test\n# tests 1\n# pass 1\n# fail 1\n# skipped 0\n', stderr: 'teardown throw' }, 'named test'), 'stopped')
+  assert.equal(outcomeOf({ status: 1, stdout: 'not ok 1 - named test\n# tests 1\n# pass 0\n# fail 1\n# skipped 0\n' }, 'named test'), 'fail')
+
+  const r = repository(t)
+  r.write('scripts/real.mjs', 'export const real = 1\n')
+  r.commit()
+  const base = r.git('rev-parse', 'HEAD')
+  r.write('scripts/real.mjs', 'export const real = 2\n')
+  r.write('scripts/new-mod.mjs', 'export const created = true\n')
+  r.write('tests/real.test.mjs', `${header}import { real } from '../scripts/real.mjs'\ntest('real assertion fails on base', () => assert.equal(real, 2))\n`)
+  r.write('tests/new-mod.test.mjs', `${header}import { created } from '../scripts/new-mod.mjs'\ntest('new module loads', () => assert.equal(created, true))\n`)
+  r.commit()
+  const command = (program, args, options = {}) => spawnSync(program, args, { cwd: r.cwd, env: r.env, encoding: 'utf8', timeout: 60000, ...options })
+  const result = await runFailFirst({
+    cwd: r.cwd,
+    base,
+    names: ['real assertion fails on base', 'new module loads'],
+    command,
+    env: r.env,
+  })
+  assert.deepEqual(Object.fromEntries(result.results.map(item => [item.title, item.state])), {
+    'real assertion fails on base': 'counted',
+    'new module loads': 'base-unknown',
+  })
+  assert.equal(result.counted, 1)
+  assert.equal(result.total, 2)
 })
