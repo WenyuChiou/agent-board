@@ -16748,8 +16748,8 @@ require('node:module').syncBuiltinESMExports()
 // What a test needs to read off the recovery state: stamps (`<claim>.over.<id>`), and what the passes replayed (#2623).
 const overStamps = f => readdirSync(f.root).filter(name => name.includes('.json.over.')).sort()
 const sumProcessed = probe => probe.passes().reduce((total, pass) => total + (pass.processed ?? 0), 0)
-// A helper has ended once its watcher recorded how; a start with no helper pid has nothing to wait for (expectHelpersClean fails it).
-const waitHelpersEnded = (probe, limit = 8000) => waitForAutomaticRecovery(() => { const ends = probe.ends(); return probe.starts().every(({ pid }) => !Number.isSafeInteger(pid) || ends.has(pid)) }, 'the recovery helpers must end', limit)
+// A helper has ended once its watcher recorded how, keyed by launch id (#2658, #2659).
+const waitHelpersEnded = (probe, limit = 8000) => waitForAutomaticRecovery(() => { const ends = probe.ends(); return probe.starts().every(({ id }) => typeof id === 'string' && id !== '' && ends.has(id)) }, 'the recovery helpers must end', limit)
 const resetProbe = f => { for (const name of ['probe-helper-starts', 'probe-recovery-passes', 'probe-recovery-tries', 'probe-helper-ends', 'probe-helper-map']) rmSync(join(f.home, name), { force: true }) }
 const tornFingerprint = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 32)
 // A recovery pass asks for the claim, as a helper's pass does, under the board lock; the answer is whether it owns the claim now.
@@ -16925,17 +16925,44 @@ const recoveryProbe = (f, pass = '(n, real) => real()') => {
   // watcher started. resetProbe leaves it, so no launch is ever lost from it, and the fixture removes its folder only once every
   // launch is closed (settleProbe, #2666).
   const launchesFile = join(f.home, 'probe-launches')
+  const stopsDir = join(f.home, 'probe-stops')
+  mkdirSync(stopsDir, { recursive: true })
   const preload = join(f.home, 'probe-recovery.cjs')
-  // The helper runs under a watcher, its parent, which records the helper's pid and, once it ends, its exit code and signal: a
-  // process cannot record its own end, and a kill after its exit event would leave a record of its own standing.
+  // The helper runs under a watcher, its parent, which records the helper's pid and, once it ends, its exit code and signal
+  // keyed by the unique launch id (#2658, #2659): a watcher also stops only its own child when cleanup creates stopsDir/<id>,
+  // never a reused pid from outside the watcher.
   const watcher = join(f.home, 'probe-watcher.cjs')
   f.save(watcher, `const fs = require('node:fs')
+const path = require('node:path')
+const childProcess = require('node:child_process')
 const { executable, args, id } = JSON.parse(process.argv[2])
-const close = () => fs.appendFileSync(${JSON.stringify(launchesFile)}, 'close ' + id + '\\n')
-const helper = globalThis.abProbeSpawn(executable, args, { stdio: 'ignore', windowsHide: true })
-helper.on('error', () => { if (!Number.isSafeInteger(helper.pid)) close() })
+const stopFile = path.join(${JSON.stringify(stopsDir)}, id)
+let closed = false
+const close = () => { if (closed) return; closed = true; fs.appendFileSync(${JSON.stringify(launchesFile)}, 'close ' + id + '\\n') }
+const helper = globalThis.abProbeSpawn(executable, args, { stdio: 'ignore', windowsHide: true, env: { ...process.env, AB_PROBE_LAUNCH_ID: id } })
+let stopTimer = null
+const clearStop = () => { if (stopTimer !== null) { clearInterval(stopTimer); stopTimer = null } }
+let stopping = false
+const checkStop = () => {
+  if (stopping || helper.exitCode !== null || helper.signalCode !== null) return
+  if (!fs.existsSync(stopFile)) return
+  stopping = true
+  if (process.platform === 'win32' && Number.isSafeInteger(helper.pid)) {
+    if (helper.exitCode === null && helper.signalCode === null) {
+      childProcess.spawnSync('taskkill', ['/PID', String(helper.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    }
+  } else {
+    try { helper.kill('SIGKILL') } catch {}
+  }
+}
+if (Number.isSafeInteger(helper.pid)) {
+  stopTimer = setInterval(checkStop, 25)
+  stopTimer.unref?.()
+  checkStop()
+}
+helper.on('error', () => { clearStop(); if (!Number.isSafeInteger(helper.pid)) close() })
 fs.appendFileSync(${JSON.stringify(mapFile)}, process.pid + ' ' + helper.pid + ' ' + id + '\\n')
-helper.on('exit', (code, signal) => { fs.appendFileSync(${JSON.stringify(endsFile)}, helper.pid + ' ' + code + ' ' + signal + '\\n'); close() })
+helper.on('exit', (code, signal) => { clearStop(); fs.appendFileSync(${JSON.stringify(endsFile)}, id + ' ' + helper.pid + ' ' + code + ' ' + signal + '\\n'); close() })
 `)
   f.save(preload, `const child = require('node:child_process')
 const fs = require('node:fs')
@@ -16953,16 +16980,16 @@ child.spawn = (executable, args, options) => {
   try { result = spawn(process.execPath, [${JSON.stringify(watcher)}, JSON.stringify({ executable, args, id })], options) }
   catch (error) { record(${JSON.stringify(launchesFile)}, 'close ' + id); throw error }
   if (!Number.isSafeInteger(result.pid)) record(${JSON.stringify(launchesFile)}, 'close ' + id)
-  // The start is recorded with the helper's own pid, once its watcher has named it.
+  // The start is matched by unique launch id, never by watcher pid which Windows may reuse (#2659).
   let pid = '-'
   if (Number.isSafeInteger(result.pid)) hold('helper pid', () => {
-    const line = (fs.existsSync(${JSON.stringify(mapFile)}) ? fs.readFileSync(${JSON.stringify(mapFile)}, 'utf8') : '').split('\\n').find(one => one.startsWith(result.pid + ' '))
+    const line = (fs.existsSync(${JSON.stringify(mapFile)}) ? fs.readFileSync(${JSON.stringify(mapFile)}, 'utf8') : '').split('\\n').find(one => one.split(' ')[2] === id)
     if (line !== undefined) pid = line.split(' ')[1]
     return line !== undefined
   }, 5000)
   // The claim the helper is to hold and the one it names: they differ only for a helper that is to take a claim over.
   const flag = name => { const at = args.indexOf(name); return at >= 0 ? args[at + 1] : '-' }
-  record(${JSON.stringify(spawnsFile)}, Date.now() + ' ' + pid + ' ' + process.pid + ' ' + flag('--recovery-token') + ' ' + flag('--recovery-previous'))
+  record(${JSON.stringify(spawnsFile)}, Date.now() + ' ' + pid + ' ' + process.pid + ' ' + flag('--recovery-token') + ' ' + flag('--recovery-previous') + ' ' + id)
   return result
 }
 const answer = ${pass}
@@ -16974,8 +17001,9 @@ child.spawnSync = (executable, args, options) => {
   const takeover = named('--recovery-previous-token') !== named('--recovery-owner-token')
   // Whether the pass ran under a claim, and which helper made it.
   const owned = args.includes('--recovery-owner-token')
+  const launch = process.env.AB_PROBE_LAUNCH_ID || ''
   // Each attempt is recorded before the pass and its answer after it, so a pass with no answer recorded shows.
-  record(${JSON.stringify(triesFile)}, JSON.stringify({ n, by: process.pid }))
+  record(${JSON.stringify(triesFile)}, JSON.stringify({ n, by: process.pid, launch }))
   const start = Date.now()
   const result = answer(n, () => spawnSync(executable, args, options), spawnSync, extra => spawnSync(executable, args, { ...options, ...extra }))
   // What the pass answered, so a test can add up the events the passes replayed. It is ok only by the helper's own check
@@ -16985,9 +17013,9 @@ child.spawnSync = (executable, args, options) => {
     const parsed = JSON.parse(result.stdout)
     const isCount = value => Number.isSafeInteger(value) && value >= 0
     const ok = result.status === 0 && !result.signal && !result.error && parsed?.recoveryVersion === 1 && isCount(parsed.processed) && isCount(parsed.pending) && (!owned || ['coalesced', 'busy', 'owned'].includes(parsed.owner))
-    outcome = { ok, processed: parsed.processed, pending: parsed.pending, owner: parsed.owner, by: process.pid }
+    outcome = { ok, processed: parsed.processed, pending: parsed.pending, owner: parsed.owner, by: process.pid, launch }
   } catch {}
-  record(${JSON.stringify(passesFile)}, JSON.stringify({ n, start, end: Date.now(), takeover, owned, by: process.pid, ...outcome }))
+  record(${JSON.stringify(passesFile)}, JSON.stringify({ n, start, end: Date.now(), takeover, owned, by: process.pid, launch, ...outcome }))
   return result
 }
 require('node:module').syncBuiltinESMExports()
@@ -16997,7 +17025,7 @@ require('node:module').syncBuiltinESMExports()
   const probe = {
     preload,
     env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
-    starts: () => lines(spawnsFile).map(line => { const [at, pid, by, token, previous] = line.split(' '); return { at: Number(at), pid: Number(pid), by: Number(by), token, previous } }),
+    starts: () => lines(spawnsFile).map(line => { const [at, pid, by, token, previous, id = ''] = line.split(' '); return { at: Number(at), pid: Number(pid), by: Number(by), token, previous, id } }),
     // Each watcher's pid, the pid of the helper it started and its launch, as the watcher wrote them.
     watchers: () => lines(mapFile).map(line => { const [watcher, pid, id] = line.split(' '); return { watcher: Number(watcher), pid: Number(pid), id } }),
     // The launches written down, and those closed.
@@ -17007,46 +17035,47 @@ require('node:module').syncBuiltinESMExports()
     },
     passes: () => lines(passesFile).map(line => JSON.parse(line)),
     tries: () => lines(triesFile).map(line => JSON.parse(line)),
-    // How each helper ended, as its watcher saw it: its exit code, or the signal that stopped it.
-    ends: () => new Map(lines(endsFile).map(line => { const [pid, code, signal] = line.split(' '); return [Number(pid), { code: code === 'null' ? null : Number(code), signal: signal === 'null' ? null : signal }] })),
+    // How each helper ended, keyed by launch id (#2658, #2659): its pid, exit code, or signal.
+    ends: () => new Map(lines(endsFile).map(line => { const [id, pid, code, signal] = line.split(' '); return [id, { pid: Number(pid), code: code === 'null' ? null : Number(code), signal: signal === 'null' ? null : signal }] })),
+    requestStop: id => writeFileSync(join(stopsDir, id), ''),
   }
   f.atEnd?.(() => settleProbe(probe))
   return probe
 }
-// What the helpers did, checked before any table of their passes: every pass succeeded by the helper's own check, every attempt
-// has its answer recorded, every pass was made by a helper a hook started, and every helper ended with code 0 and no signal, as
-// its watcher saw. A record that is missing fails.
+// What the helpers did, checked before any table of their passes: every start named a helper pid and launch id,
+// every pass succeeded by the helper's own check, every attempt has its answer recorded, every pass was made by a
+// helper a hook started (matched by launch id), and every helper ended with code 0 and no signal.
 const expectHelpersClean = probe => {
   const starts = probe.starts(), passes = probe.passes(), tries = probe.tries(), ends = probe.ends()
-  const started = new Set(starts.map(({ pid }) => pid))
+  assert.ok(starts.every(s => typeof s.id === 'string' && s.id.length > 0 && Number.isSafeInteger(s.pid) && s.pid > 0), 'every helper start must record a launch id and helper pid: ' + JSON.stringify(starts))
+  const started = new Set(starts.map(({ id }) => id))
   assert.ok(passes.every(pass => pass.ok === true), 'every pass succeeded: ' + JSON.stringify(passes))
-  assert.ok([...passes, ...tries].every(one => started.has(one.by)), 'every pass was made by a helper a hook started: ' + JSON.stringify({ starts, tries, passes }))
-  assert.deepEqual(starts.map(({ pid }) => tries.filter(one => one.by === pid).length), starts.map(({ pid }) => passes.filter(one => one.by === pid).length), 'every attempted pass has its answer recorded: ' + JSON.stringify({ tries, passes }))
-  assert.deepEqual(starts.map(({ pid }) => ends.get(pid)), starts.map(() => ({ code: 0, signal: null })), 'every helper ended with code 0 and no signal: ' + JSON.stringify({ starts, ends: [...ends] }))
+  assert.ok([...passes, ...tries].every(one => started.has(one.launch)), 'every pass was made by a helper a hook started: ' + JSON.stringify({ starts, tries, passes }))
+  assert.deepEqual(starts.map(({ id }) => tries.filter(one => one.launch === id).length), starts.map(({ id }) => passes.filter(one => one.launch === id).length), 'every attempted pass has its answer recorded: ' + JSON.stringify({ tries, passes }))
+  assert.deepEqual(starts.map(({ id }) => { const end = ends.get(id); return end === undefined ? undefined : { code: end.code, signal: end.signal } }), starts.map(() => ({ code: 0, signal: null })), 'every helper ended with code 0 and no signal: ' + JSON.stringify({ starts, ends: [...ends] }))
 }
 // Each helper's passes, in the order the helpers started: [owned, owner, processed, pending] for each pass.
 const passTable = probe => {
   expectHelpersClean(probe)
   const passes = probe.passes().sort((one, other) => one.start - other.start)
-  return probe.starts().map(({ pid }) => passes.filter(pass => pass.by === pid).map(pass => [pass.owned, pass.owner, pass.processed, pass.pending]))
+  return probe.starts().map(({ id }) => passes.filter(pass => pass.launch === id).map(pass => [pass.owned, pass.owner, pass.processed, pass.pending]))
 }
 // What a takeover names for a claim that was created and never written: the fingerprint of no bytes.
 const EMPTY_CLAIM = createHash('sha256').update(Buffer.alloc(0)).digest('hex').slice(0, 32)
 const timeoutsOf = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
 // Before the fixture's folder goes, every launch the probe wrote down must be closed, by its watcher's last write: a helper still
-// running for an open launch is stopped by the pid its own watcher wrote, then every open launch must close within the limit.
-// Anything else (a launch that never closes, a record that cannot be read) keeps the fixture (#2666). A helper whose end its
-// watcher recorded is never stopped by its number again: Windows soon hands that pid to another process.
+// running for an open launch is stopped by its own watcher via requestStop(id), never by raw pid from outside (#2658, #2666).
 const settleProbe = async (probe, limit = 5000) => {
   try {
-    // Each launch is read again before its helper is stopped: an earlier stop takes time, in which another helper can end and
-    // Windows can hand its pid to another process.
+    const ends = probe.ends()
     for (const id of probe.launches().opened) {
       if (probe.launches().closed.has(id)) continue
-      const pid = new Map(probe.watchers().map(one => [one.id, one.pid])).get(id)
-      if (!Number.isSafeInteger(pid)) continue
-      if (probe.ends().has(pid)) { exitedPids.add(pid); continue }
-      await stopReporter(pid)
+      const ended = ends.get(id)
+      if (ended !== undefined) {
+        if (Number.isSafeInteger(ended.pid) && ended.pid > 0) exitedPids.add(ended.pid)
+        continue
+      }
+      probe.requestStop?.(id)
     }
     await waitForAutomaticRecovery(() => { const now = probe.launches(); return now.opened.every(id => now.closed.has(id)) }, () => { const now = probe.launches(); return 'every recovery helper launch must close: ' + JSON.stringify({ open: now.opened.filter(id => !now.closed.has(id)), watchers: probe.watchers(), ends: [...probe.ends()] }) }, limit)
   } catch (error) { throw Object.assign(error instanceof Error ? error : new Error(String(error)), { keepFixture: true }) }
@@ -17097,15 +17126,22 @@ const claimBytes = (pid, token, created) => JSON.stringify({ version: 1, pid, to
 // Its launch never closes here, so the cleanup keeps the fixture rather than remove a folder a watcher may still write to (#2666).
 test('the cleanup after a recovery test never stops a process by the pid of a helper whose end its watcher recorded (#2623)', { timeout: 20000 }, async () => {
   const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  const requested = []
   try {
-    const probe = { launches: () => ({ opened: ['open-launch'], closed: new Set() }), watchers: () => [{ watcher: 1, pid: other.pid, id: 'open-launch' }], ends: () => new Map([[other.pid, { code: 0, signal: null }]]) }
+    const probe = {
+      launches: () => ({ opened: ['open-launch'], closed: new Set() }),
+      watchers: () => [{ watcher: 1, pid: other.pid, id: 'open-launch' }],
+      ends: () => new Map([['open-launch', { pid: other.pid, code: 0, signal: null }]]),
+      requestStop: id => requested.push(id),
+    }
     await assert.rejects(settleProbe(probe, 200), error => error.keepFixture === true && /every recovery helper launch must close/.test(error.message))
+    assert.deepEqual(requested, [], 'an ended launch is never requested to stop')
     assert.equal(isReporterAlive(other.pid), true, 'a process that holds the pid of a helper that ended must be left running')
   } finally { other.kill('SIGKILL') }
 })
 
 // A hook that cannot write its start record ends with 97 after its watcher has started a helper: no start names that helper, and
-// the cleanup still stops it and waits for its watcher's last write (#2666).
+// the cleanup still stops it through its watcher and waits for its watcher's last write (#2658, #2666).
 test('the cleanup after a recovery test stops a helper that no start record names and waits for its watcher to close its launch (#2666)', { timeout: 30000 }, () => fixture(async f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   automaticRecoveryFixture(f)
@@ -17117,13 +17153,101 @@ test('the cleanup after a recovery test stops a helper that no start record name
   const watchers = probe.watchers()
   assert.equal(watchers.length, 1, 'one watcher named its helper: ' + JSON.stringify(watchers))
   const [{ pid, id }] = watchers
-  await waitForAutomaticRecovery(() => probe.tries().some(one => one.by === pid), () => 'the helper must be in its first pass: ' + JSON.stringify(probe.tries()), 6000)
+  await waitForAutomaticRecovery(() => probe.tries().some(one => one.launch === id), () => 'the helper must be in its first pass: ' + JSON.stringify(probe.tries()), 6000)
   assert.equal(isReporterAlive(pid), true, 'the helper is still running')
   await settleProbe(probe)
   assert.equal(isReporterAlive(pid), false, 'the cleanup stopped the helper')
-  assert.ok(probe.ends().has(pid), 'its watcher recorded its end: ' + JSON.stringify([...probe.ends()]))
+  assert.ok(probe.ends().has(id), 'its watcher recorded its end: ' + JSON.stringify([...probe.ends()]))
   const { opened, closed } = probe.launches()
   assert.deepEqual([opened, [...closed]], [[id], [id]], 'its launch was opened and closed')
+}))
+
+test('recovery probe cleanup stops a live helper through its watcher launch handle without touching an ended helper\'s reused pid (#2658)', { timeout: 30000 }, () => fixture(async f => {
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  try {
+    assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+    automaticRecoveryFixture(f)
+    const probe = recoveryProbe(f, `(n, real) => { hold('the cleanup to stop the live helper', () => false, 20000); return real() }`)
+    // Seed an ended launch whose recorded pid belongs to the unrelated live process `other`.
+    f.save(join(f.home, 'probe-launches'), 'open ended-reused\nclose ended-reused\n')
+    f.save(join(f.home, 'probe-helper-ends'), `ended-reused ${other.pid} 0 null\n`)
+    const hook = await fireStopWorker(f, probe.env, 'live-launch-handle')
+    assert.equal(hook.status, 0, hook.stderr)
+    const [liveStart] = probe.starts()
+    assert.ok(liveStart?.id && Number.isSafeInteger(liveStart.pid) && liveStart.pid > 0, JSON.stringify(liveStart))
+    await waitForAutomaticRecovery(() => probe.tries().some(one => one.launch === liveStart.id), () => 'the live helper must be in its first pass: ' + JSON.stringify(probe.tries()), 6000)
+    assert.equal(isReporterAlive(liveStart.pid), true, 'the live helper is still running before cleanup')
+    await settleProbe(probe)
+    assert.equal(isReporterAlive(liveStart.pid), false, 'cleanup stopped the live helper through its watcher')
+    assert.equal(isReporterAlive(other.pid), true, 'cleanup left the unrelated process holding the ended helper pid untouched')
+  } finally { other.kill('SIGKILL') }
+}))
+
+test('recovery probe matches starts and ends by launch id when a watcher pid is reused and fails if a start never named its helper (#2659)', { timeout: 20000 }, () => fixture(async f => {
+  const probe = recoveryProbe(f)
+  // Seed a stale map entry with the real watcher's pid before probe.preload polls probe-helper-map,
+  // so matching by watcher pid instead of launch id would record stale helper pid 11111.
+  const mapFile = join(f.home, 'probe-helper-map')
+  const watcher = join(f.home, 'probe-watcher.cjs')
+  const seedStale = join(f.home, 'seed-stale-watcher.cjs')
+  f.save(seedStale, `const child = require('node:child_process')
+const fs = require('node:fs')
+const origSpawn = child.spawn
+child.spawn = (executable, args, options) => {
+  const result = origSpawn(executable, args, options)
+  if (Array.isArray(args) && args[0] === ${JSON.stringify(watcher)} && Number.isSafeInteger(result.pid)) {
+    fs.appendFileSync(${JSON.stringify(mapFile)}, result.pid + ' 11111 stale-earlier-launch\\n')
+  }
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const ran = spawnSync(
+    process.execPath,
+    ['-e', "require('node:child_process').spawn(process.execPath, ['-e', '', '--recover-pending'], { stdio: 'ignore', windowsHide: true })"],
+    {
+      env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(seedStale)} --require ${JSON.stringify(probe.preload)}` },
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10000,
+    },
+  )
+  assert.equal(ran.status, 0, ran.stderr)
+  await settleProbe(probe)
+  const starts = probe.starts()
+  const allWatchers = probe.watchers()
+  const watchers = allWatchers.filter(one => one.id !== 'stale-earlier-launch')
+  assert.equal(watchers.length, 1, 'one real watcher recorded: ' + JSON.stringify(allWatchers))
+  assert.ok(allWatchers.findIndex(one => one.id === 'stale-earlier-launch' && one.watcher === watchers[0].watcher) === 0, 'stale line preceded real watcher line: ' + JSON.stringify(allWatchers))
+  assert.equal(starts.length, 1, 'one helper start recorded: ' + JSON.stringify(starts))
+  assert.equal(starts[0].id, watchers[0].id)
+  assert.equal(starts[0].pid, watchers[0].pid)
+  assert.notEqual(starts[0].pid, 11111, 'preload matched launch id instead of reused watcher pid')
+
+  // expectHelpersClean matches starts/tries/passes/ends by launch id and rejects a start with no helper pid (`-` / NaN).
+  const badProbe = {
+    starts: () => [{ at: Date.now(), pid: Number('-'), by: 1, token: 't', previous: '-', id: 'missing-pid' }],
+    tries: () => [],
+    passes: () => [],
+    ends: () => new Map(),
+  }
+  assert.throws(() => expectHelpersClean(badProbe), /every helper start must record a launch id and helper pid/)
+
+  // A probe whose watcher reused a helper pid still tracks ends separately per launch id.
+  const reusedEnds = {
+    starts: () => [
+      { at: 1, pid: 99999, by: 1, token: 't1', previous: '-', id: 'a' },
+      { at: 2, pid: 99999, by: 2, token: 't2', previous: '-', id: 'b' },
+    ],
+    tries: () => [{ n: 1, by: 99999, launch: 'a' }, { n: 2, by: 99999, launch: 'b' }],
+    passes: () => [
+      { n: 1, start: 1, end: 2, by: 99999, launch: 'a', ok: true, owned: true, owner: 'owned', processed: 1, pending: 0 },
+      { n: 2, start: 3, end: 4, by: 99999, launch: 'b', ok: true, owned: true, owner: 'coalesced', processed: 0, pending: 0 },
+    ],
+    ends: () => new Map([['a', { pid: 99999, code: 0, signal: null }], ['b', { pid: 99999, code: 1, signal: null }]]),
+  }
+  assert.throws(() => expectHelpersClean(reusedEnds), /every helper ended with code 0 and no signal/)
+  await settleProbe(probe)
 }))
 
 test('a recovery claim that is torn or fails its field checks is replaced at any age, by one helper that replays the queued event (#2623)', { timeout: 40000 }, () => fixture(async f => {
@@ -17365,7 +17489,7 @@ if (process.env.HOOK_READY && !process.argv.includes('--recover-pending') && !pr
     const passes = probe.passes()
     const takeovers = passes.filter(pass => pass.owner === 'owned' && pass.takeover)
     assert.equal(takeovers.length, 1, 'exactly one pass took the stale claim over: ' + JSON.stringify(passes))
-    for (const pass of passes.filter(pass => pass.by !== takeovers[0]?.by)) assert.ok(pass.owner === 'coalesced' && pass.processed === 0, 'every pass by another helper is coalesced and replays nothing: ' + JSON.stringify(passes))
+    for (const pass of passes.filter(pass => pass.launch !== takeovers[0]?.launch)) assert.ok(pass.owner === 'coalesced' && pass.processed === 0, 'every pass by another helper is coalesced and replays nothing: ' + JSON.stringify(passes))
     assert.equal(sumProcessed(probe), 3, 'each queued event replayed once: ' + JSON.stringify(passes))
   } finally {
     f.save(startGate, '')
@@ -17637,7 +17761,7 @@ if (process.argv.includes('--recover-pending') && !isLate) {
     // The route: the first pass drained cleanly under the claim, so the release was the drained one and the next read of the
     // queue was the helper's look after it, not its last look on the way out.
     const starts = probe.starts()
-    const own = probe.passes().filter(pass => pass.by === starts[0].pid).sort((one, other) => one.start - other.start)
+    const own = probe.passes().filter(pass => pass.launch === starts[0].id).sort((one, other) => one.start - other.start)
     assert.deepEqual([own[0]?.owned, own[0]?.owner, own[0]?.processed, own[0]?.pending, own[0]?.ok], [true, 'owned', 1, 0, true], 'the first pass replayed the first event and left nothing: ' + JSON.stringify(own))
     assert.ok(own.length >= 2 && own[1].owned === false, 'the helper went on with a pass that asked for no claim: ' + JSON.stringify(own))
     assert.deepEqual(JSON.parse(readFileSync(gates.AB_LOOK, 'utf8')), [readFileSync(gates.AB_LATE_ENTRY, 'utf8')], 'the look after the release found the late entry and nothing else')
@@ -17689,7 +17813,7 @@ test('a hook that queues an event while a recovery helper works after its releas
     const starts = probe.starts()
     assert.equal(starts.length, 2, 'the first helper and the third hook\'s own job: ' + seen())
     assert.equal(starts[1].by, third.pid, 'the third hook started the second job: ' + JSON.stringify(starts))
-    const own = probe.passes().filter(pass => pass.by === starts[0].pid).sort((one, other) => one.start - other.start)
+    const own = probe.passes().filter(pass => pass.launch === starts[0].id).sort((one, other) => one.start - other.start)
     assert.deepEqual([own[0]?.owned, own[0]?.owner, own[0]?.processed, own[0]?.pending], [true, 'owned', 1, 0], 'the first pass replayed the first event under the claim and left nothing: ' + JSON.stringify(own))
     assert.ok(own.length >= 2 && own[0].owned && own.slice(1).every(pass => !pass.owned), `the helper's passes after its release asked for no claim: ${JSON.stringify(own)}`)
     expectHelpersClean(probe)
